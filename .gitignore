@@ -36,3 +36,7 @@ yt_shorts_automation/music/*
 # Misc
 get-pip.py
 *.egg-info/
+
+.venv/
+artifacts/
+
