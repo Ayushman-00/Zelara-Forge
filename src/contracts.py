@@ -138,6 +138,65 @@ class ClipCandidate(_TimeInterval):
         return self
 
 
+LayoutClassifierMode = Literal[
+    "single_crop",
+    "active_speaker_cut",
+    "split_vertical_2speaker",
+    "screenshare_pip",
+]
+
+
+class LayoutRegion(_FrozenContract):
+    """Normalized and pixel crop region mapped onto the vertical target canvas."""
+
+    role: Literal["primary", "top_speaker", "bottom_speaker", "background", "pip_face"]
+    speaker_id: int | None = Field(default=None, ge=0)
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    width: float = Field(gt=0.0, le=1.0)
+    height: float = Field(gt=0.0, le=1.0)
+    src_x: int = Field(ge=0)
+    src_y: int = Field(ge=0)
+    src_w: int = Field(gt=0)
+    src_h: int = Field(gt=0)
+    dst_x: int = Field(ge=0)
+    dst_y: int = Field(ge=0)
+    dst_w: int = Field(gt=0)
+    dst_h: int = Field(gt=0)
+
+
+class SplitScreenMetadata(_FrozenContract):
+    """Vertical 2-speaker split-screen framing metadata (top and bottom speaker crops)."""
+
+    top_region: LayoutRegion
+    bottom_region: LayoutRegion
+    speaker_separation: float = Field(ge=0.0, le=1.0)
+    co_active: bool = False
+    filter_complex: str = ""
+
+
+class ScreensharePiPMetadata(_FrozenContract):
+    """Screenshare + corner talking-head picture-in-picture framing metadata."""
+
+    background_region: LayoutRegion
+    face_region: LayoutRegion
+    corner: Literal["top_left", "top_right", "bottom_left", "bottom_right"]
+    filter_complex: str = ""
+
+
+class ShotLayoutSegment(_TimeInterval):
+    """Per-shot 4-mode layout classification and metadata in source-clip time."""
+
+    shot_index: int = Field(default=0, ge=0)
+    layout_mode: LayoutClassifierMode
+    speaker_count: int = Field(default=0, ge=0)
+    active_speaker_ids: list[int] = Field(default_factory=list)
+    regions: list[LayoutRegion] = Field(default_factory=list)
+    split_metadata: SplitScreenMetadata | None = None
+    pip_metadata: ScreensharePiPMetadata | None = None
+    filter_complex: str = ""
+
+
 class LayoutKeyframe(_FrozenContract):
     """Active-speaker / framing keyframe emitted in source-clip time."""
 
@@ -147,6 +206,9 @@ class LayoutKeyframe(_FrozenContract):
     mode: Literal["single", "split", "wide", "center"] = "single"
     crop_x: int | None = Field(default=None, ge=0)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    shot_index: int | None = Field(default=None, ge=0)
+    speaker_id: int | None = Field(default=None, ge=0)
+    layout_mode: LayoutClassifierMode | None = None
 
 
 class LayoutPlan(_FrozenContract):
@@ -159,6 +221,12 @@ class LayoutPlan(_FrozenContract):
     target_height: int = Field(default=1920, gt=0)
     mode: Literal["single", "split", "wide", "center", "auto"] = "auto"
     keyframes: list[LayoutKeyframe] = Field(default_factory=list)
+    layout_mode: LayoutClassifierMode | None = None
+    scaled_width: int | None = Field(default=None, gt=0)
+    crop_width: int | None = Field(default=None, gt=0)
+    segments: list[ShotLayoutSegment] = Field(default_factory=list)
+    split_metadata: SplitScreenMetadata | None = None
+    pip_metadata: ScreensharePiPMetadata | None = None
 
 
 class BrandKit(_FrozenContract):
@@ -238,10 +306,15 @@ __all__ = [
     "ClipCandidate",
     "HeatmapPeak",
     "KeepInterval",
+    "LayoutClassifierMode",
     "LayoutKeyframe",
     "LayoutPlan",
+    "LayoutRegion",
     "RenderRequest",
     "RenderResult",
+    "ScreensharePiPMetadata",
+    "ShotLayoutSegment",
+    "SplitScreenMetadata",
     "Transcript",
     "TranscriptSegment",
     "ViralityBreakdown",
