@@ -1,10 +1,10 @@
 import customtkinter as ctk
+
 from core.config import config
 from ui.tabs.dashboard import DashboardTab
-from ui.tabs.queue import QueueTab
 from ui.tabs.history_tab import HistoryTab
+from ui.tabs.queue import QueueTab
 from ui.tabs.settings_tab import SettingsTab
-from ui.tabs.shorts_tab import ShortsTab
 
 
 class App(ctk.CTk):
@@ -45,7 +45,6 @@ class App(ctk.CTk):
             ("  Queue",     "queue"),
             ("  History",   "history"),
             ("  Settings",  "settings"),
-            ("  Shorts",    "shorts"),
         ]
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
         for i, (label, tab_name) in enumerate(nav_items, start=1):
@@ -71,14 +70,12 @@ class App(ctk.CTk):
         self.history_tab   = HistoryTab(self.main_container)
         self.settings_tab  = SettingsTab(self.main_container)
         self.dashboard_tab = DashboardTab(self.main_container, self)
-        self.shorts_tab    = ShortsTab(self.main_container, self)
 
         self.tabs: dict[str, ctk.CTkFrame] = {
             "dashboard": self.dashboard_tab,
             "queue":     self.queue_tab,
             "history":   self.history_tab,
             "settings":  self.settings_tab,
-            "shorts":    self.shorts_tab,
         }
 
         for tab in self.tabs.values():
