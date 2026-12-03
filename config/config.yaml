@@ -90,6 +90,17 @@ captions:
   hook_margin_v: 220
   hook_duration_sec: 2.5
 
+broll:
+  enabled: true
+  orientation: "portrait"
+  cache_dir: downloads/broll
+  max_cues_per_clip: 2
+  min_duration_sec: 2.0
+  max_duration_sec: 5.0
+  default_opacity: 1.0
+  per_page: 5
+  timeout_sec: 15.0
+
 upload:
   platform: "youtube"
   category_id: "22"

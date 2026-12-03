@@ -251,6 +251,15 @@ class BrandKit(_FrozenContract):
     hook_duration_sec: float = Field(default=2.5, gt=0.0)
     music_track: str | None = None
     music_volume: float = Field(default=0.22, ge=0.0, le=1.0)
+    border_style: int = Field(default=1, ge=1, le=3)
+    back_color: str = "&H80000000"
+    bold: bool = True
+    uppercase: bool = True
+    hook_border_style: int = Field(default=3, ge=1, le=3)
+    hook_back_color: str = "&H80000000"
+    watermark_text: str | None = None
+    watermark_path: str | None = None
+    watermark_opacity: float = Field(default=0.75, ge=0.0, le=1.0)
 
 
 class AnalyzeResult(_FrozenContract):

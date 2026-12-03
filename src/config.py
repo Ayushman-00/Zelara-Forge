@@ -149,6 +149,20 @@ class CaptionsConfig(_FrozenConfig):
     hook_duration_sec: float = Field(default=2.5, gt=0.0)
 
 
+class BRollConfig(_FrozenConfig):
+    """Stock B-roll search, caching, and cue defaults (Pexels API)."""
+
+    enabled: bool = True
+    orientation: Literal["portrait", "landscape", "square"] = "portrait"
+    cache_dir: Path = Path("downloads/broll")
+    max_cues_per_clip: int = Field(default=2, ge=0)
+    min_duration_sec: float = Field(default=2.0, gt=0.0)
+    max_duration_sec: float = Field(default=5.0, gt=0.0)
+    default_opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    per_page: int = Field(default=5, ge=1, le=20)
+    timeout_sec: float = Field(default=15.0, gt=0.0)
+
+
 class UploadConfig(_FrozenConfig):
     """YouTube upload metadata defaults."""
 
@@ -198,6 +212,7 @@ class AppSettings(BaseSettings):
     tracking: TrackingConfig = Field(default_factory=TrackingConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
     captions: CaptionsConfig = Field(default_factory=CaptionsConfig)
+    broll: BRollConfig = Field(default_factory=BRollConfig)
     upload: UploadConfig = Field(default_factory=UploadConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
 
@@ -266,6 +281,7 @@ def load_settings(
 
 __all__ = [
     "AppSettings",
+    "BRollConfig",
     "CaptionsConfig",
     "DEFAULT_CONFIG_PATH",
     "DEFAULT_ENV_PATH",
