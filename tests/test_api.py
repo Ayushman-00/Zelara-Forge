@@ -16,11 +16,12 @@ from fastapi.testclient import TestClient
 
 import cli
 import src.pipeline as pipeline_mod
-from src.config import AppSettings, PathsConfig
+from src.config import AppSettings, HighlightConfig, PathsConfig
 from src.contracts import (
     AnalyzeResult,
     BRollCue,
     ClipCandidate,
+    KeepInterval,
     LayoutPlan,
     RenderRequest,
     RenderResult,
@@ -904,3 +905,422 @@ def test_youtube_upload_route_errors_and_scheduling(tmp_path: Path) -> None:
             assert passed_meta["tags"] == ["ai", "tech"]
             assert passed_meta["privacy_status"] == "private"
             assert passed_meta["publish_at"] == "2026-12-10T15:00:00Z"
+
+
+def test_needs_rerender_and_dirty_transitions(tmp_path: Path) -> None:
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    sample = _sample_analyze_result(tmp_path, job_id="job-dirty")
+    words = sample.transcript.words
+    clip_overlap = ClipCandidate(
+        clip_id="clip-03",
+        start=words[3].start,
+        end=words[6].end,
+        start_word_idx=3,
+        end_word_idx=6,
+        hook_line="Overlap Clip",
+        hook_banner="OVERLAP CLIP",
+        title="Overlap Clip",
+        virality_score=80.0,
+        transcript_text=" ".join(w.word for w in words[3:7]),
+        words=words[3:7],
+    )
+
+    from src.web.jobs import JobRecord
+
+    rec = JobRecord(
+        job_id=sample.job_id,
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_url=sample.source_url,
+        source_path=sample.source_path,
+        audio_path=sample.audio_path,
+        title=sample.title,
+        duration_sec=sample.duration_sec,
+        transcript=sample.transcript,
+        candidates=[sample.candidates[1], clip_overlap, sample.candidates[0]],
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / "job-dirty.json").write_text(json.dumps(rec.to_disk_dict()), encoding="utf-8")
+
+    # Legacy disk payload specifying only "dirty": true hydrates cleanly
+    legacy_payload = rec.to_disk_dict()
+    legacy_payload["job_id"] = "job-legacy-dirty"
+    legacy_payload["clips"][0].pop("needs_rerender", None)
+    legacy_payload["clips"][0]["dirty"] = True
+    (jobs_dir / "job-legacy-dirty.json").write_text(
+        json.dumps(legacy_payload), encoding="utf-8"
+    )
+
+    def fake_render_selected(
+        analyze_result: AnalyzeResult,
+        clip_ids: list[str] | None = None,
+        brand_kit: Any = None,
+        **_: Any,
+    ) -> list[RenderResult]:
+        cid = clip_ids[0]
+        out_dir = cfg.resolve_path(cfg.paths.final)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"{analyze_result.job_id}_{cid}.mp4"
+        out_file.write_bytes(b"rendered-bytes")
+        return [
+            RenderResult(
+                job_id=analyze_result.job_id,
+                clip_id=cid,
+                output_path=str(out_file),
+                duration_sec=3.0,
+                encoder_used="libx264",
+                file_size_bytes=len(b"rendered-bytes"),
+            )
+        ]
+
+    def _wait_clip_status(
+        client: TestClient, job_id: str, clip_id: str, targets: set[str]
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            job_json = client.get(f"/api/jobs/{job_id}").json()
+            clip_data = next(c for c in job_json["clips"] if c["clip_id"] == clip_id)
+            if clip_data["render_status"] in targets:
+                return clip_data
+            time.sleep(0.02)
+        raise AssertionError(f"Clip {clip_id} did not reach {targets}")
+
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    with TestClient(app) as client:
+        # Legacy "dirty": true hydration check
+        legacy_job = client.get("/api/jobs/job-legacy-dirty").json()
+        assert legacy_job["clips"][0]["needs_rerender"] is True
+        assert legacy_job["clips"][0]["dirty"] is True
+
+        # 1. Unrendered clip stays clean even after render-affecting patches
+        initial_job = client.get("/api/jobs/job-dirty").json()
+        for clip_item in initial_job["clips"]:
+            assert clip_item["render_status"] == "idle"
+            assert clip_item["needs_rerender"] is False
+            assert clip_item["dirty"] is False
+
+        r_unrendered = client.patch(
+            "/api/jobs/job-dirty/clips/clip-01",
+            json={"preset": "neon", "hook_banner": "UNRENDERED HOOK", "selected": True},
+        )
+        assert r_unrendered.status_code == 200
+        assert r_unrendered.json()["needs_rerender"] is False
+        assert r_unrendered.json()["dirty"] is False
+
+        # 2. Render all 3 clips -> needs_rerender & dirty are False
+        with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+            r_render = client.post(
+                "/api/jobs/job-dirty/render",
+                json={"clip_ids": ["clip-01", "clip-02", "clip-03"]},
+            )
+            assert r_render.status_code == 202
+            for cid in ("clip-01", "clip-02", "clip-03"):
+                done_clip = _wait_clip_status(client, "job-dirty", cid, {"rendered"})
+                assert done_clip["needs_rerender"] is False
+                assert done_clip["dirty"] is False
+
+        # 3. Metadata-only & no-op patches do NOT set needs_rerender
+        r_meta = client.patch(
+            "/api/jobs/job-dirty/clips/clip-01",
+            json={
+                "selected": False,
+                "title": "Meta Title",
+                "description": "Meta Description",
+                "hashtags": ["meta", "clean"],
+                "preset": "neon",
+                "hook_banner": "UNRENDERED HOOK",
+                "layout_mode": "auto",
+                "jump_cuts_enabled": True,
+                "broll_enabled": True,
+                "captions_enabled": True,
+                "emphasis_words": ["everything"],
+                "start_word_idx": 0,
+                "end_word_idx": 4,
+                "word_index": 1,
+                "word_text": "changes",
+            },
+        )
+        assert r_meta.status_code == 200
+        assert r_meta.json()["needs_rerender"] is False
+        assert r_meta.json()["dirty"] is False
+
+        # 4. Word edit on word 5 (clip-02 & clip-03, outside clip-01) marks clip-02 & clip-03
+        r_other_word = client.patch(
+            "/api/jobs/job-dirty/clips/clip-01",
+            json={"word_edits": [{"word_index": 5, "word_text": "WATCH!"}]},
+        )
+        assert r_other_word.status_code == 200
+        assert r_other_word.json()["needs_rerender"] is False
+        assert r_other_word.json()["dirty"] is False
+
+        job_after_word5 = client.get("/api/jobs/job-dirty").json()
+        by_cid = {c["clip_id"]: c for c in job_after_word5["clips"]}
+        assert by_cid["clip-01"]["needs_rerender"] is False
+        assert by_cid["clip-02"]["needs_rerender"] is True
+        assert by_cid["clip-02"]["dirty"] is True
+        assert by_cid["clip-03"]["needs_rerender"] is True
+        assert by_cid["clip-03"]["dirty"] is True
+
+        # Re-render clip-02 & clip-03 so all 3 are clean again
+        with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+            assert (
+                client.post(
+                    "/api/jobs/job-dirty/render", json={"clip_ids": ["clip-02", "clip-03"]}
+                ).status_code
+                == 202
+            )
+            _wait_clip_status(client, "job-dirty", "clip-02", {"rendered"})
+            _wait_clip_status(client, "job-dirty", "clip-03", {"rendered"})
+
+        # 5. Word edit on word 3 (clip-01 & clip-03, outside clip-02) marks clip-01 & clip-03
+        r_shared_word = client.patch(
+            "/api/jobs/job-dirty/clips/clip-01",
+            json={"word_index": 3, "word_text": "RIGHT_NOW"},
+        )
+        assert r_shared_word.status_code == 200
+        assert r_shared_word.json()["needs_rerender"] is True
+        assert r_shared_word.json()["dirty"] is True
+
+        job_after_word3 = client.get("/api/jobs/job-dirty").json()
+        by_cid = {c["clip_id"]: c for c in job_after_word3["clips"]}
+        assert by_cid["clip-01"]["needs_rerender"] is True
+        assert by_cid["clip-03"]["needs_rerender"] is True
+        assert by_cid["clip-02"]["needs_rerender"] is False
+
+        # Re-render clip-01 & clip-03 clean, then test all render-affecting fields on clip-02
+        with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+            assert (
+                client.post(
+                    "/api/jobs/job-dirty/render", json={"clip_ids": ["clip-01", "clip-03"]}
+                ).status_code
+                == 202
+            )
+            _wait_clip_status(client, "job-dirty", "clip-01", {"rendered"})
+            _wait_clip_status(client, "job-dirty", "clip-03", {"rendered"})
+
+        render_affecting_patches: list[dict[str, Any]] = [
+            {"preset": "minimal"},
+            {"layout_mode": "split"},
+            {"hook_banner": "UPDATED BANNER"},
+            {"emphasis_words": ["demo", "watch"]},
+            {"jump_cuts_enabled": False},
+            {"broll_enabled": False},
+            {"captions_enabled": False},
+            {"start_word_idx": 6},
+        ]
+        for patch_body in render_affecting_patches:
+            r_dirty = client.patch("/api/jobs/job-dirty/clips/clip-02", json=patch_body)
+            assert r_dirty.status_code == 200
+            assert r_dirty.json()["needs_rerender"] is True
+            assert r_dirty.json()["dirty"] is True
+
+            # Metadata-only patch must not clear dirty flag
+            r_still_dirty = client.patch(
+                "/api/jobs/job-dirty/clips/clip-02",
+                json={"title": f"Still Dirty {patch_body}"},
+            )
+            assert r_still_dirty.status_code == 200
+            assert r_still_dirty.json()["needs_rerender"] is True
+
+            # Clean it via render before testing the next render-affecting field
+            with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+                assert (
+                    client.post(
+                        "/api/jobs/job-dirty/render", json={"clip_ids": ["clip-02"]}
+                    ).status_code
+                    == 202
+                )
+                clean_clip = _wait_clip_status(client, "job-dirty", "clip-02", {"rendered"})
+                assert clean_clip["needs_rerender"] is False
+                assert clean_clip["dirty"] is False
+
+        # 6. Failed re-render keeps needs_rerender=True; queued state does not clear it
+        assert (
+            client.patch(
+                "/api/jobs/job-dirty/clips/clip-01", json={"hook_banner": "STALE TEST"}
+            ).json()["needs_rerender"]
+            is True
+        )
+        gate = threading.Event()
+
+        def failing_render(*_args: Any, **_kwargs: Any) -> list[RenderResult]:
+            gate.wait(timeout=3.0)
+            raise RuntimeError("Simulated FFmpeg failure")
+
+        with patch.object(pipeline_mod, "render_selected", side_effect=failing_render):
+            r_fail_q = client.post(
+                "/api/jobs/job-dirty/render", json={"clip_ids": ["clip-01"]}
+            )
+            assert r_fail_q.status_code == 202
+            queued_c1 = next(
+                c for c in r_fail_q.json()["job"]["clips"] if c["clip_id"] == "clip-01"
+            )
+            assert queued_c1["render_status"] == "queued"
+            assert queued_c1["needs_rerender"] is True
+            gate.set()
+            failed_c1 = _wait_clip_status(client, "job-dirty", "clip-01", {"failed"})
+            assert failed_c1["needs_rerender"] is True
+            assert failed_c1["dirty"] is True
+
+    # 7. Disk reload preserves needs_rerender / dirty across app restart
+    app_reloaded = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    with TestClient(app_reloaded) as client_reloaded:
+        reloaded_job = client_reloaded.get("/api/jobs/job-dirty").json()
+        reloaded_c1 = next(c for c in reloaded_job["clips"] if c["clip_id"] == "clip-01")
+        assert reloaded_c1["render_status"] == "failed"
+        assert reloaded_c1["needs_rerender"] is True
+        assert reloaded_c1["dirty"] is True
+
+
+def test_keep_intervals_silence_gaps_and_trim_recompute(tmp_path: Path) -> None:
+    from src.web.jobs import JobRecord
+
+    # 1. Direct JobRecord.clip_to_dict(clip) calls without explicit settings
+    clip_no_words = ClipCandidate(clip_id="c-nowords", start=1.0, end=4.0)
+    clip_zero_len = ClipCandidate(clip_id="c-zero", start=2.0, end=2.0)
+    clip_explicit_keeps = ClipCandidate(
+        clip_id="c-explicit",
+        start=1.0,
+        end=6.0,
+        keep_intervals=[
+            KeepInterval(start=4.0, end=8.0),
+            KeepInterval(start=0.2, end=2.5),
+        ],
+    )
+    clip_all_gaps = ClipCandidate(
+        clip_id="c-gaps",
+        start=1.0,
+        end=5.5,
+        keep_intervals=[
+            KeepInterval(start=1.2, end=2.5),
+            KeepInterval(start=3.5, end=4.8),
+            # Trailing 0.0005s gap <= 0.001s when end=4.8 vs 4.8005 tested below
+        ],
+    )
+    clip_sub_ms = ClipCandidate(
+        clip_id="c-subms",
+        start=1.0,
+        end=3.0005,
+        keep_intervals=[KeepInterval(start=1.0005, end=3.0)],
+    )
+    direct_rec = JobRecord(
+        job_id="job-direct",
+        candidates=[clip_no_words, clip_zero_len, clip_explicit_keeps, clip_all_gaps, clip_sub_ms],
+    )
+
+    d_nowords = direct_rec.clip_to_dict(clip_no_words)
+    assert d_nowords["keep_intervals"] == [{"start": 1.0, "end": 4.0}]
+    assert d_nowords["silence_gaps"] == []
+
+    d_zero = direct_rec.clip_to_dict(clip_zero_len)
+    assert d_zero["keep_intervals"] == []
+    assert d_zero["silence_gaps"] == []
+
+    d_explicit = direct_rec.clip_to_dict(clip_explicit_keeps)
+    assert d_explicit["keep_intervals"] == [
+        {"start": 1.0, "end": 2.5},
+        {"start": 4.0, "end": 6.0},
+    ]
+    assert d_explicit["silence_gaps"] == [{"start": 2.5, "end": 4.0}]
+
+    d_gaps = direct_rec.clip_to_dict(clip_all_gaps)
+    assert d_gaps["keep_intervals"] == [
+        {"start": 1.2, "end": 2.5},
+        {"start": 3.5, "end": 4.8},
+    ]
+    assert d_gaps["silence_gaps"] == [
+        {"start": 1.0, "end": 1.2},
+        {"start": 2.5, "end": 3.5},
+        {"start": 4.8, "end": 5.5},
+    ]
+
+    d_subms = direct_rec.clip_to_dict(clip_sub_ms)
+    assert d_subms["silence_gaps"] == []
+
+    # 2. API + configured settings + trim recomputation
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    base_cfg = _make_settings(tmp_path)
+    cfg = base_cfg.model_copy(
+        update={
+            "highlight": HighlightConfig(
+                jump_cut_min_silence_sec=0.50,
+                jump_cut_padding_sec=0.10,
+            )
+        }
+    )
+
+    pause_words = [
+        WordToken(word="Wait", start=0.0, end=0.4),
+        # 1.6s silence pause between "Wait" (0.4) and "listen" (2.0)
+        WordToken(word="listen", start=2.0, end=2.5),
+        WordToken(word="closely", start=2.55, end=3.1),
+        WordToken(word="now", start=3.15, end=3.6),
+    ]
+    clip_pause = ClipCandidate(
+        clip_id="clip-pause",
+        start=0.0,
+        end=3.6,
+        start_word_idx=0,
+        end_word_idx=3,
+        title="Paused Hook",
+        virality_score=95.0,
+        transcript_text="Wait listen closely now",
+        words=pause_words,
+    )
+    rec_api = JobRecord(
+        job_id="job-silences",
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_path=str(tmp_path / "src.mp4"),
+        duration_sec=3.6,
+        transcript=Transcript(
+            source_id="sil",
+            language="en",
+            duration_sec=3.6,
+            words=pause_words,
+            text="Wait listen closely now",
+        ),
+        candidates=[clip_pause],
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    # Write job JSON without pre-seeded keep_intervals so JobManager computes with cfg.highlight
+    disk_raw = rec_api.to_disk_dict()
+    disk_raw["clips"][0]["keep_intervals"] = []
+    (jobs_dir / "job-silences.json").write_text(json.dumps(disk_raw), encoding="utf-8")
+
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    with TestClient(app) as client:
+        loaded_clip = client.get("/api/jobs/job-silences").json()["clips"][0]
+        assert loaded_clip["keep_intervals"] == [
+            {"start": 0.0, "end": 0.5},
+            {"start": 1.9, "end": 3.6},
+        ]
+        assert loaded_clip["silence_gaps"] == [{"start": 0.5, "end": 1.9}]
+
+        # Toggling jump_cuts_enabled=False keeps silence_gaps visible for timeline UI
+        r_toggle = client.patch(
+            "/api/jobs/job-silences/clips/clip-pause",
+            json={"jump_cuts_enabled": False},
+        )
+        assert r_toggle.status_code == 200
+        assert r_toggle.json()["silence_gaps"] == [{"start": 0.5, "end": 1.9}]
+
+        # Trimming start_word_idx to 1 clears keep_intervals & immediately recomputes
+        r_trim = client.patch(
+            "/api/jobs/job-silences/clips/clip-pause",
+            json={"start_word_idx": 1},
+        )
+        assert r_trim.status_code == 200
+        trimmed = r_trim.json()
+        assert trimmed["start"] == 2.0
+        assert trimmed["end"] == 3.6
+        assert trimmed["keep_intervals"] == [{"start": 2.0, "end": 3.6}]
+        assert trimmed["silence_gaps"] == []
+

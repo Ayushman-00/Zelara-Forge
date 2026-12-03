@@ -1,22 +1,122 @@
 const BUILTIN_PRESETS = ['hormozi', 'pillbox', 'minimal', 'neon'];
-
 const STAGE_ORDER = ['ingest', 'groq_whisper', 'virality_ai', 'ready'];
+const PLAYBACK_RATES = [1, 1.5, 2];
+
+const DEFAULT_BRAND_KIT_MAP = {
+  hormozi: {
+    name: 'hormozi',
+    font_name: 'Montserrat-Black',
+    font_size: 76,
+    primary_color: '&H00FFFFFF',
+    highlight_color: '&H0000FFFF',
+    outline_color: '&H00000000',
+    back_color: '&H80000000',
+    outline_width: 6,
+    shadow: 3,
+    border_style: 1,
+    bold: true,
+    uppercase: true,
+    margin_v: 420,
+    captions_enabled: true,
+    hook_banner_enabled: true,
+    hook_duration_sec: 2.5,
+    hook_back_color: '&H80000000',
+    music_volume: 0.22,
+    watermark_text: null,
+  },
+  pillbox: {
+    name: 'pillbox',
+    font_name: 'Montserrat-Black',
+    font_size: 72,
+    primary_color: '&H00FFFFFF',
+    highlight_color: '&H0000FFFF',
+    outline_color: '&H00000000',
+    back_color: '&H00000000',
+    outline_width: 12,
+    shadow: 0,
+    border_style: 3,
+    bold: true,
+    uppercase: true,
+    margin_v: 420,
+    captions_enabled: true,
+    hook_banner_enabled: true,
+    hook_duration_sec: 2.5,
+    hook_back_color: '&H80000000',
+    music_volume: 0.22,
+    watermark_text: null,
+  },
+  minimal: {
+    name: 'minimal',
+    font_name: 'Montserrat-ExtraBold',
+    font_size: 66,
+    primary_color: '&H00FFFFFF',
+    highlight_color: '&H00FFE699',
+    outline_color: '&H00000000',
+    back_color: '&H80000000',
+    outline_width: 3,
+    shadow: 1,
+    border_style: 1,
+    bold: true,
+    uppercase: false,
+    margin_v: 420,
+    captions_enabled: true,
+    hook_banner_enabled: true,
+    hook_duration_sec: 2.5,
+    hook_back_color: '&H80000000',
+    music_volume: 0.22,
+    watermark_text: null,
+  },
+  neon: {
+    name: 'neon',
+    font_name: 'Anton-Regular',
+    font_size: 78,
+    primary_color: '&H00FFFFFF',
+    highlight_color: '&H00FFFF00',
+    outline_color: '&H00000000',
+    back_color: '&H80000000',
+    outline_width: 5,
+    shadow: 4,
+    border_style: 1,
+    bold: true,
+    uppercase: true,
+    margin_v: 420,
+    captions_enabled: true,
+    hook_banner_enabled: true,
+    hook_duration_sec: 2.5,
+    hook_back_color: '&H80000000',
+    music_volume: 0.22,
+    watermark_text: null,
+  },
+};
 
 const state = {
   jobs: [],
   activeJobId: null,
   job: null,
   activeClipId: null,
-  trimMode: 'end',
+  activeTab: 'transcript',
+  transcriptMode: 'seek',
   showFullTranscript: false,
   safeZoneVisible: false,
+  stagePreviewMode: 'live',
+  stagePreviewManual: false,
   selectedFile: null,
   brandKits: [],
   eventSource: null,
   eventSourceJobId: null,
   videoCacheBusters: new Map(),
+  clipTrackBounds: new Map(),
   isAnalyzing: false,
   pollTimer: null,
+  isPlaying: false,
+  playbackRate: 1,
+  isMuted: false,
+  playheadOutTime: 0,
+  playheadSourceTime: 0,
+  rafId: null,
+  lastTickTs: null,
+  activeSpokenWordIdx: null,
+  lastOverlaySig: '',
 };
 
 const els = {};
@@ -27,18 +127,14 @@ function $(id) {
 
 function cacheElements() {
   const ids = [
+    'topBar',
     'jobSelect',
+    'newVideoBtn',
     'openBrandKitBtn',
-    'analyzeForm',
-    'sourceUrlInput',
-    'dropZone',
-    'dropZoneLabel',
-    'clearFileBtn',
-    'fileInput',
-    'customPromptInput',
-    'analyzeBtn',
-    'analyzeSpinner',
-    'analyzeBtnLabel',
+    'openShortcutsBtn',
+    'renderSelectedBtn',
+    'selectedCountBadge',
+    'pipelineBanner',
     'stageStepper',
     'jobStatusMessage',
     'jobProgressPct',
@@ -46,55 +142,117 @@ function cacheElements() {
     'jobErrorAlert',
     'jobErrorText',
     'emptyStatePanel',
+    'emptyHeroCardSlot',
+    'analyzeCard',
+    'analyzeForm',
+    'sourceUrlInput',
+    'dropZone',
+    'dropZoneLabel',
+    'clearFileBtn',
+    'fileInput',
+    'customPromptInput',
+    'cancelIntakeBtn',
+    'analyzeBtn',
+    'analyzeSpinner',
+    'analyzeBtnLabel',
     'studioWorkspace',
     'clipCountBadge',
     'selectAllClipsBtn',
     'clearSelectedClipsBtn',
-    'renderSelectedBtn',
-    'selectedCountBadge',
     'clipList',
     'inspectorRankBadge',
-    'inspectorScoreBadge',
-    'inspectorDurationBadge',
+    'clipTitleInput',
+    'inspectorRenderState',
+    'inspectorRenderDot',
+    'inspectorRenderLabel',
+    'inspectorSaveState',
+    'inspectorScoreBreakdown',
     'inspectorTimeRange',
     'inspectorJobTitle',
-    'inspectorSaveState',
-    'trimStartPill',
-    'trimEndPill',
+    'centerTabs',
+    'tabBtnTranscript',
+    'tabBtnStyle',
+    'tabBtnPublish',
+    'tabPanelTranscript',
+    'tabPanelStyle',
+    'tabPanelPublish',
+    'transcriptModeGroup',
     'toggleFullTranscriptBtn',
     'wordBoundsReadout',
     'transcriptWords',
-    'clipTitleInput',
-    'clipHookBannerInput',
-    'clipHashtagsInput',
-    'clipDescriptionInput',
-    'clipPresetSelect',
+    'brandKitGrid',
     'customizePresetLinkBtn',
     'layoutModeGroup',
+    'clipHookBannerInput',
     'toggleJumpCuts',
     'toggleBroll',
     'toggleCaptions',
     'brollCuesSection',
     'brollCuesList',
+    'publishTitleInput',
+    'clipDescriptionInput',
+    'clipHashtagsInput',
+    'copyCaptionTagsBtn',
+    'publishRenderGuard',
+    'uploadForm',
+    'uploadPrivacySelect',
+    'uploadPublishAtInput',
+    'uploadModalAlert',
+    'submitUploadBtn',
+    'uploadStatusBanner',
+    'miniTimelineStrip',
+    'timelineSilenceInfo',
+    'timelineCursorTime',
+    'miniTimelineTrack',
+    'miniTimelineTailLeft',
+    'miniTimelineActive',
+    'miniTimelineTailRight',
+    'miniTimelineGaps',
+    'miniTimelineBroll',
+    'miniTimelineBoundStart',
+    'miniTimelineBoundEnd',
+    'miniTimelinePlayhead',
     'stageRenderMeta',
     'safeZoneToggleBtn',
+    'stageModeSwitch',
+    'stageModeLiveBtn',
+    'stageModeRenderedBtn',
     'phoneStage',
     'clipVideo',
-    'videoPlaceholder',
+    'liveStageBackdrop',
+    'liveLayoutBadge',
+    'liveBrollBadge',
+    'liveSilenceBadge',
     'placeholderTitle',
     'placeholderSubtitle',
     'placeholderProgressWrap',
     'placeholderProgressLabel',
     'placeholderProgressPct',
     'placeholderProgressBar',
-    'stageRenderBtn',
+    'liveOverlayLayer',
+    'liveWatermark',
+    'liveHookBanner',
+    'liveCaptionBox',
     'safeZoneOverlay',
-    'safeZoneHookPreview',
     'safeZoneTitlePreview',
+    'stageScrubTrack',
+    'stageScrubFill',
+    'playPauseBtn',
+    'playIconSvg',
+    'pauseIconSvg',
+    'seekBack5Btn',
+    'seekFwd5Btn',
+    'playbackSpeedBtn',
+    'muteBtn',
+    'volOnSvg',
+    'volOffSvg',
+    'stageTimecode',
     'renderOneBtn',
     'downloadMp4Btn',
-    'openUploadModalBtn',
-    'uploadStatusBanner',
+    'goToScheduleBtn',
+    'intakeModal',
+    'intakeModalSlot',
+    'closeIntakeModalBtn',
     'brandKitModal',
     'closeBrandKitModalBtn',
     'cancelBrandKitBtn',
@@ -118,17 +276,8 @@ function cacheElements() {
     'previewHighlightWord',
     'previewPrimaryWord2',
     'brandKitPreviewText',
-    'uploadModal',
-    'closeUploadModalBtn',
-    'cancelUploadBtn',
-    'uploadForm',
-    'uploadTitleInput',
-    'uploadDescInput',
-    'uploadTagsInput',
-    'uploadPrivacySelect',
-    'uploadPublishAtInput',
-    'uploadModalAlert',
-    'submitUploadBtn',
+    'shortcutsModal',
+    'closeShortcutsModalBtn',
     'toastStack',
   ];
   for (const id of ids) {
@@ -153,9 +302,7 @@ function formatTime(sec) {
   const h = Math.floor(totalSecs / 3600);
   const mm = String(m).padStart(2, '0');
   const ss = String(s).padStart(2, '0');
-  if (h > 0) {
-    return `${h}:${mm}:${ss}.${tenths}`;
-  }
+  if (h > 0) return `${h}:${mm}:${ss}.${tenths}`;
   return `${mm}:${ss}.${tenths}`;
 }
 
@@ -185,15 +332,64 @@ function hexToAssColor(hex) {
 function assColorToHex(ass) {
   const clean = String(ass || '').trim();
   const m8 = /^&H([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})&?$/.exec(clean);
+  if (m8) return `#${m8[4]}${m8[3]}${m8[2]}`.toLowerCase();
+  const m6 = /^&H([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})&?$/.exec(clean);
+  if (m6) return `#${m6[3]}${m6[2]}${m6[1]}`.toLowerCase();
+  if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean.toLowerCase();
+  return '#ffffff';
+}
+
+function assColorToCssRgba(ass, fallback = 'rgba(0, 0, 0, 0.5)') {
+  const clean = String(ass || '').trim();
+  const m8 = /^&H([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})&?$/.exec(clean);
   if (m8) {
-    return `#${m8[4]}${m8[3]}${m8[2]}`.toLowerCase();
+    const alpha = 1 - parseInt(m8[1], 16) / 255;
+    const r = parseInt(m8[4], 16);
+    const g = parseInt(m8[3], 16);
+    const b = parseInt(m8[2], 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
   }
   const m6 = /^&H([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})&?$/.exec(clean);
   if (m6) {
-    return `#${m6[3]}${m6[2]}${m6[1]}`.toLowerCase();
+    const r = parseInt(m6[3], 16);
+    const g = parseInt(m6[2], 16);
+    const b = parseInt(m6[1], 16);
+    return `rgb(${r}, ${g}, ${b})`;
   }
-  if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean.toLowerCase();
-  return '#ffffff';
+  if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean;
+  return fallback;
+}
+
+function resolveCssFontSpec(fontName) {
+  const raw = String(fontName || 'Montserrat-Black').trim();
+  const key = raw.toLowerCase();
+  if (key.includes('anton')) {
+    return { family: "'Anton', 'Impact', 'Arial Black', sans-serif", weight: 400 };
+  }
+  if (key.includes('extrabold')) {
+    return { family: "'Montserrat', 'Plus Jakarta Sans', sans-serif", weight: 800 };
+  }
+  if (key.includes('arial')) {
+    return { family: "'Arial Black', 'Impact', sans-serif", weight: 900 };
+  }
+  return { family: "'Montserrat', 'Arial Black', 'Plus Jakarta Sans', sans-serif", weight: 900 };
+}
+
+function normalizeTokenKey(word) {
+  return String(word || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function buildEmphasisSet(emphasisWords) {
+  const set = new Set();
+  for (const item of Array.isArray(emphasisWords) ? emphasisWords : []) {
+    for (const part of String(item || '').split(/\s+/)) {
+      const key = normalizeTokenKey(part);
+      if (key) set.add(key);
+    }
+  }
+  return set;
 }
 
 function parseHashtagsInput(raw) {
@@ -224,22 +420,13 @@ function showToast(message, variant = 'info') {
   els.toastStack.appendChild(toast);
   window.setTimeout(() => {
     if (toast.parentNode) toast.parentNode.removeChild(toast);
-  }, 3800);
+  }, 3600);
 }
 
 function setSaveState(label, tone = 'muted') {
   if (!els.inspectorSaveState) return;
   els.inspectorSaveState.textContent = label;
-  els.inspectorSaveState.className = 'text-[11px] font-medium px-2.5 py-1 rounded-full ';
-  if (tone === 'saving') {
-    els.inspectorSaveState.className += 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30';
-  } else if (tone === 'saved') {
-    els.inspectorSaveState.className += 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-  } else if (tone === 'error') {
-    els.inspectorSaveState.className += 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
-  } else {
-    els.inspectorSaveState.className += 'bg-slate-800/80 text-slate-400';
-  }
+  els.inspectorSaveState.classList.toggle('is-error', tone === 'error');
 }
 
 /* ---------- API Layer ---------- */
@@ -280,12 +467,11 @@ async function fetchJobs() {
 async function fetchBrandKits() {
   try {
     const data = await apiJson('/api/brand-kits');
-    const kits = Array.isArray(data?.brand_kits) ? data.brand_kits : [];
-    state.brandKits = kits;
+    state.brandKits = Array.isArray(data?.brand_kits) ? data.brand_kits : [];
   } catch {
     state.brandKits = [];
   }
-  renderPresetOptions();
+  renderBrandKitGrid();
 }
 
 async function fetchJob(jobId) {
@@ -295,7 +481,7 @@ async function fetchJob(jobId) {
   return job;
 }
 
-/* ---------- Domain Helpers ---------- */
+/* ---------- Domain, Dirty State & Timeline Helpers ---------- */
 
 function getSortedClips() {
   const clips = Array.isArray(state.job?.clips) ? state.job.clips : [];
@@ -318,12 +504,81 @@ function getActiveClip() {
   return sorted[0];
 }
 
+function isClipDirty(clip) {
+  return Boolean(clip?.needs_rerender ?? clip?.dirty ?? false);
+}
+
+function isClipWorking(clip) {
+  const status = String(clip?.render_status || 'idle').toLowerCase();
+  return status === 'queued' || status === 'rendering';
+}
+
+function hasPlayableMp4(clip) {
+  const status = String(clip?.render_status || 'idle').toLowerCase();
+  if (status === 'queued' || status === 'rendering') return false;
+  return status === 'rendered' || Boolean(clip?.render_result?.output_path);
+}
+
+function getClipRenderInfo(clip) {
+  const status = String(clip?.render_status || 'idle').toLowerCase();
+  const pct = clamp(Number(clip?.render_progress ?? 0), 0, 100);
+  if (status === 'rendering') {
+    return {
+      text: `Rendering ${Math.round(pct)}%`,
+      dotClass: 'dot-rendering',
+      pillClass: '',
+    };
+  }
+  if (status === 'queued') {
+    return { text: 'Queued', dotClass: 'dot-queued', pillClass: '' };
+  }
+  if (status === 'failed') {
+    return { text: 'Render failed', dotClass: 'dot-failed', pillClass: 'is-failed' };
+  }
+  if (isClipDirty(clip)) {
+    return {
+      text: 'Modified · Re-render needed',
+      dotClass: 'dot-dirty',
+      pillClass: 'is-dirty',
+    };
+  }
+  if (status === 'rendered') {
+    return { text: 'Up to date', dotClass: 'dot-rendered', pillClass: '' };
+  }
+  return { text: 'Draft', dotClass: 'dot-draft', pillClass: '' };
+}
+
+function getAllBrandKits() {
+  const map = new Map();
+  for (const name of BUILTIN_PRESETS) {
+    map.set(name, { ...DEFAULT_BRAND_KIT_MAP[name] });
+  }
+  for (const kit of state.brandKits) {
+    if (kit && kit.name) {
+      map.set(kit.name, { ...(DEFAULT_BRAND_KIT_MAP[kit.name] || {}), ...kit });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function resolveKitByName(name) {
+  const target = String(name || 'hormozi').trim();
+  const kits = getAllBrandKits();
+  return kits.find((k) => k.name === target) || DEFAULT_BRAND_KIT_MAP.hormozi;
+}
+
 function mergeClipIntoJob(updatedClip) {
   if (!updatedClip || !updatedClip.clip_id || !state.job) return;
   const clips = Array.isArray(state.job.clips) ? [...state.job.clips] : [];
   const idx = clips.findIndex((c) => c.clip_id === updatedClip.clip_id);
   if (idx >= 0) {
+    const prevDirty = isClipDirty(clips[idx]);
+    const nextDirty = isClipDirty(updatedClip);
     clips[idx] = { ...clips[idx], ...updatedClip };
+    if (!prevDirty && nextDirty && updatedClip.clip_id === state.activeClipId) {
+      state.stagePreviewManual = false;
+      state.stagePreviewMode = 'live';
+    }
   } else {
     clips.push(updatedClip);
   }
@@ -335,9 +590,7 @@ function getClipDuration(clip) {
   if (Number.isFinite(Number(clip.duration)) && Number(clip.duration) >= 0) {
     return Number(clip.duration);
   }
-  const s = Number(clip.start ?? 0);
-  const e = Number(clip.end ?? 0);
-  return Math.max(0, e - s);
+  return Math.max(0, Number(clip.end ?? 0) - Number(clip.start ?? 0));
 }
 
 function getFourSubScores(breakdown) {
@@ -348,12 +601,17 @@ function getFourSubScores(breakdown) {
   const shareability = Number(b.shareability ?? b.value ?? 0) || 0;
   const maxVal = Math.max(hook, flow, emotion, shareability);
   const scaleMax = maxVal <= 25 ? 25 : 100;
-
   return [
-    { label: 'Hook', value: hook, pct: clamp((hook / scaleMax) * 100, 0, 100), scaleMax },
-    { label: 'Flow', value: flow, pct: clamp((flow / scaleMax) * 100, 0, 100), scaleMax },
-    { label: 'Emotion', value: emotion, pct: clamp((emotion / scaleMax) * 100, 0, 100), scaleMax },
-    { label: 'Shareability', value: shareability, pct: clamp((shareability / scaleMax) * 100, 0, 100), scaleMax },
+    { label: 'Hook', short: 'Hook', value: hook, pct: clamp((hook / scaleMax) * 100, 0, 100), scaleMax },
+    { label: 'Flow', short: 'Flow', value: flow, pct: clamp((flow / scaleMax) * 100, 0, 100), scaleMax },
+    { label: 'Emotion', short: 'Emo', value: emotion, pct: clamp((emotion / scaleMax) * 100, 0, 100), scaleMax },
+    {
+      label: 'Shareability',
+      short: 'Share',
+      value: shareability,
+      pct: clamp((shareability / scaleMax) * 100, 0, 100),
+      scaleMax,
+    },
   ];
 }
 
@@ -367,30 +625,290 @@ function resolveWordBounds(clip, transcriptWords) {
     const endIdx = clamp(clip.end_word_idx, startIdx, maxIdx);
     return { startIdx, endIdx };
   }
-
   const clipStart = Number(clip.start ?? 0);
   const clipEnd = Number(clip.end ?? 0);
   let startIdx = transcriptWords.findIndex((w) => Number(w.end) > clipStart);
   if (startIdx < 0) startIdx = 0;
-
   let endIdx = startIdx;
   for (let i = startIdx; i < transcriptWords.length; i += 1) {
-    if (Number(transcriptWords[i].start) < clipEnd) {
-      endIdx = i;
-    } else {
-      break;
-    }
+    if (Number(transcriptWords[i].start) < clipEnd) endIdx = i;
+    else break;
   }
   return { startIdx, endIdx: Math.max(startIdx, endIdx) };
+}
+
+function getClipWordList(clip) {
+  const transcriptWords = Array.isArray(state.job?.transcript?.words)
+    ? state.job.transcript.words
+    : [];
+  if (
+    transcriptWords.length > 0 &&
+    Number.isInteger(clip?.start_word_idx) &&
+    Number.isInteger(clip?.end_word_idx)
+  ) {
+    const startIdx = clamp(clip.start_word_idx, 0, transcriptWords.length - 1);
+    const endIdx = clamp(clip.end_word_idx, startIdx, transcriptWords.length - 1);
+    return transcriptWords.slice(startIdx, endIdx + 1);
+  }
+  return Array.isArray(clip?.words) ? clip.words : [];
+}
+
+function getEffectiveKeeps(clip) {
+  if (!clip) return [];
+  const s = Number(clip.start ?? 0);
+  const e = Number(clip.end ?? 0);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return [];
+  if (clip.jump_cuts_enabled === false) {
+    return [{ start: s, end: e }];
+  }
+  const raw = Array.isArray(clip.keep_intervals) ? clip.keep_intervals : [];
+  const valid = [];
+  for (const seg of raw) {
+    const ks = Math.max(s, Number(seg?.start ?? 0));
+    const ke = Math.min(e, Number(seg?.end ?? 0));
+    if (Number.isFinite(ks) && Number.isFinite(ke) && ke - ks > 0.001) {
+      valid.push({ start: ks, end: ke });
+    }
+  }
+  if (!valid.length) return [{ start: s, end: e }];
+  valid.sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const item of valid) {
+    if (!merged.length || item.start > merged[merged.length - 1].end + 1e-6) {
+      merged.push({ ...item });
+    } else {
+      merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, item.end);
+    }
+  }
+  return merged;
+}
+
+function getEffectiveSilenceGaps(clip) {
+  if (!clip) return [];
+  if (Array.isArray(clip.silence_gaps)) {
+    return clip.silence_gaps
+      .map((g) => ({ start: Number(g.start), end: Number(g.end) }))
+      .filter((g) => Number.isFinite(g.start) && Number.isFinite(g.end) && g.end - g.start > 0.001);
+  }
+  const s = Number(clip.start ?? 0);
+  const e = Number(clip.end ?? 0);
+  if (e <= s) return [];
+  const keeps = getEffectiveKeeps({ ...clip, jump_cuts_enabled: true });
+  if (!keeps.length) return [];
+  const gaps = [];
+  if (keeps[0].start - s > 0.001) {
+    gaps.push({ start: s, end: keeps[0].start });
+  }
+  for (let i = 0; i < keeps.length - 1; i += 1) {
+    if (keeps[i + 1].start - keeps[i].end > 0.001) {
+      gaps.push({ start: keeps[i].end, end: keeps[i + 1].start });
+    }
+  }
+  if (e - keeps[keeps.length - 1].end > 0.001) {
+    gaps.push({ start: keeps[keeps.length - 1].end, end: e });
+  }
+  return gaps;
+}
+
+function buildTimelineMap(keeps) {
+  let cursor = 0;
+  const segments = keeps.map((k) => {
+    const dur = Math.max(0, k.end - k.start);
+    const seg = { start: k.start, end: k.end, outStart: cursor, outEnd: cursor + dur, duration: dur };
+    cursor += dur;
+    return seg;
+  });
+  return { segments, outputDuration: cursor };
+}
+
+function clampSourceToOutput(sourceTime, map) {
+  if (!map || !map.segments.length || !Number.isFinite(sourceTime)) return 0;
+  const t = Number(sourceTime);
+  for (let i = 0; i < map.segments.length; i += 1) {
+    const seg = map.segments[i];
+    if (t < seg.start) return i === 0 ? 0 : map.segments[i - 1].outEnd;
+    if (t <= seg.end) return seg.outStart + (t - seg.start);
+  }
+  return map.outputDuration;
+}
+
+function unmapOutputToSource(outTime, map) {
+  if (!map || !map.segments.length || !Number.isFinite(outTime)) return 0;
+  const clamped = clamp(Number(outTime), 0, map.outputDuration);
+  for (let i = 0; i < map.segments.length; i += 1) {
+    const seg = map.segments[i];
+    if (clamped <= seg.outEnd + 1e-6 || i === map.segments.length - 1) {
+      return clamp(seg.start + (clamped - seg.outStart), seg.start, seg.end);
+    }
+  }
+  return map.segments[map.segments.length - 1].end;
+}
+
+function mapIntervalToOutput(start, end, map) {
+  if (!map || !map.segments.length || end <= start) return null;
+  let minOut = null;
+  let maxOut = null;
+  for (const seg of map.segments) {
+    const ovStart = Math.max(start, seg.start);
+    const ovEnd = Math.min(end, seg.end);
+    if (ovEnd - ovStart > 1e-6) {
+      const oS = seg.outStart + (ovStart - seg.start);
+      const oE = seg.outStart + (ovEnd - seg.start);
+      minOut = minOut === null ? oS : Math.min(minOut, oS);
+      maxOut = maxOut === null ? oE : Math.max(maxOut, oE);
+    }
+  }
+  if (minOut === null || maxOut === null || maxOut <= minOut) return null;
+  return [minOut, maxOut];
+}
+
+function mapWordsToOutput(words, map) {
+  const mapped = [];
+  for (const token of words) {
+    const res = mapIntervalToOutput(Number(token.start), Number(token.end), map);
+    if (!res) continue;
+    mapped.push({
+      word: String(token.word || ''),
+      start: res[0],
+      end: res[1],
+    });
+  }
+  return mapped;
+}
+
+function chunkWordsForStage(mappedWords, uppercase) {
+  const MIN_WORDS = 2;
+  const MAX_WORDS = 4;
+  const MAX_CHARS = 18;
+  const MAX_PAUSE = 0.35;
+  const MICRO_GAP = 0.12;
+
+  const cleaned = [];
+  for (const w of mappedWords) {
+    if (w.end - w.start <= 1e-6) continue;
+    const text = String(w.word || '').trim();
+    if (!text) continue;
+    cleaned.push({
+      word: uppercase ? text.toUpperCase() : text,
+      start: w.start,
+      end: w.end,
+    });
+  }
+  if (!cleaned.length) return [];
+  cleaned.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const endsSentence = (t) => /[.?!]["'”’)\]}]*$/.test(t);
+  const runs = [];
+  let run = [];
+  for (const tok of cleaned) {
+    if (tok.word.length > MAX_CHARS) {
+      if (run.length) {
+        runs.push(run);
+        run = [];
+      }
+      runs.push([tok]);
+      continue;
+    }
+    if (run.length) {
+      const prev = run[run.length - 1];
+      if (tok.start - prev.end > MAX_PAUSE || endsSentence(prev.word)) {
+        runs.push(run);
+        run = [tok];
+        continue;
+      }
+    }
+    run.push(tok);
+    if (endsSentence(tok.word)) {
+      runs.push(run);
+      run = [];
+    }
+  }
+  if (run.length) runs.push(run);
+
+  const chunks = [];
+  for (const r of runs) {
+    let groups = [];
+    if (r.length === 1 && r[0].word.length > MAX_CHARS) {
+      groups = [r];
+    } else {
+      let cur = [];
+      let curChars = 0;
+      for (const tok of r) {
+        if (!cur.length) {
+          cur = [tok];
+          curChars = tok.word.length;
+        } else if (cur.length >= MAX_WORDS || curChars + 1 + tok.word.length > MAX_CHARS) {
+          groups.push(cur);
+          cur = [tok];
+          curChars = tok.word.length;
+        } else {
+          cur.push(tok);
+          curChars += 1 + tok.word.length;
+        }
+      }
+      if (cur.length) groups.push(cur);
+      if (groups.length >= 2) {
+        const last = groups[groups.length - 1];
+        const prev = groups[groups.length - 2];
+        if (last.length < MIN_WORDS && prev.length > MIN_WORDS) {
+          const borrowed = prev[prev.length - 1];
+          const combinedLen = [borrowed, ...last].map((t) => t.word).join(' ').length;
+          if (combinedLen <= MAX_CHARS) {
+            groups[groups.length - 2] = prev.slice(0, -1);
+            groups[groups.length - 1] = [borrowed, ...last];
+          }
+        }
+      }
+    }
+
+    for (const grp of groups) {
+      const closed = grp.map((t) => ({ ...t }));
+      for (let i = 0; i < closed.length - 1; i += 1) {
+        const gap = closed[i + 1].start - closed[i].end;
+        if (gap < 0) {
+          if (closed[i + 1].start > closed[i].start) {
+            closed[i].end = closed[i + 1].start;
+          }
+        } else if (gap < MICRO_GAP) {
+          closed[i].end = closed[i + 1].start;
+        }
+      }
+      chunks.push({
+        words: closed,
+        start: closed[0].start,
+        end: closed[closed.length - 1].end,
+      });
+    }
+  }
+  return chunks;
+}
+
+function getMiniTimelineBounds(clip) {
+  if (!clip) return { start: 0, end: 1 };
+  const s = Number(clip.start ?? 0);
+  const e = Number(clip.end ?? 0);
+  const prev = state.clipTrackBounds.get(clip.clip_id);
+
+  let trackStart = prev ? Math.min(prev.start, s) : s;
+  let trackEnd = prev ? Math.max(prev.end, e) : e;
+
+  const tWords = Array.isArray(state.job?.transcript?.words) ? state.job.transcript.words : [];
+  if (!prev && tWords.length > 0) {
+    const minWorld = Number(tWords[0].start ?? 0);
+    const maxWorld = Number(tWords[tWords.length - 1].end ?? e);
+    const pad = Math.min(2.0, Math.max(0.8, (e - s) * 0.15));
+    if (s - minWorld > 0.05) trackStart = Math.max(minWorld, s - pad);
+    if (maxWorld - e > 0.05) trackEnd = Math.min(maxWorld, e + pad);
+  }
+  if (trackEnd <= trackStart) trackEnd = trackStart + 1;
+  state.clipTrackBounds.set(clip.clip_id, { start: trackStart, end: trackEnd });
+  return { start: trackStart, end: trackEnd };
 }
 
 function normalizeStageKey(stage, status) {
   const rawStage = String(stage || '').toLowerCase().trim();
   const rawStatus = String(status || '').toLowerCase().trim();
-
-  if (rawStatus === 'failed' || rawStage === 'error' || rawStage === 'failed') {
-    return 'failed';
-  }
+  if (rawStatus === 'failed' || rawStage === 'error' || rawStage === 'failed') return 'failed';
   if (
     rawStage === 'ready' ||
     rawStage === 'completed' ||
@@ -401,13 +919,24 @@ function normalizeStageKey(stage, status) {
   ) {
     return 'ready';
   }
-  if (rawStage.includes('viral') || rawStage.includes('curat') || rawStage.includes('llm') || rawStage.includes('score')) {
+  if (
+    rawStage.includes('viral') ||
+    rawStage.includes('curat') ||
+    rawStage.includes('llm') ||
+    rawStage.includes('score')
+  ) {
     return 'virality_ai';
   }
   if (rawStage.includes('whisper') || rawStage.includes('transcrib') || rawStage.includes('groq')) {
     return 'groq_whisper';
   }
-  if (rawStage.includes('ingest') || rawStage.includes('download') || rawStage.includes('audio') || rawStatus === 'queued' || rawStatus === 'running') {
+  if (
+    rawStage.includes('ingest') ||
+    rawStage.includes('download') ||
+    rawStage.includes('audio') ||
+    rawStatus === 'queued' ||
+    rawStatus === 'running'
+  ) {
     return 'ingest';
   }
   return '';
@@ -420,7 +949,7 @@ function updateQueryParamJobId(jobId) {
     url.searchParams.set('job_id', jobId);
     window.history.replaceState({}, '', url.toString());
   } catch {
-    // Ignore history restrictions if any
+    // Ignore restricted history APIs
   }
 }
 
@@ -451,7 +980,11 @@ function parseSseEventData(event) {
 
 function connectJobEvents(jobId) {
   if (!jobId) return;
-  if (state.eventSource && state.eventSourceJobId === jobId && state.eventSource.readyState !== EventSource.CLOSED) {
+  if (
+    state.eventSource &&
+    state.eventSourceJobId === jobId &&
+    state.eventSource.readyState !== EventSource.CLOSED
+  ) {
     return;
   }
   closeJobEvents();
@@ -487,7 +1020,7 @@ function connectJobEvents(jobId) {
       try {
         await Promise.all([fetchJob(jobId), fetchJobs()]);
       } catch {
-        // Ignore transient sync error
+        // Ignore transient fetch sync issue
       }
     }
   });
@@ -524,13 +1057,19 @@ function connectJobEvents(jobId) {
 
     if (nextClip.render_status === 'rendered') {
       state.videoCacheBusters.set(clipId, Date.now());
+      if (clipId === state.activeClipId) {
+        state.stagePreviewManual = false;
+        state.stagePreviewMode = 'rendered';
+      }
     }
 
     mergeClipIntoJob(nextClip);
     renderClipList();
     if (state.activeClipId === clipId) {
+      const active = getActiveClip();
+      renderInspectorHeader(active);
+      renderPublishGuard(active);
       renderStage();
-      renderInspectorHeader(getActiveClip());
     }
   });
 
@@ -539,12 +1078,17 @@ function connectJobEvents(jobId) {
     if (payload?.clip_id) {
       state.videoCacheBusters.set(payload.clip_id, Date.now());
     }
+    if (Array.isArray(payload?.clip_ids)) {
+      const now = Date.now();
+      for (const cid of payload.clip_ids) state.videoCacheBusters.set(cid, now);
+    }
+    state.stagePreviewManual = false;
     try {
       await fetchJob(jobId);
       await fetchJobs();
-      showToast('Render pipeline finished', 'success');
+      showToast('Render finished', 'success');
     } catch {
-      // Ignore refresh failure
+      // Ignore refresh issue
     }
   });
 
@@ -560,7 +1104,6 @@ function connectJobEvents(jobId) {
       showToast(payload.error || payload.message, 'error');
       return;
     }
-    // Native EventSource disconnect/close without JSON data
     if (es.readyState === EventSource.CLOSED) {
       state.eventSource = null;
       state.eventSourceJobId = null;
@@ -578,7 +1121,23 @@ function connectJobEvents(jobId) {
   });
 }
 
-/* ---------- Rendering ---------- */
+/* ---------- Workspace & Top-Level Rendering ---------- */
+
+function syncAnalyzeCardPlacement(hasWorkspace) {
+  if (!els.analyzeCard) return;
+  if (hasWorkspace && els.intakeModalSlot) {
+    if (els.analyzeCard.parentElement !== els.intakeModalSlot) {
+      els.intakeModalSlot.appendChild(els.analyzeCard);
+    }
+    if (els.cancelIntakeBtn) els.cancelIntakeBtn.classList.remove('hidden');
+  } else if (!hasWorkspace && els.emptyHeroCardSlot) {
+    if (els.analyzeCard.parentElement !== els.emptyHeroCardSlot) {
+      els.emptyHeroCardSlot.appendChild(els.analyzeCard);
+    }
+    if (els.cancelIntakeBtn) els.cancelIntakeBtn.classList.add('hidden');
+    closeIntakeModal();
+  }
+}
 
 function applyLoadedJob(job, options = {}) {
   if (!job || !job.job_id) return;
@@ -588,6 +1147,8 @@ function applyLoadedJob(job, options = {}) {
   if (jobChanged) {
     state.activeClipId = null;
     state.showFullTranscript = false;
+    state.stagePreviewManual = false;
+    pauseStage();
   }
 
   updateQueryParamJobId(job.job_id);
@@ -621,8 +1182,7 @@ function renderJobSelector() {
   if (jobs.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = 'No jobs yet';
-    opt.className = 'bg-[#131822] text-slate-300';
+    opt.textContent = 'No projects yet';
     els.jobSelect.appendChild(opt);
     return;
   }
@@ -630,68 +1190,34 @@ function renderJobSelector() {
   for (const job of jobs) {
     const opt = document.createElement('option');
     opt.value = job.job_id;
-    opt.className = 'bg-[#131822] text-slate-100';
     const count = job.clips_count ?? (Array.isArray(job.clips) ? job.clips.length : 0);
     const labelTitle = job.title ? job.title : job.job_id;
-    opt.textContent = `${labelTitle} (${count} clips • ${job.stage || job.status || 'ready'})`;
-    if (job.job_id === state.activeJobId) {
-      opt.selected = true;
-    }
+    opt.textContent = `${labelTitle} (${count} clips · ${job.stage || job.status || 'ready'})`;
+    if (job.job_id === state.activeJobId) opt.selected = true;
     els.jobSelect.appendChild(opt);
   }
 }
 
-function renderPresetOptions() {
-  if (!els.clipPresetSelect) return;
-  const names = [];
-  const seen = new Set();
-
-  for (const builtin of BUILTIN_PRESETS) {
-    seen.add(builtin);
-    names.push(builtin);
-  }
-  for (const kit of state.brandKits) {
-    const name = typeof kit === 'string' ? kit : kit?.name;
-    if (name && !seen.has(name)) {
-      seen.add(name);
-      names.push(name);
-    }
-  }
-
-  const activeClip = getActiveClip();
-  const currentPreset = activeClip?.preset || 'hormozi';
-  if (currentPreset && !seen.has(currentPreset)) {
-    names.push(currentPreset);
-  }
-
-  els.clipPresetSelect.innerHTML = '';
-  for (const name of names) {
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name.charAt(0).toUpperCase() + name.slice(1);
-    if (name === currentPreset) opt.selected = true;
-    els.clipPresetSelect.appendChild(opt);
-  }
-}
-
 function renderPipelineStatus() {
+  if (!els.pipelineBanner) return;
   const job = state.job;
+  const hasClips = Boolean(job && Array.isArray(job.clips) && job.clips.length > 0);
+  const normalized = job ? normalizeStageKey(job.stage, job.status) : '';
+
+  const shouldShow =
+    Boolean(job) &&
+    (normalized === 'ingest' ||
+      normalized === 'groq_whisper' ||
+      normalized === 'virality_ai' ||
+      normalized === 'failed' ||
+      (!hasClips && normalized !== 'ready'));
+
+  els.pipelineBanner.classList.toggle('hidden', !shouldShow);
+  els.pipelineBanner.classList.toggle('is-failed', normalized === 'failed');
+
+  if (!job || !shouldShow) return;
+
   const steps = els.stageStepper ? Array.from(els.stageStepper.querySelectorAll('.stage-step')) : [];
-
-  if (!job) {
-    for (const stepEl of steps) {
-      stepEl.classList.remove('is-active', 'is-done', 'is-error');
-    }
-    if (els.jobStatusMessage) {
-      els.jobStatusMessage.textContent = 'Paste a YouTube link or upload a video to begin';
-    }
-    if (els.jobProgressPct) els.jobProgressPct.textContent = '0%';
-    if (els.jobProgressBar) els.jobProgressBar.style.width = '0%';
-    if (els.jobErrorAlert) els.jobErrorAlert.classList.add('hidden');
-    return;
-  }
-
-  const normalized = normalizeStageKey(job.stage, job.status);
   const activeIdx = STAGE_ORDER.indexOf(normalized);
   const progress = clamp(Number(job.progress ?? (normalized === 'ready' ? 100 : 0)), 0, 100);
 
@@ -699,7 +1225,6 @@ function renderPipelineStatus() {
     const key = stepEl.dataset.step;
     const idx = STAGE_ORDER.indexOf(key);
     stepEl.classList.remove('is-active', 'is-done', 'is-error');
-
     if (normalized === 'failed') {
       if (idx === 0) stepEl.classList.add('is-error');
     } else if (normalized === 'ready') {
@@ -713,9 +1238,7 @@ function renderPipelineStatus() {
   if (els.jobStatusMessage) {
     els.jobStatusMessage.textContent =
       job.message ||
-      (normalized === 'ready'
-        ? `Loaded "${job.title || job.job_id}"`
-        : normalized === 'failed'
+      (normalized === 'failed'
         ? 'Analysis failed'
         : `Stage: ${job.stage || job.status || 'processing'}`);
   }
@@ -733,191 +1256,32 @@ function renderPipelineStatus() {
 function renderWorkspace() {
   const clips = getSortedClips();
   const hasClips = Boolean(state.job && clips.length > 0);
+  syncAnalyzeCardPlacement(hasClips);
 
   if (!hasClips) {
     if (els.emptyStatePanel) els.emptyStatePanel.classList.remove('hidden');
     if (els.studioWorkspace) els.studioWorkspace.classList.add('hidden');
+    updateBatchRenderControls();
     return;
   }
 
   if (els.emptyStatePanel) els.emptyStatePanel.classList.add('hidden');
   if (els.studioWorkspace) els.studioWorkspace.classList.remove('hidden');
 
+  const prevActiveId = state.activeClipId;
   const activeClip = getActiveClip();
+  if (activeClip && activeClip.clip_id !== prevActiveId) {
+    initPlayheadForClip(activeClip);
+  }
+
   renderClipList();
   renderInspector(activeClip);
+  renderMiniTimeline(activeClip);
   renderStage();
+  renderPipelineStatus();
 }
 
-function getRenderBadgeInfo(clip) {
-  const status = String(clip?.render_status || 'idle').toLowerCase();
-  const pct = clamp(Number(clip?.render_progress ?? 0), 0, 100);
-  if (status === 'rendered') {
-    return { text: 'Rendered', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' };
-  }
-  if (status === 'rendering') {
-    return { text: `Rendering ${Math.round(pct)}%`, cls: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40' };
-  }
-  if (status === 'queued') {
-    return { text: 'Queued', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/35' };
-  }
-  if (status === 'failed') {
-    return { text: 'Failed', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/35' };
-  }
-  return { text: 'Unrendered', cls: 'bg-slate-800 text-slate-400 border-slate-700' };
-}
-
-function renderClipList() {
-  if (!els.clipList) return;
-  const sorted = getSortedClips();
-  els.clipList.innerHTML = '';
-
-  const selectedClips = sorted.filter((c) => Boolean(c.selected));
-  if (els.clipCountBadge) els.clipCountBadge.textContent = String(sorted.length);
-  if (els.selectedCountBadge) els.selectedCountBadge.textContent = String(selectedClips.length);
-  if (els.renderSelectedBtn) {
-    els.renderSelectedBtn.disabled = selectedClips.length === 0 || !state.activeJobId;
-  }
-
-  sorted.forEach((clip, idx) => {
-    const isActive = clip.clip_id === state.activeClipId;
-    const score = Math.round(clamp(Number(clip.virality_score ?? 0), 0, 99));
-    const tierClass = score >= 85 ? 'tier-high' : score >= 70 ? 'tier-mid' : 'tier-low';
-    const subScores = getFourSubScores(clip.breakdown);
-    const badgeInfo = getRenderBadgeInfo(clip);
-    const rationale =
-      clip.breakdown?.rationale ||
-      clip.hook_line ||
-      clip.description ||
-      'Strong story arc with clear hook and payoff';
-
-    const card = document.createElement('article');
-    card.className = `clip-card ${isActive ? 'is-selected-clip' : ''}`;
-    card.dataset.clipId = clip.clip_id;
-    card.tabIndex = 0;
-
-    // Header row: checkbox + rank/score + title + duration
-    const topRow = document.createElement('div');
-    topRow.className = 'flex items-start gap-2.5';
-
-    const checkLabel = document.createElement('label');
-    checkLabel.className = 'pt-0.5 flex items-center cursor-pointer';
-    checkLabel.title = 'Select clip for batch render';
-    checkLabel.addEventListener('click', (e) => e.stopPropagation());
-
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.checked = Boolean(clip.selected);
-    checkbox.className = 'clip-select-checkbox w-4 h-4 rounded border-slate-600 bg-[#0B0E14] text-indigo-500 cursor-pointer';
-    checkbox.setAttribute('aria-label', `Select clip ${clip.title || clip.clip_id} for render`);
-    checkbox.addEventListener('change', async (e) => {
-      e.stopPropagation();
-      const nextSelected = checkbox.checked;
-      clip.selected = nextSelected;
-      updateBatchRenderControls();
-      await patchClip(clip.clip_id, { selected: nextSelected }, { silentSync: true });
-    });
-    checkLabel.appendChild(checkbox);
-
-    const scoreBadge = document.createElement('div');
-    scoreBadge.className = `virality-badge ${tierClass} shrink-0`;
-    const scoreNum = document.createElement('span');
-    scoreNum.className = 'text-sm font-extrabold';
-    scoreNum.textContent = String(score);
-    const scoreLabel = document.createElement('span');
-    scoreLabel.className = 'text-[8px] uppercase tracking-wider opacity-80 mt-0.5';
-    scoreLabel.textContent = 'Score';
-    scoreBadge.append(scoreNum, scoreLabel);
-
-    const metaCol = document.createElement('div');
-    metaCol.className = 'min-w-0 flex-1';
-
-    const titleLine = document.createElement('div');
-    titleLine.className = 'flex items-center justify-between gap-1.5';
-
-    const rankTitle = document.createElement('h3');
-    rankTitle.className = 'text-xs font-bold text-slate-100 truncate';
-    rankTitle.textContent = `#${idx + 1} ${clip.title || clip.clip_id}`;
-    rankTitle.title = clip.title || clip.clip_id;
-
-    const durBadge = document.createElement('span');
-    durBadge.className = 'px-1.5 py-0.5 rounded bg-slate-800/90 text-[10px] font-mono text-slate-300 shrink-0 tabular-nums';
-    durBadge.textContent = formatDuration(getClipDuration(clip));
-
-    titleLine.append(rankTitle, durBadge);
-
-    const statusLine = document.createElement('div');
-    statusLine.className = 'flex items-center justify-between gap-1.5 mt-1';
-
-    const timeText = document.createElement('span');
-    timeText.className = 'text-[10px] font-mono text-slate-400 tabular-nums';
-    timeText.textContent = `${formatTime(clip.start)} – ${formatTime(clip.end)}`;
-
-    const renderBadge = document.createElement('span');
-    renderBadge.className = `px-1.5 py-0.5 rounded-md text-[10px] font-semibold border ${badgeInfo.cls}`;
-    renderBadge.textContent = badgeInfo.text;
-
-    statusLine.append(timeText, renderBadge);
-    metaCol.append(titleLine, statusLine);
-    topRow.append(checkLabel, scoreBadge, metaCol);
-
-    // 1-line rationale
-    const rationaleEl = document.createElement('p');
-    rationaleEl.className = 'text-[11px] text-slate-400 mt-2 truncate';
-    rationaleEl.textContent = rationale;
-    rationaleEl.title = rationale;
-
-    // 4 mini progress bars
-    const barsGrid = document.createElement('div');
-    barsGrid.className = 'grid grid-cols-2 gap-x-3 gap-y-1.5 mt-2.5';
-
-    for (const metric of subScores) {
-      const item = document.createElement('div');
-      item.className = 'space-y-0.5';
-
-      const row = document.createElement('div');
-      row.className = 'flex items-center justify-between text-[10px]';
-      const lbl = document.createElement('span');
-      lbl.className = 'text-slate-400 font-medium';
-      lbl.textContent = metric.label;
-      const val = document.createElement('span');
-      val.className = 'font-mono text-slate-300 tabular-nums';
-      val.textContent = metric.scaleMax === 25 ? `${metric.value}/25` : `${metric.value}`;
-      row.append(lbl, val);
-
-      const track = document.createElement('div');
-      track.className = 'h-1 w-full rounded-full bg-slate-800 overflow-hidden';
-      const fill = document.createElement('div');
-      fill.className = 'h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-400';
-      fill.style.width = `${metric.pct.toFixed(1)}%`;
-      track.appendChild(fill);
-
-      item.append(row, track);
-      barsGrid.appendChild(item);
-    }
-
-    card.append(topRow, rationaleEl, barsGrid);
-
-    card.addEventListener('click', () => {
-      if (state.activeClipId !== clip.clip_id) {
-        state.activeClipId = clip.clip_id;
-        state.showFullTranscript = false;
-        renderClipList();
-        renderInspector(clip);
-        renderStage();
-      }
-    });
-
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        card.click();
-      }
-    });
-
-    els.clipList.appendChild(card);
-  });
-}
+/* ---------- Left Rail: Compact Clips List ---------- */
 
 function updateBatchRenderControls() {
   const sorted = getSortedClips();
@@ -928,23 +1292,233 @@ function updateBatchRenderControls() {
   }
 }
 
+function renderClipList() {
+  if (!els.clipList) return;
+  const sorted = getSortedClips();
+  els.clipList.innerHTML = '';
+
+  if (els.clipCountBadge) els.clipCountBadge.textContent = String(sorted.length);
+  updateBatchRenderControls();
+
+  sorted.forEach((clip, idx) => {
+    const isActive = clip.clip_id === state.activeClipId;
+    const score = Math.round(clamp(Number(clip.virality_score ?? 0), 0, 99));
+    const renderInfo = getClipRenderInfo(clip);
+    const status = String(clip.render_status || 'idle').toLowerCase();
+    const pct = clamp(Number(clip.render_progress ?? 0), 0, 100);
+
+    const row = document.createElement('article');
+    row.className = `clip-row ${isActive ? 'is-active' : ''}`;
+    row.dataset.clipId = clip.clip_id;
+    row.tabIndex = 0;
+
+    const main = document.createElement('div');
+    main.className = 'clip-row-main';
+
+    const checkWrap = document.createElement('label');
+    checkWrap.className = 'clip-check-wrap';
+    checkWrap.title = 'Select clip for batch render';
+    checkWrap.addEventListener('click', (e) => e.stopPropagation());
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = Boolean(clip.selected);
+    checkbox.className = 'clip-select-checkbox';
+    checkbox.setAttribute('aria-label', `Select clip ${clip.title || clip.clip_id}`);
+    checkbox.addEventListener('change', async (e) => {
+      e.stopPropagation();
+      const nextSelected = checkbox.checked;
+      clip.selected = nextSelected;
+      updateBatchRenderControls();
+      await patchClip(clip.clip_id, { selected: nextSelected }, { silentSync: true });
+    });
+    checkWrap.appendChild(checkbox);
+
+    const content = document.createElement('div');
+    content.className = 'clip-row-content';
+
+    const top = document.createElement('div');
+    top.className = 'clip-row-top';
+
+    const badges = document.createElement('div');
+    badges.className = 'clip-row-badges';
+
+    const rankEl = document.createElement('span');
+    rankEl.className = 'clip-rank mono';
+    rankEl.textContent = `#${idx + 1}`;
+
+    const scoreEl = document.createElement('span');
+    scoreEl.className = 'score-pill mono';
+    scoreEl.textContent = String(score);
+
+    badges.append(rankEl, scoreEl);
+
+    const rightMeta = document.createElement('div');
+    rightMeta.className = 'clip-row-right';
+
+    const durEl = document.createElement('span');
+    durEl.className = 'clip-dur mono';
+    durEl.textContent = formatDuration(getClipDuration(clip));
+
+    const dotEl = document.createElement('span');
+    dotEl.className = `status-dot ${renderInfo.dotClass}`;
+    dotEl.title = renderInfo.text;
+
+    rightMeta.append(durEl, dotEl);
+    top.append(badges, rightMeta);
+
+    const titleEl = document.createElement('h3');
+    titleEl.className = 'clip-row-title';
+    titleEl.textContent = clip.title || clip.hook_banner || clip.clip_id;
+
+    content.append(top, titleEl);
+    main.append(checkWrap, content);
+    row.appendChild(main);
+
+    if (isActive) {
+      const details = document.createElement('div');
+      details.className = 'clip-active-details';
+
+      const subScores = getFourSubScores(clip.breakdown);
+      const metricsGrid = document.createElement('div');
+      metricsGrid.className = 'metrics-grid';
+
+      for (const metric of subScores) {
+        const item = document.createElement('div');
+        item.className = 'metric-item';
+
+        const head = document.createElement('div');
+        head.className = 'metric-head';
+        const lbl = document.createElement('span');
+        lbl.className = 'metric-label';
+        lbl.textContent = metric.label;
+        const val = document.createElement('span');
+        val.className = 'metric-val mono';
+        val.textContent = metric.scaleMax === 25 ? `${metric.value}/25` : `${metric.value}`;
+        head.append(lbl, val);
+
+        const track = document.createElement('div');
+        track.className = 'metric-track';
+        const fill = document.createElement('div');
+        fill.className = 'metric-fill';
+        fill.style.width = `${metric.pct.toFixed(1)}%`;
+        track.appendChild(fill);
+
+        item.append(head, track);
+        metricsGrid.appendChild(item);
+      }
+
+      const rationaleEl = document.createElement('p');
+      rationaleEl.className = 'clip-rationale';
+      const rationale =
+        clip.breakdown?.rationale ||
+        clip.hook_line ||
+        clip.description ||
+        'Story-arc hook and payoff';
+      rationaleEl.textContent = rationale;
+      rationaleEl.title = rationale;
+
+      details.append(metricsGrid, rationaleEl);
+      row.appendChild(details);
+    }
+
+    if (status === 'rendering') {
+      const progTrack = document.createElement('div');
+      progTrack.className = 'clip-row-progress';
+      const progFill = document.createElement('div');
+      progFill.className = 'clip-row-progress-fill';
+      progFill.style.width = `${pct}%`;
+      progTrack.appendChild(progFill);
+      row.appendChild(progTrack);
+    }
+
+    row.addEventListener('click', () => {
+      if (state.activeClipId !== clip.clip_id) {
+        selectActiveClip(clip);
+      }
+    });
+
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        row.click();
+      }
+    });
+
+    els.clipList.appendChild(row);
+  });
+}
+
+function selectActiveClip(clip) {
+  if (!clip) return;
+  pauseStage();
+  state.activeClipId = clip.clip_id;
+  state.showFullTranscript = false;
+  state.stagePreviewManual = false;
+  initPlayheadForClip(clip);
+  renderClipList();
+  renderInspector(clip);
+  renderMiniTimeline(clip);
+  renderStage();
+}
+
+/* ---------- Center Header & Tabs ---------- */
+
 function renderInspectorHeader(clip) {
   if (!clip) return;
   const sorted = getSortedClips();
   const rank = sorted.findIndex((c) => c.clip_id === clip.clip_id) + 1;
+  const sub = getFourSubScores(clip.breakdown);
+  const wordsCount = getClipWordList(clip).length;
+  const renderInfo = getClipRenderInfo(clip);
 
   if (els.inspectorRankBadge) els.inspectorRankBadge.textContent = `#${Math.max(1, rank)}`;
-  if (els.inspectorScoreBadge) {
-    els.inspectorScoreBadge.textContent = `Score ${Math.round(Number(clip.virality_score ?? 0))}`;
+  if (els.clipTitleInput) {
+    if (document.activeElement !== els.clipTitleInput) {
+      els.clipTitleInput.value = clip.title || '';
+    }
+    els.clipTitleInput.dataset.clipId = clip.clip_id;
   }
-  if (els.inspectorDurationBadge) {
-    els.inspectorDurationBadge.textContent = formatDuration(getClipDuration(clip));
+
+  if (els.inspectorRenderState && els.inspectorRenderDot && els.inspectorRenderLabel) {
+    els.inspectorRenderState.className = `render-state-pill ${renderInfo.pillClass}`.trim();
+    els.inspectorRenderDot.className = `status-dot ${renderInfo.dotClass}`;
+    els.inspectorRenderLabel.textContent = renderInfo.text;
   }
+
+  if (els.inspectorScoreBreakdown) {
+    const score = Math.round(Number(clip.virality_score ?? 0));
+    els.inspectorScoreBreakdown.textContent =
+      `${score} · Hook ${sub[0].value} · Flow ${sub[1].value} · Emo ${sub[2].value} · Share ${sub[3].value}`;
+  }
+
   if (els.inspectorTimeRange) {
-    els.inspectorTimeRange.textContent = `${formatTime(clip.start)} – ${formatTime(clip.end)}`;
+    els.inspectorTimeRange.textContent = `${formatTime(clip.start)} – ${formatTime(clip.end)} · ${wordsCount} words`;
   }
+
   if (els.inspectorJobTitle) {
     els.inspectorJobTitle.textContent = state.job?.title || state.job?.source_url || state.job?.job_id || '';
+  }
+}
+
+function setActiveTab(tabName) {
+  if (!['transcript', 'style', 'publish'].includes(tabName)) return;
+  state.activeTab = tabName;
+
+  const map = {
+    transcript: { btn: els.tabBtnTranscript, panel: els.tabPanelTranscript },
+    style: { btn: els.tabBtnStyle, panel: els.tabPanelStyle },
+    publish: { btn: els.tabBtnPublish, panel: els.tabPanelPublish },
+  };
+  for (const [key, pair] of Object.entries(map)) {
+    const active = key === tabName;
+    if (pair.btn) {
+      pair.btn.classList.toggle('is-active', active);
+      pair.btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    if (pair.panel) {
+      pair.panel.classList.toggle('hidden', !active);
+    }
   }
 }
 
@@ -952,35 +1526,33 @@ function renderInspector(clip) {
   if (!clip) return;
   renderInspectorHeader(clip);
   renderTranscript(clip);
+  renderBrandKitGrid();
+  renderLayoutCards(clip);
+  renderPublishGuard(clip);
 
-  if (els.clipTitleInput) {
-    els.clipTitleInput.value = clip.title || '';
-    els.clipTitleInput.dataset.clipId = clip.clip_id;
-  }
   if (els.clipHookBannerInput) {
-    els.clipHookBannerInput.value = clip.hook_banner || '';
+    if (document.activeElement !== els.clipHookBannerInput) {
+      els.clipHookBannerInput.value = clip.hook_banner || '';
+    }
     els.clipHookBannerInput.dataset.clipId = clip.clip_id;
   }
-  if (els.clipHashtagsInput) {
-    els.clipHashtagsInput.value = Array.isArray(clip.hashtags) ? clip.hashtags.join(' ') : '';
-    els.clipHashtagsInput.dataset.clipId = clip.clip_id;
+  if (els.publishTitleInput) {
+    if (document.activeElement !== els.publishTitleInput) {
+      els.publishTitleInput.value = clip.title || '';
+    }
+    els.publishTitleInput.dataset.clipId = clip.clip_id;
   }
   if (els.clipDescriptionInput) {
-    els.clipDescriptionInput.value = clip.description || '';
+    if (document.activeElement !== els.clipDescriptionInput) {
+      els.clipDescriptionInput.value = clip.description || '';
+    }
     els.clipDescriptionInput.dataset.clipId = clip.clip_id;
   }
-
-  renderPresetOptions();
-  if (els.clipPresetSelect) {
-    els.clipPresetSelect.value = clip.preset || 'hormozi';
-  }
-
-  const activeLayout = clip.layout_mode || 'auto';
-  if (els.layoutModeGroup) {
-    const pills = els.layoutModeGroup.querySelectorAll('.layout-pill');
-    for (const pill of pills) {
-      pill.classList.toggle('active', pill.dataset.layout === activeLayout);
+  if (els.clipHashtagsInput) {
+    if (document.activeElement !== els.clipHashtagsInput) {
+      els.clipHashtagsInput.value = Array.isArray(clip.hashtags) ? clip.hashtags.join(' ') : '';
     }
+    els.clipHashtagsInput.dataset.clipId = clip.clip_id;
   }
 
   if (els.toggleJumpCuts) els.toggleJumpCuts.checked = clip.jump_cuts_enabled !== false;
@@ -989,30 +1561,172 @@ function renderInspector(clip) {
 
   if (els.brollCuesSection && els.brollCuesList) {
     const cues = Array.isArray(clip.broll_cues) ? clip.broll_cues : [];
+    els.brollCuesList.innerHTML = '';
     if (cues.length > 0) {
       els.brollCuesSection.classList.remove('hidden');
-      els.brollCuesList.innerHTML = '';
       for (const cue of cues) {
-        const chip = document.createElement('span');
-        chip.className = 'px-2.5 py-1 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px] text-slate-300';
-        chip.textContent = `${cue.query || 'B-roll'} (${formatTime(cue.start)})`;
-        els.brollCuesList.appendChild(chip);
+        const rowBtn = document.createElement('button');
+        rowBtn.type = 'button';
+        rowBtn.className = 'broll-cue-row';
+        const q = document.createElement('span');
+        q.textContent = cue.query || 'B-roll cue';
+        const t = document.createElement('span');
+        t.className = 'broll-cue-time mono';
+        t.textContent = `${formatTime(cue.start)} – ${formatTime(cue.end)}`;
+        rowBtn.append(q, t);
+        rowBtn.addEventListener('click', () => {
+          seekToSourceTime(Number(cue.start ?? clip.start ?? 0));
+        });
+        els.brollCuesList.appendChild(rowBtn);
       }
     } else {
       els.brollCuesSection.classList.add('hidden');
-      els.brollCuesList.innerHTML = '';
     }
   }
 
-  updateTrimPillsUI();
+  updateTranscriptModeUI();
 }
 
-function updateTrimPillsUI() {
-  if (els.trimStartPill) {
-    els.trimStartPill.classList.toggle('active', state.trimMode === 'start');
+function renderPublishGuard(clip) {
+  if (!clip) return;
+  const canUpload = hasPlayableMp4(clip);
+  const dirty = isClipDirty(clip);
+  if (els.submitUploadBtn) {
+    els.submitUploadBtn.disabled = !canUpload;
   }
-  if (els.trimEndPill) {
-    els.trimEndPill.classList.toggle('active', state.trimMode === 'end');
+  if (els.publishRenderGuard) {
+    if (!canUpload) {
+      els.publishRenderGuard.className = 'inline-notice';
+      els.publishRenderGuard.textContent = 'Render this clip first to enable YouTube upload.';
+      els.publishRenderGuard.classList.remove('hidden');
+    } else if (dirty) {
+      els.publishRenderGuard.className = 'inline-notice is-amber';
+      els.publishRenderGuard.textContent =
+        'Clip modified since last render. Re-render recommended before uploading.';
+      els.publishRenderGuard.classList.remove('hidden');
+    } else {
+      els.publishRenderGuard.classList.add('hidden');
+    }
+  }
+
+  if (els.uploadStatusBanner) {
+    if (clip.upload_status === 'uploaded' && clip.upload_result) {
+      const vid = clip.upload_result.id || clip.upload_result.video_id || '';
+      const url = clip.upload_result.url || (vid ? `https://youtube.com/shorts/${vid}` : '');
+      els.uploadStatusBanner.className = 'inline-notice is-success';
+      els.uploadStatusBanner.textContent = url
+        ? `Uploaded to YouTube: ${url}`
+        : 'Uploaded to YouTube successfully.';
+      els.uploadStatusBanner.classList.remove('hidden');
+    } else if (clip.upload_status === 'failed' && clip.upload_result?.error) {
+      els.uploadStatusBanner.className = 'inline-error';
+      els.uploadStatusBanner.textContent = `Upload failed: ${clip.upload_result.error}`;
+      els.uploadStatusBanner.classList.remove('hidden');
+    } else {
+      els.uploadStatusBanner.classList.add('hidden');
+    }
+  }
+}
+
+/* ---------- Style & Layout: Visual Brand Kits & SVG Reframe Cards ---------- */
+
+function renderBrandKitGrid() {
+  if (!els.brandKitGrid) return;
+  const activeClip = getActiveClip();
+  const activePreset = activeClip?.preset || 'hormozi';
+  const kits = getAllBrandKits();
+  els.brandKitGrid.innerHTML = '';
+
+  for (const kit of kits) {
+    const isActive = kit.name === activePreset;
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = `kit-card ${isActive ? 'is-active' : ''}`;
+    card.dataset.presetName = kit.name;
+    card.setAttribute('role', 'radio');
+    card.setAttribute('aria-checked', isActive ? 'true' : 'false');
+
+    const swatch = document.createElement('div');
+    swatch.className = 'kit-swatch';
+
+    const line = document.createElement('div');
+    line.className = 'kit-swatch-line';
+    const fontSpec = resolveCssFontSpec(kit.font_name);
+    line.style.fontFamily = fontSpec.family;
+    line.style.fontWeight = String(fontSpec.weight);
+
+    const primaryHex = assColorToHex(kit.primary_color || '&H00FFFFFF');
+    const highlightHex = assColorToHex(kit.highlight_color || '&H0000FFFF');
+    const outlineCss = assColorToCssRgba(kit.outline_color || '&H00000000', '#000000');
+    const isPillbox = Number(kit.border_style) === 3;
+    const sampleWords = kit.uppercase !== false ? ['THIS', 'CHANGES', 'NOW'] : ['This', 'Changes', 'Now'];
+
+    if (isPillbox) {
+      line.style.backgroundColor = assColorToCssRgba(kit.back_color || '&H80000000', 'rgba(0,0,0,0.85)');
+      line.style.padding = '4px 9px';
+      line.style.borderRadius = '5px';
+    } else {
+      const shadowColor = assColorToCssRgba(kit.back_color || '&H80000000', 'rgba(0,0,0,0.6)');
+      line.style.textShadow = `0 1px 2px ${outlineCss}, 0 0 6px ${shadowColor}`;
+    }
+
+    const w1 = document.createElement('span');
+    w1.textContent = sampleWords[0];
+    w1.style.color = primaryHex;
+
+    const w2 = document.createElement('span');
+    w2.textContent = sampleWords[1];
+    w2.style.color = highlightHex;
+
+    const w3 = document.createElement('span');
+    w3.textContent = sampleWords[2];
+    w3.style.color = primaryHex;
+
+    line.append(w1, w2, w3);
+    swatch.appendChild(line);
+
+    const meta = document.createElement('div');
+    meta.className = 'kit-card-meta';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'kit-card-name';
+    nameEl.textContent = kit.name.charAt(0).toUpperCase() + kit.name.slice(1);
+
+    const specEl = document.createElement('span');
+    specEl.className = 'kit-card-spec mono';
+    specEl.textContent = isPillbox ? 'Pillbox' : String(kit.font_name || 'Montserrat').split('-')[0];
+
+    meta.append(nameEl, specEl);
+    card.append(swatch, meta);
+
+    card.addEventListener('click', async () => {
+      const clip = getActiveClip();
+      if (!clip || clip.preset === kit.name) return;
+      await patchClip(clip.clip_id, { preset: kit.name });
+    });
+
+    els.brandKitGrid.appendChild(card);
+  }
+}
+
+function renderLayoutCards(clip) {
+  if (!els.layoutModeGroup || !clip) return;
+  const activeLayout = clip.layout_mode || 'auto';
+  const cards = els.layoutModeGroup.querySelectorAll('.layout-card');
+  for (const card of cards) {
+    const active = card.dataset.layout === activeLayout;
+    card.classList.toggle('is-active', active);
+    card.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+}
+
+/* ---------- Tab 1: Flow-Prose Word-Level Transcript ---------- */
+
+function updateTranscriptModeUI() {
+  if (!els.transcriptModeGroup) return;
+  const btns = els.transcriptModeGroup.querySelectorAll('[data-click-mode]');
+  for (const btn of btns) {
+    btn.classList.toggle('is-active', btn.dataset.clickMode === state.transcriptMode);
   }
 }
 
@@ -1027,7 +1741,7 @@ function renderTranscript(clip) {
 
   if (transcriptWords.length === 0 && fallbackClipWords.length === 0) {
     const emptyMsg = document.createElement('p');
-    emptyMsg.className = 'text-xs text-slate-400 italic';
+    emptyMsg.className = 'transcript-empty';
     emptyMsg.textContent = clip.transcript_text || 'No word-level timestamps available for this clip.';
     els.transcriptWords.appendChild(emptyMsg);
     if (els.wordBoundsReadout) els.wordBoundsReadout.textContent = '0 words';
@@ -1041,16 +1755,11 @@ function renderTranscript(clip) {
     ? resolveWordBounds(clip, words)
     : { startIdx: 0, endIdx: words.length - 1 };
 
-  const emphasisSet = new Set(
-    (Array.isArray(clip.emphasis_words) ? clip.emphasis_words : []).map((w) =>
-      String(w).toLowerCase().replace(/[^a-z0-9]/g, '')
-    )
-  );
+  const emphasisSet = buildEmphasisSet(clip.emphasis_words);
 
   let windowStart = 0;
   let windowEnd = words.length - 1;
-  const shouldWindow = words.length > 260 && !state.showFullTranscript && startIdx !== null;
-  if (shouldWindow) {
+  if (words.length > 260 && !state.showFullTranscript && startIdx !== null) {
     windowStart = Math.max(0, startIdx - 45);
     windowEnd = Math.min(words.length - 1, endIdx + 45);
   }
@@ -1068,7 +1777,7 @@ function renderTranscript(clip) {
 
   if (els.wordBoundsReadout) {
     if (startIdx !== null && endIdx !== null) {
-      els.wordBoundsReadout.textContent = `Start #${startIdx} – End #${endIdx} (${endIdx - startIdx + 1} words)`;
+      els.wordBoundsReadout.textContent = `#${startIdx}–#${endIdx} (${endIdx - startIdx + 1} words)`;
     } else {
       els.wordBoundsReadout.textContent = `${words.length} words`;
     }
@@ -1081,46 +1790,34 @@ function renderTranscript(clip) {
     const inRange = startIdx !== null && endIdx !== null && idx >= startIdx && idx <= endIdx;
     const isStart = startIdx !== null && idx === startIdx;
     const isEnd = endIdx !== null && idx === endIdx;
-    const normWord = String(token.word || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '');
-    const isEmphasis = inRange && normWord && emphasisSet.has(normWord);
+    const normWord = normalizeTokenKey(token.word);
+    const isEmphasis = inRange && Boolean(normWord) && emphasisSet.has(normWord);
 
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.dataset.wordIdx = String(idx);
-    btn.title = `${formatTime(token.start)} – ${formatTime(token.end)} • Click to trim, double-click to edit`;
-    btn.className = [
-      'word-token',
-      inRange ? 'word-in-range' : '',
-      isStart ? 'word-start' : '',
-      isEnd ? 'word-end' : '',
-      isEmphasis ? 'word-emphasis' : '',
+    if (isStart) {
+      const startHandle = document.createElement('span');
+      startHandle.className = 'trim-handle trim-handle-start';
+      startHandle.setAttribute('aria-hidden', 'true');
+      startHandle.textContent = '[';
+      els.transcriptWords.appendChild(startHandle);
+    }
+
+    const wordSpan = document.createElement('span');
+    wordSpan.className = [
+      't-word',
+      inRange ? '' : 'is-dimmed',
+      isEmphasis ? 'is-emphasis' : '',
     ]
       .filter(Boolean)
       .join(' ');
+    wordSpan.dataset.wordIdx = String(idx);
+    wordSpan.dataset.start = String(token.start ?? 0);
+    wordSpan.dataset.end = String(token.end ?? 0);
+    wordSpan.tabIndex = 0;
+    wordSpan.title = `${formatTime(token.start)} – ${formatTime(token.end)}`;
+    wordSpan.textContent = String(token.word || '');
 
-    if (isStart) {
-      const startTag = document.createElement('span');
-      startTag.className = 'word-boundary-tag tag-start';
-      startTag.textContent = 'Start';
-      btn.appendChild(startTag);
-    }
-
-    const textSpan = document.createElement('span');
-    textSpan.className = 'word-text';
-    textSpan.textContent = token.word || '';
-    btn.appendChild(textSpan);
-
-    if (isEnd) {
-      const endTag = document.createElement('span');
-      endTag.className = 'word-boundary-tag tag-end';
-      endTag.textContent = 'End';
-      btn.appendChild(endTag);
-    }
-
-    btn.addEventListener('click', (e) => {
-      if (btn.querySelector('.word-inline-input')) return;
+    wordSpan.addEventListener('click', (e) => {
+      if (wordSpan.querySelector('.word-inline-input')) return;
       if (e.detail >= 2) {
         if (clickTimer) {
           window.clearTimeout(clickTimer);
@@ -1131,25 +1828,69 @@ function renderTranscript(clip) {
       if (clickTimer) window.clearTimeout(clickTimer);
       clickTimer = window.setTimeout(() => {
         clickTimer = null;
-        handleWordTrimClick(clip, idx, startIdx, endIdx, isGlobalWords);
-      }, 210);
+        handleTranscriptWordClick(clip, idx, token, startIdx, endIdx, isGlobalWords);
+      }, 190);
     });
 
-    btn.addEventListener('dblclick', (e) => {
+    wordSpan.addEventListener('dblclick', (e) => {
       e.preventDefault();
       e.stopPropagation();
       if (clickTimer) {
         window.clearTimeout(clickTimer);
         clickTimer = null;
       }
-      openInlineWordEditor(btn, clip, idx, words);
+      openInlineWordEditor(wordSpan, clip, idx, words);
     });
 
-    els.transcriptWords.appendChild(btn);
+    wordSpan.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !wordSpan.querySelector('.word-inline-input')) {
+        e.preventDefault();
+        handleTranscriptWordClick(clip, idx, token, startIdx, endIdx, isGlobalWords);
+      }
+    });
+
+    els.transcriptWords.appendChild(wordSpan);
+
+    if (isEnd) {
+      const endHandle = document.createElement('span');
+      endHandle.className = 'trim-handle trim-handle-end';
+      endHandle.setAttribute('aria-hidden', 'true');
+      endHandle.textContent = ']';
+      els.transcriptWords.appendChild(endHandle);
+    }
+
+    if (idx < windowEnd) {
+      els.transcriptWords.appendChild(document.createTextNode(' '));
+    }
   }
+
+  state.activeSpokenWordIdx = null;
+  updateTranscriptSpokenHighlight();
 }
 
-async function handleWordTrimClick(clip, clickedIdx, currentStart, currentEnd, isGlobalWords) {
+async function handleTranscriptWordClick(clip, clickedIdx, token, currentStart, currentEnd, isGlobalWords) {
+  if (state.transcriptMode === 'seek') {
+    seekToSourceTime(Number(token.start ?? clip.start ?? 0));
+    return;
+  }
+
+  if (state.transcriptMode === 'emphasis') {
+    const key = normalizeTokenKey(token.word);
+    if (!key) return;
+    const expanded = [];
+    for (const item of Array.isArray(clip.emphasis_words) ? clip.emphasis_words : []) {
+      for (const part of String(item || '').split(/\s+/)) {
+        const k = normalizeTokenKey(part);
+        if (k && !expanded.includes(k)) expanded.push(k);
+      }
+    }
+    const nextEmphasis = expanded.includes(key)
+      ? expanded.filter((w) => w !== key)
+      : [...expanded, key];
+    await patchClip(clip.clip_id, { emphasis_words: nextEmphasis });
+    return;
+  }
+
   if (!isGlobalWords || currentStart === null || currentEnd === null) {
     showToast('Word-level trim requires full job transcript indices', 'error');
     return;
@@ -1157,33 +1898,20 @@ async function handleWordTrimClick(clip, clickedIdx, currentStart, currentEnd, i
 
   let nextStart = currentStart;
   let nextEnd = currentEnd;
-
-  if (state.trimMode === 'start') {
-    if (clickedIdx <= currentEnd) {
-      nextStart = clickedIdx;
-    } else {
-      nextEnd = clickedIdx;
-    }
+  if (state.transcriptMode === 'start') {
+    if (clickedIdx <= currentEnd) nextStart = clickedIdx;
+    else nextEnd = clickedIdx;
   } else {
-    if (clickedIdx >= currentStart) {
-      nextEnd = clickedIdx;
-    } else {
-      nextStart = clickedIdx;
-    }
+    if (clickedIdx >= currentStart) nextEnd = clickedIdx;
+    else nextStart = clickedIdx;
   }
+  if (nextStart === currentStart && nextEnd === currentEnd) return;
 
-  if (nextStart === currentStart && nextEnd === currentEnd) {
-    return;
-  }
-
-  await patchClip(clip.clip_id, {
-    start_word_idx: nextStart,
-    end_word_idx: nextEnd,
-  });
+  await patchClip(clip.clip_id, { start_word_idx: nextStart, end_word_idx: nextEnd });
 }
 
-function openInlineWordEditor(btn, clip, wordIdx, words) {
-  if (!btn || btn.querySelector('.word-inline-input')) return;
+function openInlineWordEditor(wordSpan, clip, wordIdx, words) {
+  if (!wordSpan || wordSpan.querySelector('.word-inline-input')) return;
   const originalText = String(words[wordIdx]?.word || '');
 
   const input = document.createElement('input');
@@ -1192,17 +1920,15 @@ function openInlineWordEditor(btn, clip, wordIdx, words) {
   input.className = 'word-inline-input';
   input.setAttribute('aria-label', `Edit word ${originalText}`);
 
-  btn.innerHTML = '';
-  btn.appendChild(input);
+  wordSpan.textContent = '';
+  wordSpan.appendChild(input);
   input.focus();
   input.select();
 
   let finished = false;
-
   const commit = async (saveChanges) => {
     if (finished) return;
     finished = true;
-
     const nextText = input.value.trim();
     if (saveChanges && nextText && nextText !== originalText) {
       if (state.job?.transcript?.words?.[wordIdx]) {
@@ -1236,44 +1962,387 @@ function openInlineWordEditor(btn, clip, wordIdx, words) {
       commit(false);
     }
   });
-
-  input.addEventListener('blur', () => {
-    commit(true);
-  });
+  input.addEventListener('blur', () => commit(true));
 }
 
-/* ---------- 9:16 Stage & Safe-Zone Overlay ---------- */
+function findActiveIntervalIndex(time, count, getStart, getEnd, preTol = 0, postTol = 0.04) {
+  let exactIdx = -1;
+  for (let i = 0; i < count; i += 1) {
+    const s = getStart(i);
+    const e = getEnd(i);
+    if (time >= s - 1e-6 && time <= e + 1e-6) {
+      exactIdx = i;
+    }
+  }
+  if (exactIdx >= 0) return exactIdx;
+
+  let tolIdx = -1;
+  for (let i = 0; i < count; i += 1) {
+    const s = getStart(i);
+    const e = getEnd(i);
+    if (time >= s - preTol && time <= e + postTol) {
+      tolIdx = i;
+    }
+  }
+  return tolIdx;
+}
+
+function updateTranscriptSpokenHighlight() {
+  if (!els.transcriptWords) return;
+  const words = els.transcriptWords.querySelectorAll('.t-word');
+  if (!words.length) return;
+
+  const t = state.playheadSourceTime;
+  const idx = findActiveIntervalIndex(
+    t,
+    words.length,
+    (i) => Number(words[i].dataset.start),
+    (i) => Number(words[i].dataset.end),
+    0.01,
+    0.04
+  );
+  const matchedIdx = idx >= 0 ? words[idx].dataset.wordIdx : null;
+  if (matchedIdx === state.activeSpokenWordIdx) return;
+  state.activeSpokenWordIdx = matchedIdx;
+  for (const el of words) {
+    el.classList.toggle('is-spoken', el.dataset.wordIdx === matchedIdx);
+  }
+}
+
+/* ---------- Anchored 56px Bottom Mini Timeline Strip ---------- */
+
+function renderMiniTimeline(clip) {
+  if (!els.miniTimelineTrack || !clip) return;
+  const bounds = getMiniTimelineBounds(clip);
+  const span = Math.max(0.1, bounds.end - bounds.start);
+  const clipStart = clamp(Number(clip.start ?? bounds.start), bounds.start, bounds.end);
+  const clipEnd = clamp(Number(clip.end ?? bounds.end), clipStart, bounds.end);
+
+  const leftPct = ((clipStart - bounds.start) / span) * 100;
+  const rightPct = ((bounds.end - clipEnd) / span) * 100;
+  const activePct = Math.max(0, 100 - leftPct - rightPct);
+
+  if (els.miniTimelineTailLeft) {
+    els.miniTimelineTailLeft.style.left = '0%';
+    els.miniTimelineTailLeft.style.width = `${leftPct.toFixed(3)}%`;
+  }
+  if (els.miniTimelineActive) {
+    els.miniTimelineActive.style.left = `${leftPct.toFixed(3)}%`;
+    els.miniTimelineActive.style.width = `${activePct.toFixed(3)}%`;
+  }
+  if (els.miniTimelineTailRight) {
+    els.miniTimelineTailRight.style.right = '0%';
+    els.miniTimelineTailRight.style.width = `${rightPct.toFixed(3)}%`;
+  }
+  if (els.miniTimelineBoundStart) {
+    els.miniTimelineBoundStart.style.left = `${leftPct.toFixed(3)}%`;
+  }
+  if (els.miniTimelineBoundEnd) {
+    els.miniTimelineBoundEnd.style.left = `${(leftPct + activePct).toFixed(3)}%`;
+  }
+
+  const gaps = getEffectiveSilenceGaps(clip);
+  if (els.miniTimelineGaps) {
+    els.miniTimelineGaps.innerHTML = '';
+    for (const gap of gaps) {
+      const gs = clamp(gap.start, bounds.start, bounds.end);
+      const ge = clamp(gap.end, gs, bounds.end);
+      if (ge <= gs) continue;
+      const band = document.createElement('div');
+      band.className = `timeline-gap-band ${clip.jump_cuts_enabled === false ? 'is-disabled' : ''}`;
+      band.style.left = `${(((gs - bounds.start) / span) * 100).toFixed(3)}%`;
+      band.style.width = `${Math.max(0.5, ((ge - gs) / span) * 100).toFixed(3)}%`;
+      band.title = `Silence ${formatTime(gap.start)} – ${formatTime(gap.end)}`;
+      els.miniTimelineGaps.appendChild(band);
+    }
+  }
+
+  if (els.timelineSilenceInfo) {
+    const totalCut = gaps.reduce((acc, g) => acc + Math.max(0, g.end - g.start), 0);
+    if (gaps.length > 0 && clip.jump_cuts_enabled !== false) {
+      els.timelineSilenceInfo.textContent = `${gaps.length} silence cut${gaps.length > 1 ? 's' : ''} · ${totalCut.toFixed(1)}s saved`;
+    } else if (gaps.length > 0) {
+      els.timelineSilenceInfo.textContent = `${gaps.length} silence gap${gaps.length > 1 ? 's' : ''} (jump-cuts off)`;
+    } else {
+      els.timelineSilenceInfo.textContent = 'Continuous speech';
+    }
+  }
+
+  if (els.miniTimelineBroll) {
+    els.miniTimelineBroll.innerHTML = '';
+    if (clip.broll_enabled !== false) {
+      const cues = Array.isArray(clip.broll_cues) ? clip.broll_cues : [];
+      for (const cue of cues) {
+        const cs = clamp(Number(cue.start ?? 0), bounds.start, bounds.end);
+        const ce = clamp(Number(cue.end ?? cs), cs, bounds.end);
+        if (ce <= cs) continue;
+        const mark = document.createElement('div');
+        mark.className = 'timeline-broll-marker';
+        mark.style.left = `${(((cs - bounds.start) / span) * 100).toFixed(3)}%`;
+        mark.style.width = `${Math.max(1.0, ((ce - cs) / span) * 100).toFixed(3)}%`;
+        mark.title = `B-Roll: ${cue.query || 'cue'} (${formatTime(cue.start)})`;
+        els.miniTimelineBroll.appendChild(mark);
+      }
+    }
+  }
+
+  updateTimelinePlayheadUI();
+}
+
+function updateTimelinePlayheadUI() {
+  const clip = getActiveClip();
+  if (!clip) return;
+  const bounds = getMiniTimelineBounds(clip);
+  const span = Math.max(0.1, bounds.end - bounds.start);
+  const pct = clamp(((state.playheadSourceTime - bounds.start) / span) * 100, 0, 100);
+
+  if (els.miniTimelinePlayhead) {
+    els.miniTimelinePlayhead.style.left = `${pct.toFixed(3)}%`;
+  }
+  if (els.miniTimelineTrack) {
+    els.miniTimelineTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
+  }
+  if (els.timelineCursorTime) {
+    els.timelineCursorTime.textContent = formatTime(state.playheadSourceTime);
+  }
+}
+
+/* ---------- Right Darkroom Stage, Transport & Live HTML Caption Layer ---------- */
+
+function initPlayheadForClip(clip) {
+  const keeps = getEffectiveKeeps(clip);
+  const map = buildTimelineMap(keeps);
+  state.playheadOutTime = 0;
+  state.playheadSourceTime = map.segments.length ? map.segments[0].start : Number(clip?.start ?? 0);
+  state.lastOverlaySig = '';
+}
+
+function getStageDuration(clip) {
+  if (state.stagePreviewMode === 'rendered' && els.clipVideo && Number.isFinite(els.clipVideo.duration) && els.clipVideo.duration > 0) {
+    return els.clipVideo.duration;
+  }
+  const map = buildTimelineMap(getEffectiveKeeps(clip));
+  if (map.outputDuration > 0) return map.outputDuration;
+  return Math.max(0.1, getClipDuration(clip));
+}
+
+function updateTransportButtonsUI() {
+  if (els.playIconSvg && els.pauseIconSvg) {
+    els.playIconSvg.classList.toggle('hidden', state.isPlaying);
+    els.pauseIconSvg.classList.toggle('hidden', !state.isPlaying);
+  }
+  if (els.playbackSpeedBtn) {
+    els.playbackSpeedBtn.textContent = `${state.playbackRate}x`;
+  }
+  if (els.volOnSvg && els.volOffSvg) {
+    els.volOnSvg.classList.toggle('hidden', state.isMuted);
+    els.volOffSvg.classList.toggle('hidden', !state.isMuted);
+  }
+}
+
+function updateTransportProgressUI() {
+  const clip = getActiveClip();
+  if (!clip) return;
+  const dur = Math.max(0.1, getStageDuration(clip));
+  const cur = clamp(state.playheadOutTime, 0, dur);
+  const pct = clamp((cur / dur) * 100, 0, 100);
+
+  if (els.stageScrubFill) {
+    els.stageScrubFill.style.width = `${pct.toFixed(2)}%`;
+  }
+  if (els.stageScrubTrack) {
+    els.stageScrubTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
+  }
+  if (els.stageTimecode) {
+    els.stageTimecode.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+  }
+}
+
+function renderLiveCaptionOverlay() {
+  const clip = getActiveClip();
+  if (!clip || !els.liveOverlayLayer) return;
+
+  const isLiveMode = state.stagePreviewMode === 'live';
+  els.liveOverlayLayer.classList.toggle('hidden', !isLiveMode);
+  if (!isLiveMode) return;
+
+  const kit = resolveKitByName(clip.preset || 'hormozi');
+  const keeps = getEffectiveKeeps(clip);
+  const map = buildTimelineMap(keeps);
+  const outTime = clamp(state.playheadOutTime, 0, Math.max(0.1, map.outputDuration || getClipDuration(clip)));
+
+  // Layout badge + active B-Roll / silence indicators
+  if (els.liveLayoutBadge) {
+    const modeNames = { auto: 'AUTO', single: 'SINGLE', split: '2-UP SPLIT', screenshare: 'SCREEN + CAM' };
+    els.liveLayoutBadge.textContent = modeNames[clip.layout_mode || 'auto'] || 'AUTO';
+  }
+  if (els.liveBrollBadge) {
+    const cues = clip.broll_enabled !== false && Array.isArray(clip.broll_cues) ? clip.broll_cues : [];
+    const activeCue = cues.find((c) => state.playheadSourceTime >= c.start && state.playheadSourceTime <= c.end);
+    els.liveBrollBadge.classList.toggle('hidden', !activeCue);
+    if (activeCue) els.liveBrollBadge.textContent = `B-ROLL: ${activeCue.query || 'clip'}`;
+  }
+  if (els.liveSilenceBadge) {
+    const gaps = getEffectiveSilenceGaps(clip);
+    const inGap = gaps.some((g) => state.playheadSourceTime > g.start && state.playheadSourceTime < g.end);
+    els.liveSilenceBadge.classList.toggle('hidden', !inGap);
+  }
+
+  // Watermark
+  if (els.liveWatermark) {
+    const wm = String(kit.watermark_text || '').trim();
+    els.liveWatermark.classList.toggle('hidden', !wm);
+    if (wm) els.liveWatermark.textContent = wm;
+  }
+
+  // 2.5s Hook Banner
+  const hookRaw =
+    document.activeElement === els.clipHookBannerInput
+      ? els.clipHookBannerInput.value
+      : clip.hook_banner || '';
+  const hookText = String(hookRaw || '').trim();
+  const hookDur = Number(kit.hook_duration_sec ?? 2.5);
+  const showHook = Boolean(hookText) && kit.hook_banner_enabled !== false && outTime <= hookDur + 0.001;
+
+  if (els.liveHookBanner) {
+    els.liveHookBanner.classList.toggle('hidden', !showHook);
+    if (showHook) {
+      const displayHook = kit.uppercase !== false ? hookText.toUpperCase() : hookText;
+      els.liveHookBanner.textContent = displayHook;
+      els.liveHookBanner.style.backgroundColor = assColorToCssRgba(
+        kit.hook_back_color || '&H80000000',
+        'rgba(0,0,0,0.72)'
+      );
+      const fontSpec = resolveCssFontSpec(kit.font_name);
+      els.liveHookBanner.style.fontFamily = fontSpec.family;
+    }
+  }
+
+  // Word-Pop Captions
+  if (!els.liveCaptionBox) return;
+  if (clip.captions_enabled === false) {
+    els.liveCaptionBox.classList.add('hidden');
+    state.lastOverlaySig = 'captions-off';
+    return;
+  }
+
+  const clipWords = getClipWordList(clip);
+  const mappedWords = mapWordsToOutput(clipWords, map);
+  const chunks = chunkWordsForStage(mappedWords, kit.uppercase !== false);
+
+  const activeChunkIdx = findActiveIntervalIndex(
+    outTime,
+    chunks.length,
+    (i) => chunks[i].start,
+    (i) => chunks[i].end,
+    0.02,
+    0.06
+  );
+  const activeChunk = activeChunkIdx >= 0 ? chunks[activeChunkIdx] : null;
+
+  if (!activeChunk) {
+    els.liveCaptionBox.classList.add('hidden');
+    state.lastOverlaySig = 'no-chunk';
+    return;
+  }
+
+  let activeWordIdx = findActiveIntervalIndex(
+    outTime,
+    activeChunk.words.length,
+    (i) => activeChunk.words[i].start,
+    (i) => activeChunk.words[i].end,
+    0.02,
+    0.05
+  );
+  if (activeWordIdx < 0) {
+    for (let i = activeChunk.words.length - 1; i >= 0; i -= 1) {
+      if (outTime >= activeChunk.words[i].start) {
+        activeWordIdx = i;
+        break;
+      }
+    }
+  }
+
+  const sig = `${clip.clip_id}:${kit.name}:${activeChunkIdx}:${activeWordIdx}:${activeChunk.words.map((w) => w.word).join('|')}:${(clip.emphasis_words || []).join(',')}`;
+  if (sig === state.lastOverlaySig) {
+    els.liveCaptionBox.classList.remove('hidden');
+    return;
+  }
+  state.lastOverlaySig = sig;
+
+  const isPillbox = Number(kit.border_style) === 3;
+  const fontSpec = resolveCssFontSpec(kit.font_name);
+  const primaryHex = assColorToHex(kit.primary_color || '&H00FFFFFF');
+  const highlightHex = assColorToHex(kit.highlight_color || '&H0000FFFF');
+  const outlineCss = assColorToCssRgba(kit.outline_color || '&H00000000', '#000000');
+  const marginVPct = clamp((Number(kit.margin_v ?? 420) / 1920) * 100, 5, 55);
+  const emphasisSet = buildEmphasisSet(clip.emphasis_words);
+
+  els.liveCaptionBox.className = `live-caption-box ${isPillbox ? 'is-pillbox' : ''}`.trim();
+  els.liveCaptionBox.style.bottom = `${marginVPct.toFixed(3)}%`;
+  els.liveCaptionBox.style.fontFamily = fontSpec.family;
+  els.liveCaptionBox.style.fontWeight = String(fontSpec.weight);
+  els.liveCaptionBox.style.backgroundColor = isPillbox
+    ? assColorToCssRgba(kit.back_color || '&H80000000', 'rgba(0,0,0,0.85)')
+    : 'transparent';
+  els.liveCaptionBox.innerHTML = '';
+
+  activeChunk.words.forEach((tok, idx) => {
+    const span = document.createElement('span');
+    const isActiveWord = idx === activeWordIdx;
+    const isEmph = emphasisSet.has(normalizeTokenKey(tok.word));
+    span.className = `live-cap-word ${isActiveWord ? 'is-active' : ''}`.trim();
+    span.textContent = tok.word;
+    span.style.color = isActiveWord || isEmph ? highlightHex : primaryHex;
+    if (!isPillbox) {
+      span.style.textShadow = `0 1px 2px ${outlineCss}, 0 0 4px ${outlineCss}`;
+    }
+    els.liveCaptionBox.appendChild(span);
+  });
+}
 
 function renderStage() {
   const clip = getActiveClip();
   if (!clip || !state.activeJobId) return;
 
+  const playable = hasPlayableMp4(clip);
+  const working = isClipWorking(clip);
+  const dirty = isClipDirty(clip);
   const renderStatus = String(clip.render_status || 'idle').toLowerCase();
-  const isRendered = renderStatus === 'rendered' || Boolean(clip.render_result?.output_path && renderStatus !== 'rendering' && renderStatus !== 'queued');
-  const isWorking = renderStatus === 'queued' || renderStatus === 'rendering';
 
-  if (els.safeZoneHookPreview) {
-    els.safeZoneHookPreview.textContent = clip.hook_banner || clip.title || 'HOOK BANNER PREVIEW';
+  if (!playable) {
+    state.stagePreviewMode = 'live';
+    state.stagePreviewManual = false;
+  } else if (!state.stagePreviewManual) {
+    state.stagePreviewMode = dirty ? 'live' : 'rendered';
   }
-  if (els.safeZoneTitlePreview) {
-    const tags = Array.isArray(clip.hashtags) ? clip.hashtags.join(' ') : '';
-    els.safeZoneTitlePreview.textContent = `${clip.title || 'Short Title'} ${tags}`.trim();
+
+  // Stage top micro-bar controls
+  if (els.stageModeLiveBtn) {
+    els.stageModeLiveBtn.classList.toggle('is-active', state.stagePreviewMode === 'live');
   }
+  if (els.stageModeRenderedBtn) {
+    els.stageModeRenderedBtn.disabled = !playable;
+    els.stageModeRenderedBtn.classList.toggle('is-active', state.stagePreviewMode === 'rendered');
+  }
+
   if (els.safeZoneOverlay) {
     els.safeZoneOverlay.classList.toggle('hidden', !state.safeZoneVisible);
   }
   if (els.safeZoneToggleBtn) {
     els.safeZoneToggleBtn.setAttribute('aria-pressed', state.safeZoneVisible ? 'true' : 'false');
-    els.safeZoneToggleBtn.classList.toggle('border-indigo-500', state.safeZoneVisible);
-    els.safeZoneToggleBtn.classList.toggle('bg-indigo-500/15', state.safeZoneVisible);
-    els.safeZoneToggleBtn.classList.toggle('text-indigo-200', state.safeZoneVisible);
+    els.safeZoneToggleBtn.classList.toggle('is-active', state.safeZoneVisible);
+  }
+  if (els.safeZoneTitlePreview) {
+    const tags = Array.isArray(clip.hashtags) ? clip.hashtags.join(' ') : '';
+    els.safeZoneTitlePreview.textContent = `${clip.title || 'Short Title'} ${tags}`.trim();
   }
 
   const videoUrlBase =
     clip.render_result?.video_url ||
     `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}/video`;
 
-  if (isRendered && els.clipVideo) {
+  if (playable && state.stagePreviewMode === 'rendered' && els.clipVideo) {
     const buster = state.videoCacheBusters.get(clip.clip_id);
     const sep = videoUrlBase.includes('?') ? '&' : '?';
     const targetSrc = buster ? `${videoUrlBase}${sep}v=${buster}` : videoUrlBase;
@@ -1284,104 +2353,234 @@ function renderStage() {
       els.clipVideo.src = targetSrc;
       els.clipVideo.load();
     }
-
+    els.clipVideo.playbackRate = state.playbackRate;
+    els.clipVideo.muted = state.isMuted;
     els.clipVideo.classList.remove('hidden');
-    if (els.videoPlaceholder) els.videoPlaceholder.classList.add('hidden');
-
-    const metaParts = ['1080×1920'];
-    if (clip.render_result?.encoder_used) metaParts.push(clip.render_result.encoder_used);
-    if (clip.render_result?.file_size_bytes) metaParts.push(formatBytes(clip.render_result.file_size_bytes));
-    if (els.stageRenderMeta) els.stageRenderMeta.textContent = metaParts.join(' • ');
+    if (els.liveStageBackdrop) els.liveStageBackdrop.classList.add('hidden');
   } else {
     if (els.clipVideo) {
-      if (els.clipVideo.dataset.loadedKey) {
+      if (!playable && els.clipVideo.dataset.loadedKey) {
         els.clipVideo.pause();
         els.clipVideo.removeAttribute('src');
         els.clipVideo.removeAttribute('data-loaded-key');
         els.clipVideo.load();
+      } else if (!els.clipVideo.paused) {
+        els.clipVideo.pause();
       }
       els.clipVideo.classList.add('hidden');
     }
-    if (els.videoPlaceholder) els.videoPlaceholder.classList.remove('hidden');
+    if (els.liveStageBackdrop) els.liveStageBackdrop.classList.remove('hidden');
 
     if (els.placeholderTitle) {
-      els.placeholderTitle.textContent = isWorking
+      els.placeholderTitle.textContent = working
         ? renderStatus === 'queued'
-          ? 'Queued for single-pass render...'
-          : 'Rendering 9:16 Short...'
+          ? 'Queued for single-pass render'
+          : 'Rendering 9:16 Short'
         : renderStatus === 'failed'
         ? 'Render failed'
-        : clip.title || 'Clip not rendered yet';
+        : clip.title || 'Live Stage Preview';
     }
     if (els.placeholderSubtitle) {
       els.placeholderSubtitle.textContent =
         renderStatus === 'failed'
-          ? clip.render_error || 'Check server logs and retry render.'
-          : 'Render this Short to preview dynamic crop, B-roll, and word-pop captions.';
+          ? clip.render_error || 'Check logs and retry render.'
+          : dirty
+          ? 'Modified since last render — previewing live captions'
+          : 'Press Space to preview captions and hook timing';
     }
     if (els.placeholderProgressWrap) {
-      els.placeholderProgressWrap.classList.toggle('hidden', !isWorking);
+      els.placeholderProgressWrap.classList.toggle('hidden', !working);
     }
-    if (isWorking) {
+    if (working) {
       const pct = clamp(Number(clip.render_progress ?? 0), 0, 100);
       if (els.placeholderProgressLabel) {
-        els.placeholderProgressLabel.textContent = renderStatus === 'queued' ? 'Waiting in worker queue' : 'Encoding FFmpeg pass';
+        els.placeholderProgressLabel.textContent =
+          renderStatus === 'queued' ? 'Waiting in worker queue' : 'Encoding FFmpeg pass';
       }
       if (els.placeholderProgressPct) els.placeholderProgressPct.textContent = `${Math.round(pct)}%`;
       if (els.placeholderProgressBar) els.placeholderProgressBar.style.width = `${pct}%`;
     }
-    if (els.stageRenderBtn) {
-      els.stageRenderBtn.disabled = isWorking;
-      els.stageRenderBtn.textContent = isWorking ? 'Rendering...' : 'Render This Clip';
-    }
-    if (els.stageRenderMeta) {
-      els.stageRenderMeta.textContent = `1080×1920 • ${clip.preset || 'hormozi'} preset`;
+  }
+
+  // Spec readout
+  if (els.stageRenderMeta) {
+    if (playable && !dirty) {
+      const parts = ['1080×1920'];
+      if (clip.render_result?.encoder_used) parts.push(clip.render_result.encoder_used);
+      if (clip.render_result?.file_size_bytes) parts.push(formatBytes(clip.render_result.file_size_bytes));
+      els.stageRenderMeta.textContent = parts.join(' · ');
+    } else if (playable && dirty) {
+      els.stageRenderMeta.textContent = `1080×1920 · Modified`;
+    } else {
+      els.stageRenderMeta.textContent = `1080×1920 · ${clip.preset || 'hormozi'} · Draft`;
     }
   }
 
-  // Action footer buttons
+  // Action Row
   if (els.renderOneBtn) {
-    els.renderOneBtn.disabled = isWorking;
-    els.renderOneBtn.textContent = isWorking ? 'Rendering...' : isRendered ? 'Re-render Clip' : 'Render Clip';
+    els.renderOneBtn.disabled = working;
+    els.renderOneBtn.textContent = working
+      ? `Rendering ${Math.round(Number(clip.render_progress ?? 0))}%`
+      : dirty || renderStatus === 'failed'
+      ? 'Re-render Clip'
+      : 'Render Clip';
   }
   if (els.downloadMp4Btn) {
-    if (isRendered) {
+    if (playable) {
       els.downloadMp4Btn.href = `${videoUrlBase}?download=1`;
       els.downloadMp4Btn.setAttribute('aria-disabled', 'false');
-      els.downloadMp4Btn.classList.remove('pointer-events-none', 'opacity-45');
+      els.downloadMp4Btn.classList.remove('is-disabled');
     } else {
       els.downloadMp4Btn.href = '#';
       els.downloadMp4Btn.setAttribute('aria-disabled', 'true');
-      els.downloadMp4Btn.classList.add('pointer-events-none', 'opacity-45');
+      els.downloadMp4Btn.classList.add('is-disabled');
     }
-  }
-  if (els.openUploadModalBtn) {
-    els.openUploadModalBtn.disabled = !isRendered;
   }
 
-  // Upload status banner
-  if (els.uploadStatusBanner) {
-    if (clip.upload_status === 'uploaded' && clip.upload_result) {
-      const vid = clip.upload_result.id || clip.upload_result.video_id || '';
-      const url = clip.upload_result.url || (vid ? `https://youtube.com/shorts/${vid}` : '');
-      els.uploadStatusBanner.className =
-        'rounded-xl px-3 py-2 text-xs border bg-emerald-500/10 border-emerald-500/35 text-emerald-300';
-      els.uploadStatusBanner.textContent = url
-        ? `Uploaded to YouTube: ${url}`
-        : 'Uploaded to YouTube successfully.';
-      els.uploadStatusBanner.classList.remove('hidden');
-    } else if (clip.upload_status === 'failed' && clip.upload_result?.error) {
-      els.uploadStatusBanner.className =
-        'rounded-xl px-3 py-2 text-xs border bg-rose-500/10 border-rose-500/35 text-rose-300';
-      els.uploadStatusBanner.textContent = `Upload failed: ${clip.upload_result.error}`;
-      els.uploadStatusBanner.classList.remove('hidden');
-    } else {
-      els.uploadStatusBanner.classList.add('hidden');
+  updateTransportButtonsUI();
+  updateTransportProgressUI();
+  renderLiveCaptionOverlay();
+  updateTimelinePlayheadUI();
+  updateTranscriptSpokenHighlight();
+}
+
+/* ---------- Playback Clock & Seeking ---------- */
+
+function stopClockLoop() {
+  if (state.rafId !== null) {
+    window.cancelAnimationFrame(state.rafId);
+    state.rafId = null;
+  }
+  state.lastTickTs = null;
+}
+
+function tickClock(ts) {
+  if (!state.isPlaying) {
+    stopClockLoop();
+    return;
+  }
+  const clip = getActiveClip();
+  if (!clip) {
+    pauseStage();
+    return;
+  }
+
+  if (state.stagePreviewMode === 'rendered' && els.clipVideo && !els.clipVideo.classList.contains('hidden')) {
+    const outTime = Number(els.clipVideo.currentTime || 0);
+    const map = buildTimelineMap(getEffectiveKeeps(clip));
+    state.playheadOutTime = outTime;
+    state.playheadSourceTime = unmapOutputToSource(outTime, map);
+  } else {
+    const dt = state.lastTickTs === null ? 0 : Math.min(0.1, (ts - state.lastTickTs) / 1000);
+    state.lastTickTs = ts;
+    const dur = Math.max(0.1, getStageDuration(clip));
+    let nextOut = state.playheadOutTime + dt * state.playbackRate;
+    if (nextOut >= dur) {
+      nextOut = 0;
+      state.isPlaying = false;
     }
+    const map = buildTimelineMap(getEffectiveKeeps(clip));
+    state.playheadOutTime = nextOut;
+    state.playheadSourceTime = unmapOutputToSource(nextOut, map);
+  }
+
+  updateTransportButtonsUI();
+  updateTransportProgressUI();
+  updateTimelinePlayheadUI();
+  updateTranscriptSpokenHighlight();
+  renderLiveCaptionOverlay();
+
+  if (state.isPlaying) {
+    state.rafId = window.requestAnimationFrame(tickClock);
+  } else {
+    stopClockLoop();
   }
 }
 
-/* ---------- Mutations ---------- */
+function playStage() {
+  const clip = getActiveClip();
+  if (!clip) return;
+  if (state.stagePreviewMode === 'rendered' && els.clipVideo && !els.clipVideo.classList.contains('hidden')) {
+    els.clipVideo.playbackRate = state.playbackRate;
+    els.clipVideo.muted = state.isMuted;
+    const dur = getStageDuration(clip);
+    if (state.playheadOutTime >= dur - 0.05) {
+      els.clipVideo.currentTime = 0;
+      state.playheadOutTime = 0;
+    }
+    els.clipVideo.play().catch(() => {});
+  }
+  state.isPlaying = true;
+  state.lastTickTs = null;
+  updateTransportButtonsUI();
+  if (state.rafId === null) {
+    state.rafId = window.requestAnimationFrame(tickClock);
+  }
+}
+
+function pauseStage() {
+  state.isPlaying = false;
+  stopClockLoop();
+  if (els.clipVideo && !els.clipVideo.paused) {
+    els.clipVideo.pause();
+  }
+  updateTransportButtonsUI();
+}
+
+function togglePlayPause() {
+  if (state.isPlaying) pauseStage();
+  else playStage();
+}
+
+function seekToOutputTime(outTime) {
+  const clip = getActiveClip();
+  if (!clip) return;
+  const dur = Math.max(0.1, getStageDuration(clip));
+  const clampedOut = clamp(Number(outTime || 0), 0, dur);
+  const map = buildTimelineMap(getEffectiveKeeps(clip));
+
+  state.playheadOutTime = clampedOut;
+  state.playheadSourceTime = unmapOutputToSource(clampedOut, map);
+
+  if (state.stagePreviewMode === 'rendered' && els.clipVideo && !els.clipVideo.classList.contains('hidden')) {
+    if (Number.isFinite(els.clipVideo.duration) && els.clipVideo.duration > 0) {
+      els.clipVideo.currentTime = clamp(clampedOut, 0, els.clipVideo.duration);
+    } else {
+      els.clipVideo.currentTime = clampedOut;
+    }
+  }
+
+  updateTransportProgressUI();
+  updateTimelinePlayheadUI();
+  updateTranscriptSpokenHighlight();
+  renderLiveCaptionOverlay();
+}
+
+function seekToSourceTime(sourceTime) {
+  const clip = getActiveClip();
+  if (!clip) return;
+  const map = buildTimelineMap(getEffectiveKeeps(clip));
+  const outTime = clampSourceToOutput(sourceTime, map);
+  state.playheadSourceTime = Number(sourceTime);
+  state.playheadOutTime = outTime;
+
+  if (state.stagePreviewMode === 'rendered' && els.clipVideo && !els.clipVideo.classList.contains('hidden')) {
+    els.clipVideo.currentTime = outTime;
+  }
+
+  updateTransportProgressUI();
+  updateTimelinePlayheadUI();
+  updateTranscriptSpokenHighlight();
+  renderLiveCaptionOverlay();
+}
+
+function seekByDelta(deltaSec) {
+  const clip = getActiveClip();
+  if (!clip) return;
+  seekToOutputTime(state.playheadOutTime + deltaSec);
+}
+
+/* ---------- Mutations & API Actions ---------- */
 
 function setAnalyzeBusy(busy) {
   state.isAnalyzing = Boolean(busy);
@@ -1406,9 +2605,24 @@ async function patchClip(clipId, payload, options = {}) {
     );
     if (updated && updated.clip_id) {
       mergeClipIntoJob(updated);
+      if (
+        (payload.word_index !== undefined || payload.word_edits !== undefined) &&
+        Array.isArray(state.job?.clips) &&
+        state.job.clips.length > 1
+      ) {
+        try {
+          const fresh = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
+          if (fresh && fresh.job_id === state.activeJobId) {
+            state.job = fresh;
+          }
+        } catch {
+          // Ignore secondary refresh issue
+        }
+      }
       renderClipList();
       if (state.activeClipId === clipId) {
-        renderInspector(updated);
+        renderInspector(getActiveClip() || updated);
+        renderMiniTimeline(getActiveClip() || updated);
         renderStage();
       }
     }
@@ -1424,7 +2638,6 @@ async function patchClip(clipId, payload, options = {}) {
 async function triggerRender(clipIds) {
   if (!state.activeJobId || !Array.isArray(clipIds) || clipIds.length === 0) return;
   try {
-    // Optimistically mark queued in UI
     for (const cid of clipIds) {
       const clip = (state.job?.clips || []).find((c) => c.clip_id === cid);
       if (clip) {
@@ -1433,6 +2646,7 @@ async function triggerRender(clipIds) {
       }
     }
     renderClipList();
+    renderInspectorHeader(getActiveClip());
     renderStage();
 
     await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/render`, {
@@ -1448,7 +2662,7 @@ async function triggerRender(clipIds) {
   }
 }
 
-/* ---------- Intake & Dropzone ---------- */
+/* ---------- Intake & Modals ---------- */
 
 function setSelectedFile(file) {
   state.selectedFile = file || null;
@@ -1463,6 +2677,20 @@ function setSelectedFile(file) {
     els.clearFileBtn.classList.add('hidden');
     if (els.fileInput) els.fileInput.value = '';
   }
+}
+
+function openIntakeModal() {
+  if (!els.intakeModal) return;
+  if (els.analyzeCard && els.intakeModalSlot && els.analyzeCard.parentElement !== els.intakeModalSlot) {
+    els.intakeModalSlot.appendChild(els.analyzeCard);
+  }
+  if (els.cancelIntakeBtn) els.cancelIntakeBtn.classList.remove('hidden');
+  els.intakeModal.classList.remove('hidden');
+  els.sourceUrlInput?.focus();
+}
+
+function closeIntakeModal() {
+  if (els.intakeModal) els.intakeModal.classList.add('hidden');
 }
 
 async function handleAnalyzeSubmit(e) {
@@ -1495,17 +2723,19 @@ async function handleAnalyzeSubmit(e) {
       clips: [],
     };
     if (job.job_id) {
+      closeIntakeModal();
+      if (els.sourceUrlInput) els.sourceUrlInput.value = '';
+      if (els.customPromptInput) els.customPromptInput.value = '';
+      setSelectedFile(null);
       applyLoadedJob(job);
       await fetchJobs().catch(() => {});
-      showToast('Analysis started — streaming progress live', 'success');
+      showToast('Analysis started', 'success');
     }
   } catch (err) {
     setAnalyzeBusy(false);
     showToast(err.message || 'Analyze request failed', 'error');
   }
 }
-
-/* ---------- Modals: Brand Kit & YouTube Upload ---------- */
 
 function updateBrandKitPreview() {
   if (!els.bkPrimaryColor || !els.bkHighlightColor) return;
@@ -1518,6 +2748,7 @@ function updateBrandKitPreview() {
   const upper = els.bkUppercase ? els.bkUppercase.checked : true;
   const words = upper ? ['THIS', 'CHANGES', 'EVERYTHING'] : ['This', 'Changes', 'Everything'];
   const pillbox = els.bkBorderStyle && els.bkBorderStyle.value === '3';
+  const fontSpec = resolveCssFontSpec(els.bkFontName?.value || 'Montserrat-Black');
 
   if (els.previewPrimaryWord) {
     els.previewPrimaryWord.textContent = words[0];
@@ -1532,48 +2763,35 @@ function updateBrandKitPreview() {
     els.previewPrimaryWord2.style.color = primaryHex;
   }
   if (els.brandKitPreviewText) {
-    els.brandKitPreviewText.style.backgroundColor = pillbox ? 'rgba(0,0,0,0.75)' : 'transparent';
-    els.brandKitPreviewText.style.padding = pillbox ? '0.25rem 0.6rem' : '0';
-    els.brandKitPreviewText.style.borderRadius = pillbox ? '0.5rem' : '0';
+    els.brandKitPreviewText.style.fontFamily = fontSpec.family;
+    els.brandKitPreviewText.style.fontWeight = String(fontSpec.weight);
+    els.brandKitPreviewText.style.backgroundColor = pillbox ? 'rgba(0,0,0,0.8)' : 'transparent';
+    els.brandKitPreviewText.style.padding = pillbox ? '5px 12px' : '0';
+    els.brandKitPreviewText.style.borderRadius = pillbox ? '6px' : '0';
   }
 }
 
 function openBrandKitModal() {
   if (!els.brandKitModal) return;
   const activeClip = getActiveClip();
-  const activePresetName = activeClip?.preset || 'hormozi';
-  const existing = state.brandKits.find((k) => k?.name === activePresetName);
+  const existing = resolveKitByName(activeClip?.preset || 'hormozi');
 
-  if (existing) {
-    if (els.bkName) els.bkName.value = `${existing.name}-custom`;
-    if (els.bkFontName) els.bkFontName.value = existing.font_name || 'Montserrat-Black';
-    if (els.bkFontSize) els.bkFontSize.value = String(existing.font_size ?? 76);
-    if (els.bkMarginV) els.bkMarginV.value = String(existing.margin_v ?? 420);
-    if (els.bkPrimaryColor) els.bkPrimaryColor.value = assColorToHex(existing.primary_color);
-    if (els.bkHighlightColor) els.bkHighlightColor.value = assColorToHex(existing.highlight_color);
-    if (els.bkOutlineWidth) els.bkOutlineWidth.value = String(existing.outline_width ?? 6);
-    if (els.bkBorderStyle) els.bkBorderStyle.value = String(existing.border_style ?? 1);
-    if (els.bkMusicVolume) els.bkMusicVolume.value = String(existing.music_volume ?? 0.22);
-    if (els.bkWatermarkText) els.bkWatermarkText.value = existing.watermark_text || '';
-    if (els.bkUppercase) els.bkUppercase.checked = existing.uppercase !== false;
-    if (els.bkHookEnabled) els.bkHookEnabled.checked = existing.hook_banner_enabled !== false;
-  } else {
-    if (els.bkName) els.bkName.value = 'creator-kit';
-    if (els.bkFontName) els.bkFontName.value = 'Montserrat-Black';
-    if (els.bkFontSize) els.bkFontSize.value = '76';
-    if (els.bkMarginV) els.bkMarginV.value = '420';
-    if (els.bkPrimaryColor) els.bkPrimaryColor.value = '#ffffff';
-    if (els.bkHighlightColor) els.bkHighlightColor.value = '#ffff00';
-    if (els.bkOutlineWidth) els.bkOutlineWidth.value = '6';
-    if (els.bkBorderStyle) els.bkBorderStyle.value = '1';
-    if (els.bkMusicVolume) els.bkMusicVolume.value = '0.22';
-    if (els.bkWatermarkText) els.bkWatermarkText.value = '';
-    if (els.bkUppercase) els.bkUppercase.checked = true;
-    if (els.bkHookEnabled) els.bkHookEnabled.checked = true;
-  }
+  if (els.bkName) els.bkName.value = `${existing.name}-custom`;
+  if (els.bkFontName) els.bkFontName.value = existing.font_name || 'Montserrat-Black';
+  if (els.bkFontSize) els.bkFontSize.value = String(existing.font_size ?? 76);
+  if (els.bkMarginV) els.bkMarginV.value = String(existing.margin_v ?? 420);
+  if (els.bkPrimaryColor) els.bkPrimaryColor.value = assColorToHex(existing.primary_color);
+  if (els.bkHighlightColor) els.bkHighlightColor.value = assColorToHex(existing.highlight_color);
+  if (els.bkOutlineWidth) els.bkOutlineWidth.value = String(existing.outline_width ?? 6);
+  if (els.bkBorderStyle) els.bkBorderStyle.value = String(existing.border_style ?? 1);
+  if (els.bkMusicVolume) els.bkMusicVolume.value = String(existing.music_volume ?? 0.22);
+  if (els.bkWatermarkText) els.bkWatermarkText.value = existing.watermark_text || '';
+  if (els.bkUppercase) els.bkUppercase.checked = existing.uppercase !== false;
+  if (els.bkHookEnabled) els.bkHookEnabled.checked = existing.hook_banner_enabled !== false;
 
   updateBrandKitPreview();
   els.brandKitModal.classList.remove('hidden');
+  els.bkName?.focus();
 }
 
 function closeBrandKitModal() {
@@ -1625,7 +2843,6 @@ async function handleBrandKitSubmit(e) {
     });
     const savedName = res?.brand_kit?.name || res?.name || name;
     await fetchBrandKits();
-
     const activeClip = getActiveClip();
     if (activeClip) {
       await patchClip(activeClip.clip_id, { preset: savedName });
@@ -1639,27 +2856,26 @@ async function handleBrandKitSubmit(e) {
   }
 }
 
-function openUploadModal() {
-  const clip = getActiveClip();
-  if (!clip || !els.uploadModal) return;
-
-  if (els.uploadTitleInput) els.uploadTitleInput.value = clip.title || 'My Short #Shorts';
-  if (els.uploadDescInput) els.uploadDescInput.value = clip.description || '#Shorts';
-  if (els.uploadTagsInput) {
-    const tags = Array.isArray(clip.hashtags)
-      ? clip.hashtags.map((h) => String(h).replace(/^#/, '')).filter(Boolean)
-      : ['shorts'];
-    els.uploadTagsInput.value = tags.join(', ');
-  }
-  if (els.uploadPrivacySelect) els.uploadPrivacySelect.value = 'private';
-  if (els.uploadPublishAtInput) els.uploadPublishAtInput.value = '';
-  if (els.uploadModalAlert) els.uploadModalAlert.classList.add('hidden');
-
-  els.uploadModal.classList.remove('hidden');
+function openShortcutsModal() {
+  if (els.shortcutsModal) els.shortcutsModal.classList.remove('hidden');
 }
 
-function closeUploadModal() {
-  if (els.uploadModal) els.uploadModal.classList.add('hidden');
+function closeShortcutsModal() {
+  if (els.shortcutsModal) els.shortcutsModal.classList.add('hidden');
+}
+
+function closeAllModals() {
+  closeIntakeModal();
+  closeBrandKitModal();
+  closeShortcutsModal();
+}
+
+function isAnyModalOpen() {
+  return (
+    (els.intakeModal && !els.intakeModal.classList.contains('hidden')) ||
+    (els.brandKitModal && !els.brandKitModal.classList.contains('hidden')) ||
+    (els.shortcutsModal && !els.shortcutsModal.classList.contains('hidden'))
+  );
 }
 
 async function handleUploadSubmit(e) {
@@ -1667,12 +2883,9 @@ async function handleUploadSubmit(e) {
   const clip = getActiveClip();
   if (!clip || !state.activeJobId) return;
 
-  const title = (els.uploadTitleInput?.value || '').trim();
-  const description = (els.uploadDescInput?.value || '').trim();
-  const tags = String(els.uploadTagsInput?.value || '')
-    .split(',')
-    .map((t) => t.trim().replace(/^#/, ''))
-    .filter(Boolean);
+  const title = (els.publishTitleInput?.value || clip.title || 'My Short #Shorts').trim();
+  const description = (els.clipDescriptionInput?.value || '').trim();
+  const tags = parseHashtagsInput(els.clipHashtagsInput?.value || '').map((h) => h.replace(/^#/, ''));
   let privacyStatus = els.uploadPrivacySelect?.value || 'private';
   const rawPublishAt = (els.uploadPublishAtInput?.value || '').trim();
   let publishAt = null;
@@ -1709,12 +2922,10 @@ async function handleUploadSubmit(e) {
         }),
       }
     );
-
     clip.upload_status = 'uploaded';
     clip.upload_result = result?.upload_result || result;
-    renderStage();
-    closeUploadModal();
-    showToast('Short uploaded / scheduled to YouTube!', 'success');
+    renderPublishGuard(clip);
+    showToast('Short uploaded / scheduled to YouTube', 'success');
   } catch (err) {
     if (els.uploadModalAlert) {
       els.uploadModalAlert.textContent = err.message || 'YouTube upload failed';
@@ -1722,16 +2933,77 @@ async function handleUploadSubmit(e) {
     }
   } finally {
     if (els.submitUploadBtn) {
-      els.submitUploadBtn.disabled = false;
-      els.submitUploadBtn.textContent = 'Upload Short';
+      els.submitUploadBtn.disabled = !hasPlayableMp4(clip);
+      els.submitUploadBtn.textContent = 'Upload / Schedule to YouTube';
     }
   }
+}
+
+/* ---------- Scrubbers & Keyboard Shortcuts ---------- */
+
+function bindScrubberPointer(trackEl, onRatio) {
+  if (!trackEl) return;
+  let dragging = false;
+
+  const emitFromEvent = (clientX) => {
+    const rect = trackEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
+    onRatio(ratio);
+  };
+
+  trackEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    trackEl.setPointerCapture?.(e.pointerId);
+    emitFromEvent(e.clientX);
+  });
+
+  trackEl.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    emitFromEvent(e.clientX);
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    trackEl.releasePointerCapture?.(e.pointerId);
+  };
+  trackEl.addEventListener('pointerup', endDrag);
+  trackEl.addEventListener('pointercancel', endDrag);
+}
+
+function findWordIndexAtSourceTime(sourceTime, words) {
+  if (!Array.isArray(words) || !words.length) return null;
+  for (let i = 0; i < words.length; i += 1) {
+    if (sourceTime >= Number(words[i].start) && sourceTime <= Number(words[i].end)) {
+      return i;
+    }
+  }
+  let closestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < words.length; i += 1) {
+    const mid = (Number(words[i].start) + Number(words[i].end)) / 2;
+    const dist = Math.abs(mid - sourceTime);
+    if (dist < bestDist) {
+      bestDist = dist;
+      closestIdx = i;
+    }
+  }
+  return closestIdx;
+}
+
+function isEditableFocus(target) {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  const tag = String(target.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
 /* ---------- Event Wiring ---------- */
 
 function bindEvents() {
-  // Job selector
+  // Project switcher & top bar
   els.jobSelect?.addEventListener('change', async () => {
     const nextId = els.jobSelect.value;
     if (!nextId) return;
@@ -1742,38 +3014,38 @@ function bindEvents() {
     }
   });
 
-  // Dropzone & File Picker
+  els.newVideoBtn?.addEventListener('click', openIntakeModal);
+  els.closeIntakeModalBtn?.addEventListener('click', closeIntakeModal);
+  els.cancelIntakeBtn?.addEventListener('click', closeIntakeModal);
+  els.intakeModal?.addEventListener('click', (e) => {
+    if (e.target === els.intakeModal) closeIntakeModal();
+  });
+
+  // Dropzone & file picker
   els.dropZone?.addEventListener('click', (e) => {
     if (e.target === els.clearFileBtn) return;
     els.fileInput?.click();
   });
-
   els.dropZone?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       els.fileInput?.click();
     }
   });
-
   els.fileInput?.addEventListener('change', () => {
-    const file = els.fileInput.files?.[0] || null;
-    setSelectedFile(file);
+    setSelectedFile(els.fileInput.files?.[0] || null);
   });
-
   els.clearFileBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
     setSelectedFile(null);
   });
-
   els.dropZone?.addEventListener('dragover', (e) => {
     e.preventDefault();
     els.dropZone.classList.add('drag-over');
   });
-
   els.dropZone?.addEventListener('dragleave', () => {
     els.dropZone.classList.remove('drag-over');
   });
-
   els.dropZone?.addEventListener('drop', (e) => {
     e.preventDefault();
     els.dropZone.classList.remove('drag-over');
@@ -1781,10 +3053,9 @@ function bindEvents() {
     if (file) setSelectedFile(file);
   });
 
-  // Analyze submit
   els.analyzeForm?.addEventListener('submit', handleAnalyzeSubmit);
 
-  // Batch select & render
+  // Batch select & export
   els.selectAllClipsBtn?.addEventListener('click', async () => {
     const clips = getSortedClips();
     for (const clip of clips) {
@@ -1814,15 +3085,19 @@ function bindEvents() {
     await triggerRender(selectedIds);
   });
 
-  // Trim target toggle pills
-  els.trimStartPill?.addEventListener('click', () => {
-    state.trimMode = 'start';
-    updateTrimPillsUI();
+  // Center underline sub-tabs
+  els.centerTabs?.addEventListener('click', (e) => {
+    const tabBtn = e.target.closest('[data-tab]');
+    if (!tabBtn) return;
+    setActiveTab(tabBtn.dataset.tab);
   });
 
-  els.trimEndPill?.addEventListener('click', () => {
-    state.trimMode = 'end';
-    updateTrimPillsUI();
+  // Transcript mode & focus toggle
+  els.transcriptModeGroup?.addEventListener('click', (e) => {
+    const modeBtn = e.target.closest('[data-click-mode]');
+    if (!modeBtn) return;
+    state.transcriptMode = modeBtn.dataset.clickMode || 'seek';
+    updateTranscriptModeUI();
   });
 
   els.toggleFullTranscriptBtn?.addEventListener('click', () => {
@@ -1830,23 +3105,39 @@ function bindEvents() {
     renderTranscript(getActiveClip());
   });
 
-  // Inspector text fields (persist on change)
-  els.clipTitleInput?.addEventListener('change', async () => {
-    const clipId = els.clipTitleInput.dataset.clipId || getActiveClip()?.clip_id;
+  // Title sync & patch (header input + publish input)
+  const commitTitleChange = async (inputEl) => {
+    const clipId = inputEl?.dataset.clipId || getActiveClip()?.clip_id;
     if (!clipId) return;
-    await patchClip(clipId, { title: els.clipTitleInput.value.trim() });
+    const nextTitle = inputEl.value.trim();
+    if (els.clipTitleInput && els.clipTitleInput !== inputEl) els.clipTitleInput.value = nextTitle;
+    if (els.publishTitleInput && els.publishTitleInput !== inputEl) els.publishTitleInput.value = nextTitle;
+    await patchClip(clipId, { title: nextTitle });
+  };
+  els.clipTitleInput?.addEventListener('input', () => {
+    if (els.publishTitleInput) els.publishTitleInput.value = els.clipTitleInput.value;
   });
+  els.clipTitleInput?.addEventListener('change', () => commitTitleChange(els.clipTitleInput));
+  els.publishTitleInput?.addEventListener('input', () => {
+    if (els.clipTitleInput) els.clipTitleInput.value = els.publishTitleInput.value;
+  });
+  els.publishTitleInput?.addEventListener('change', () => commitTitleChange(els.publishTitleInput));
 
+  // Hook banner live input + persist on change
   els.clipHookBannerInput?.addEventListener('input', () => {
-    if (els.safeZoneHookPreview) {
-      els.safeZoneHookPreview.textContent = els.clipHookBannerInput.value.trim() || 'HOOK BANNER PREVIEW';
-    }
+    renderLiveCaptionOverlay();
   });
-
   els.clipHookBannerInput?.addEventListener('change', async () => {
     const clipId = els.clipHookBannerInput.dataset.clipId || getActiveClip()?.clip_id;
     if (!clipId) return;
     await patchClip(clipId, { hook_banner: els.clipHookBannerInput.value.trim() });
+  });
+
+  // SEO fields
+  els.clipDescriptionInput?.addEventListener('change', async () => {
+    const clipId = els.clipDescriptionInput.dataset.clipId || getActiveClip()?.clip_id;
+    if (!clipId) return;
+    await patchClip(clipId, { description: els.clipDescriptionInput.value.trim() });
   });
 
   els.clipHashtagsInput?.addEventListener('change', async () => {
@@ -1857,69 +3148,147 @@ function bindEvents() {
     await patchClip(clipId, { hashtags: tags });
   });
 
-  els.clipDescriptionInput?.addEventListener('change', async () => {
-    const clipId = els.clipDescriptionInput.dataset.clipId || getActiveClip()?.clip_id;
-    if (!clipId) return;
-    await patchClip(clipId, { description: els.clipDescriptionInput.value.trim() });
+  els.copyCaptionTagsBtn?.addEventListener('click', async () => {
+    const title = (els.publishTitleInput?.value || els.clipTitleInput?.value || '').trim();
+    const desc = (els.clipDescriptionInput?.value || '').trim();
+    const tags = (els.clipHashtagsInput?.value || '').trim();
+    const text = [title, desc, tags].filter(Boolean).join('\n\n');
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Copied caption & hashtags to clipboard', 'success');
+    } catch {
+      showToast('Clipboard copy unavailable', 'error');
+    }
   });
 
-  // Guarded video playback error handler
-  els.clipVideo?.addEventListener('error', () => {
-    if (!els.clipVideo?.getAttribute('src')) return;
-    showToast('Unable to stream clip MP4 preview', 'error');
-  });
-
-  // Preset select
-  els.clipPresetSelect?.addEventListener('change', async () => {
-    const clip = getActiveClip();
-    if (!clip) return;
-    await patchClip(clip.clip_id, { preset: els.clipPresetSelect.value });
-  });
-
-  // Layout mode pills
+  // Reframe layout cards
   els.layoutModeGroup?.addEventListener('click', async (e) => {
-    const pill = e.target.closest('.layout-pill');
-    if (!pill) return;
+    const card = e.target.closest('.layout-card');
+    if (!card) return;
     const clip = getActiveClip();
     if (!clip) return;
-    const mode = pill.dataset.layout;
+    const mode = card.dataset.layout;
     if (!mode || clip.layout_mode === mode) return;
     await patchClip(clip.clip_id, { layout_mode: mode });
   });
 
-  // Pipeline toggles
+  // Pipeline switches
   els.toggleJumpCuts?.addEventListener('change', async () => {
     const clip = getActiveClip();
     if (!clip) return;
     await patchClip(clip.clip_id, { jump_cuts_enabled: els.toggleJumpCuts.checked });
   });
-
   els.toggleBroll?.addEventListener('change', async () => {
     const clip = getActiveClip();
     if (!clip) return;
     await patchClip(clip.clip_id, { broll_enabled: els.toggleBroll.checked });
   });
-
   els.toggleCaptions?.addEventListener('change', async () => {
     const clip = getActiveClip();
     if (!clip) return;
     await patchClip(clip.clip_id, { captions_enabled: els.toggleCaptions.checked });
   });
 
-  // Safe-Zone Overlay toggle
+  // YouTube schedule auto-private when publishAt set
+  els.uploadPublishAtInput?.addEventListener('change', () => {
+    if ((els.uploadPublishAtInput.value || '').trim() && els.uploadPrivacySelect) {
+      els.uploadPrivacySelect.value = 'private';
+    }
+  });
+  els.uploadForm?.addEventListener('submit', handleUploadSubmit);
+
+  // Stage top micro-bar controls
   els.safeZoneToggleBtn?.addEventListener('click', () => {
     state.safeZoneVisible = !state.safeZoneVisible;
     renderStage();
   });
 
-  // Single-clip render buttons
-  const renderCurrentClip = async () => {
+  els.stageModeSwitch?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-stage-mode]');
+    if (!btn || btn.disabled) return;
+    const nextMode = btn.dataset.stageMode;
+    if (nextMode !== 'live' && nextMode !== 'rendered') return;
+    pauseStage();
+    state.stagePreviewMode = nextMode;
+    state.stagePreviewManual = true;
+    renderStage();
+  });
+
+  // Video element events
+  els.clipVideo?.addEventListener('loadedmetadata', () => {
+    if (
+      state.stagePreviewMode === 'rendered' &&
+      Number.isFinite(els.clipVideo.duration) &&
+      els.clipVideo.duration > 0 &&
+      state.playheadOutTime > 0
+    ) {
+      els.clipVideo.currentTime = clamp(state.playheadOutTime, 0, els.clipVideo.duration);
+    }
+    updateTransportProgressUI();
+  });
+  els.clipVideo?.addEventListener('timeupdate', () => {
+    if (state.stagePreviewMode !== 'rendered' || els.clipVideo.classList.contains('hidden')) return;
+    const clip = getActiveClip();
+    if (!clip) return;
+    const map = buildTimelineMap(getEffectiveKeeps(clip));
+    state.playheadOutTime = Number(els.clipVideo.currentTime || 0);
+    state.playheadSourceTime = unmapOutputToSource(state.playheadOutTime, map);
+    updateTransportProgressUI();
+    updateTimelinePlayheadUI();
+    updateTranscriptSpokenHighlight();
+  });
+  els.clipVideo?.addEventListener('ended', () => {
+    pauseStage();
+  });
+  els.clipVideo?.addEventListener('error', () => {
+    if (!els.clipVideo?.getAttribute('src')) return;
+    showToast('Unable to stream clip MP4 preview', 'error');
+  });
+
+  // Transport controls
+  els.playPauseBtn?.addEventListener('click', togglePlayPause);
+  els.seekBack5Btn?.addEventListener('click', () => seekByDelta(-5));
+  els.seekFwd5Btn?.addEventListener('click', () => seekByDelta(5));
+  els.playbackSpeedBtn?.addEventListener('click', () => {
+    const nextIdx = (PLAYBACK_RATES.indexOf(state.playbackRate) + 1) % PLAYBACK_RATES.length;
+    state.playbackRate = PLAYBACK_RATES[nextIdx];
+    if (els.clipVideo) els.clipVideo.playbackRate = state.playbackRate;
+    updateTransportButtonsUI();
+  });
+  els.muteBtn?.addEventListener('click', () => {
+    state.isMuted = !state.isMuted;
+    if (els.clipVideo) els.clipVideo.muted = state.isMuted;
+    updateTransportButtonsUI();
+  });
+
+  // Scrubbers: stage progress & 56px bottom mini timeline
+  bindScrubberPointer(els.stageScrubTrack, (ratio) => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    const dur = Math.max(0.1, getStageDuration(clip));
+    seekToOutputTime(ratio * dur);
+  });
+
+  bindScrubberPointer(els.miniTimelineTrack, (ratio) => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    const bounds = getMiniTimelineBounds(clip);
+    const srcTime = bounds.start + ratio * (bounds.end - bounds.start);
+    seekToSourceTime(srcTime);
+  });
+
+  // Stage Action Row
+  els.renderOneBtn?.addEventListener('click', async () => {
     const clip = getActiveClip();
     if (!clip) return;
     await triggerRender([clip.clip_id]);
-  };
-  els.stageRenderBtn?.addEventListener('click', renderCurrentClip);
-  els.renderOneBtn?.addEventListener('click', renderCurrentClip);
+  });
+
+  els.goToScheduleBtn?.addEventListener('click', () => {
+    setActiveTab('publish');
+    els.uploadPrivacySelect?.focus();
+  });
 
   // Brand Kit Modal
   els.openBrandKitBtn?.addEventListener('click', openBrandKitModal);
@@ -1930,29 +3299,87 @@ function bindEvents() {
     if (e.target === els.brandKitModal) closeBrandKitModal();
   });
   els.brandKitForm?.addEventListener('submit', handleBrandKitSubmit);
+  els.bkFontName?.addEventListener('change', updateBrandKitPreview);
   els.bkPrimaryColor?.addEventListener('input', updateBrandKitPreview);
   els.bkHighlightColor?.addEventListener('input', updateBrandKitPreview);
   els.bkUppercase?.addEventListener('change', updateBrandKitPreview);
   els.bkBorderStyle?.addEventListener('change', updateBrandKitPreview);
 
-  // Upload Modal
-  els.openUploadModalBtn?.addEventListener('click', openUploadModal);
-  els.closeUploadModalBtn?.addEventListener('click', closeUploadModal);
-  els.cancelUploadBtn?.addEventListener('click', closeUploadModal);
-  els.uploadModal?.addEventListener('click', (e) => {
-    if (e.target === els.uploadModal) closeUploadModal();
+  // Shortcuts Modal
+  els.openShortcutsBtn?.addEventListener('click', openShortcutsModal);
+  els.closeShortcutsModalBtn?.addEventListener('click', closeShortcutsModal);
+  els.shortcutsModal?.addEventListener('click', (e) => {
+    if (e.target === els.shortcutsModal) closeShortcutsModal();
   });
-  els.uploadForm?.addEventListener('submit', handleUploadSubmit);
 
-  // Escape closes modals
-  window.addEventListener('keydown', (e) => {
+  // Global Keyboard Shortcuts
+  window.addEventListener('keydown', async (e) => {
     if (e.key === 'Escape') {
-      closeBrandKitModal();
-      closeUploadModal();
+      if (isAnyModalOpen()) {
+        closeAllModals();
+      }
+      return;
+    }
+
+    if (isEditableFocus(e.target) || isEditableFocus(document.activeElement)) {
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) {
+      return;
+    }
+
+    if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+      e.preventDefault();
+      if (els.shortcutsModal?.classList.contains('hidden')) openShortcutsModal();
+      else closeShortcutsModal();
+      return;
+    }
+
+    if (isAnyModalOpen()) return;
+    const clip = getActiveClip();
+    if (!clip || !state.job) return;
+
+    const lower = e.key.toLowerCase();
+    if (e.code === 'Space' || e.key === ' ') {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (lower === 'j') {
+      e.preventDefault();
+      seekByDelta(-2);
+    } else if (lower === 'k') {
+      e.preventDefault();
+      pauseStage();
+    } else if (lower === 'l') {
+      e.preventDefault();
+      seekByDelta(2);
+    } else if (lower === 's') {
+      e.preventDefault();
+      state.safeZoneVisible = !state.safeZoneVisible;
+      renderStage();
+    } else if (e.key === '[' || e.key === ']') {
+      const words = Array.isArray(state.job?.transcript?.words) ? state.job.transcript.words : [];
+      if (!words.length) return;
+      e.preventDefault();
+      const idx = findWordIndexAtSourceTime(state.playheadSourceTime, words);
+      if (idx === null) return;
+      const { startIdx, endIdx } = resolveWordBounds(clip, words);
+      if (startIdx === null || endIdx === null) return;
+      if (e.key === '[') {
+        const nextStart = idx <= endIdx ? idx : endIdx;
+        if (nextStart !== startIdx) {
+          await patchClip(clip.clip_id, { start_word_idx: nextStart, end_word_idx: endIdx });
+        }
+      } else {
+        const nextEnd = idx >= startIdx ? idx : startIdx;
+        if (nextEnd !== endIdx) {
+          await patchClip(clip.clip_id, { start_word_idx: startIdx, end_word_idx: nextEnd });
+        }
+      }
     }
   });
 
   window.addEventListener('beforeunload', () => {
+    stopClockLoop();
     closeJobEvents();
   });
 }

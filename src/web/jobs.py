@@ -40,6 +40,7 @@ from src.contracts import (
 )
 from src.ffmpeg_utils import clamp_crop_x, ensure_even
 from src.ingest import is_remote_url
+from src.jumpcut import detect_keep_intervals
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,10 @@ _SAFE_BRAND_NAME_RE = re.compile(r"[^a-z0-9_-]+")
 _VALID_LAYOUT_MODES = frozenset({"auto", "single", "split", "screenshare"})
 _VALID_RENDER_STATUSES = frozenset({"idle", "queued", "rendering", "rendered", "failed"})
 _VALID_UPLOAD_STATUSES = frozenset({"idle", "uploading", "uploaded", "failed"})
+_MIN_SILENCE_GAP_SEC = 0.001
+_MIN_KEEP_INTERVAL_SEC = 1e-9
+_DEFAULT_JUMP_CUT_MIN_SILENCE_SEC = 0.50
+_DEFAULT_JUMP_CUT_PADDING_SEC = 0.12
 
 
 class JobNotFoundError(KeyError):
@@ -121,12 +126,94 @@ class ClipUIState(BaseModel):
     jump_cuts_enabled: bool = True
     broll_enabled: bool = True
     captions_enabled: bool = True
+    needs_rerender: bool = False
     render_status: Literal["idle", "queued", "rendering", "rendered", "failed"] = "idle"
     render_progress: int = Field(default=0, ge=0, le=100)
     render_error: str | None = None
     render_result: ClipRenderResultInfo | None = None
     upload_status: Literal["idle", "uploading", "uploaded", "failed"] = "idle"
     upload_result: dict[str, Any] | None = None
+
+
+def _resolve_effective_keeps(
+    clip: ClipCandidate,
+    words: Sequence[WordToken],
+    *,
+    min_silence_sec: float,
+    breath_buffer_sec: float,
+) -> list[KeepInterval]:
+    """Resolve sorted, clamped source-time keep intervals for one clip."""
+    if clip.end <= clip.start:
+        return []
+
+    if clip.keep_intervals:
+        clamped: list[tuple[float, float]] = []
+        for interval in clip.keep_intervals:
+            seg_start = max(clip.start, float(interval.start))
+            seg_end = min(clip.end, float(interval.end))
+            if seg_end - seg_start > _MIN_KEEP_INTERVAL_SEC:
+                clamped.append((seg_start, seg_end))
+        if clamped:
+            clamped.sort()
+            merged: list[tuple[float, float]] = []
+            for seg_start, seg_end in clamped:
+                if not merged or seg_start > merged[-1][1] + _MIN_KEEP_INTERVAL_SEC:
+                    merged.append((seg_start, seg_end))
+                else:
+                    prev_start, prev_end = merged[-1]
+                    merged[-1] = (prev_start, max(prev_end, seg_end))
+            resolved = [
+                KeepInterval(start=round(s, 9), end=round(e, 9))
+                for s, e in merged
+                if round(e, 9) > round(s, 9)
+            ]
+            if resolved:
+                return resolved
+
+    if words:
+        detected = detect_keep_intervals(
+            words,
+            clip_start=clip.start,
+            clip_end=clip.end,
+            min_silence_sec=min_silence_sec,
+            breath_buffer_sec=breath_buffer_sec,
+        )
+        if detected:
+            return detected
+
+    return [KeepInterval(start=clip.start, end=clip.end)]
+
+
+def _derive_silence_gaps(
+    clip_start: float,
+    clip_end: float,
+    effective_keeps: Sequence[KeepInterval],
+    *,
+    min_gap_sec: float = _MIN_SILENCE_GAP_SEC,
+) -> list[dict[str, float]]:
+    """Return complement silence gaps (> min_gap_sec) inside [clip_start, clip_end]."""
+    if clip_end <= clip_start:
+        return []
+    if not effective_keeps:
+        if clip_end - clip_start > min_gap_sec:
+            return [{"start": float(clip_start), "end": float(clip_end)}]
+        return []
+
+    gaps: list[dict[str, float]] = []
+    first_start = float(effective_keeps[0].start)
+    if first_start - clip_start > min_gap_sec:
+        gaps.append({"start": float(clip_start), "end": first_start})
+
+    for prev, curr in zip(effective_keeps, effective_keeps[1:], strict=False):
+        prev_end = float(prev.end)
+        curr_start = float(curr.start)
+        if curr_start - prev_end > min_gap_sec:
+            gaps.append({"start": prev_end, "end": curr_start})
+
+    last_end = float(effective_keeps[-1].end)
+    if clip_end - last_end > min_gap_sec:
+        gaps.append({"start": last_end, "end": float(clip_end)})
+    return gaps
 
 
 class JobRecord(BaseModel):
@@ -152,6 +239,16 @@ class JobRecord(BaseModel):
     vocal_peaks: list[VocalPeak] = Field(default_factory=list)
     candidates: list[ClipCandidate] = Field(default_factory=list)
     clip_states: dict[str, ClipUIState] = Field(default_factory=dict)
+    jump_cut_min_silence_sec: float = Field(
+        default=_DEFAULT_JUMP_CUT_MIN_SILENCE_SEC,
+        gt=0.0,
+        exclude=True,
+    )
+    jump_cut_padding_sec: float = Field(
+        default=_DEFAULT_JUMP_CUT_PADDING_SEC,
+        ge=0.0,
+        exclude=True,
+    )
 
     def sorted_candidates(self) -> list[ClipCandidate]:
         """Return candidates sorted descending by virality_score, then start/end."""
@@ -175,7 +272,13 @@ class JobRecord(BaseModel):
             candidates=self.candidates,
         )
 
-    def clip_to_dict(self, clip: ClipCandidate) -> dict[str, Any]:
+    def clip_to_dict(
+        self,
+        clip: ClipCandidate,
+        *,
+        min_silence_sec: float | None = None,
+        breath_buffer_sec: float | None = None,
+    ) -> dict[str, Any]:
         """Serialize one ``ClipCandidate`` + its UI state into the canonical Clip JSON shape."""
         state = self.clip_states.get(clip.clip_id, ClipUIState())
         words = list(clip.words)
@@ -187,6 +290,20 @@ class JobRecord(BaseModel):
         ):
             words = list(self.transcript.words[clip.start_word_idx : clip.end_word_idx + 1])
         transcript_text = clip.transcript_text or " ".join(w.word for w in words)
+
+        resolved_min_silence = (
+            self.jump_cut_min_silence_sec if min_silence_sec is None else float(min_silence_sec)
+        )
+        resolved_breath_buffer = (
+            self.jump_cut_padding_sec if breath_buffer_sec is None else float(breath_buffer_sec)
+        )
+        effective_keeps = _resolve_effective_keeps(
+            clip,
+            words,
+            min_silence_sec=resolved_min_silence,
+            breath_buffer_sec=resolved_breath_buffer,
+        )
+        silence_gaps = _derive_silence_gaps(clip.start, clip.end, effective_keeps)
 
         render_result_dict: dict[str, Any] | None = None
         if state.render_result is not None:
@@ -219,12 +336,20 @@ class JobRecord(BaseModel):
             "transcript_text": transcript_text,
             "words": [w.model_dump() for w in words],
             "broll_cues": [c.model_dump() for c in clip.broll_cues],
+            "keep_intervals": [
+                {"start": round(k.start, 6), "end": round(k.end, 6)} for k in effective_keeps
+            ],
+            "silence_gaps": [
+                {"start": round(g["start"], 6), "end": round(g["end"], 6)} for g in silence_gaps
+            ],
             "selected": state.selected,
             "preset": state.preset,
             "layout_mode": state.layout_mode,
             "jump_cuts_enabled": state.jump_cuts_enabled,
             "broll_enabled": state.broll_enabled,
             "captions_enabled": state.captions_enabled,
+            "needs_rerender": state.needs_rerender,
+            "dirty": state.needs_rerender,
             "render_status": state.render_status,
             "render_progress": state.render_progress,
             "render_error": state.render_error,
@@ -413,6 +538,12 @@ class JobRecord(BaseModel):
                 )
 
             raw_ur = raw_clip.get("upload_result")
+            raw_needs_rerender = raw_clip.get("needs_rerender")
+            needs_rerender = bool(
+                raw_needs_rerender
+                if raw_needs_rerender is not None
+                else raw_clip.get("dirty", False)
+            )
             clip_states[clip_id] = ClipUIState(
                 selected=bool(raw_clip.get("selected", False)),
                 preset=str(raw_clip.get("preset") or "hormozi"),
@@ -420,6 +551,7 @@ class JobRecord(BaseModel):
                 jump_cuts_enabled=bool(raw_clip.get("jump_cuts_enabled", default_jump_cuts)),
                 broll_enabled=bool(raw_clip.get("broll_enabled", default_broll)),
                 captions_enabled=bool(raw_clip.get("captions_enabled", default_captions)),
+                needs_rerender=needs_rerender,
                 render_status=render_status,  # type: ignore[arg-type]
                 render_progress=int(raw_clip.get("render_progress") or 0),
                 render_error=raw_clip.get("render_error"),
@@ -460,6 +592,16 @@ class JobRecord(BaseModel):
             vocal_peaks=vocal_peaks,
             candidates=candidates,
             clip_states=clip_states,
+            jump_cut_min_silence_sec=(
+                settings.highlight.jump_cut_min_silence_sec
+                if settings is not None
+                else _DEFAULT_JUMP_CUT_MIN_SILENCE_SEC
+            ),
+            jump_cut_padding_sec=(
+                settings.highlight.jump_cut_padding_sec
+                if settings is not None
+                else _DEFAULT_JUMP_CUT_PADDING_SEC
+            ),
         )
 
 
@@ -704,6 +846,11 @@ def _parse_word_edits(updates: dict[str, Any]) -> list[tuple[int, str]]:
     return edits
 
 
+def _is_clip_rendered(state: ClipUIState) -> bool:
+    """Return True when a clip already has a completed render or stored MP4."""
+    return state.render_status == "rendered" or state.render_result is not None
+
+
 class JobManager:
     """Thread-safe job store, SSE pub/sub broker, and background analysis/render workers."""
 
@@ -890,6 +1037,8 @@ class JobManager:
             source_path=resolved_path,
             title=title,
             custom_prompt=cleaned_prompt,
+            jump_cut_min_silence_sec=self.settings.highlight.jump_cut_min_silence_sec,
+            jump_cut_padding_sec=self.settings.highlight.jump_cut_padding_sec,
         )
         with self._lock:
             self._jobs[resolved_id] = record
@@ -1054,52 +1203,85 @@ class JobManager:
             candidates = list(record.candidates)
             target_clip = candidates[clip_idx]
             ui_state = record.clip_states.get(clip_id, self._default_clip_ui_state())
+            new_states = dict(record.clip_states)
+            target_render_modified = False
 
             # 1. Word typo edits across Transcript + affected ClipCandidates
             if word_edits:
                 if transcript.words:
-                    t_words = list(transcript.words)
+                    orig_t_words = transcript.words
+                    t_words = list(orig_t_words)
                     for idx, new_word in word_edits:
                         if idx < 0 or idx >= len(t_words):
                             raise JobValidationError(
                                 f"word_index {idx} out of range [0, {len(t_words) - 1}]"
                             )
                         t_words[idx] = t_words[idx].model_copy(update={"word": new_word})
-                    transcript = transcript.model_copy(
-                        update={
-                            "words": t_words,
-                            "text": " ".join(w.word for w in t_words),
-                        }
-                    )
-                    for i, cand in enumerate(candidates):
-                        if (
-                            cand.start_word_idx is not None
-                            and cand.end_word_idx is not None
-                            and 0 <= cand.start_word_idx <= cand.end_word_idx < len(t_words)
-                        ):
-                            sliced = list(t_words[cand.start_word_idx : cand.end_word_idx + 1])
-                            candidates[i] = cand.model_copy(
-                                update={
-                                    "words": sliced,
-                                    "transcript_text": " ".join(w.word for w in sliced),
-                                }
-                            )
-                    target_clip = candidates[clip_idx]
+                    changed_word_indices = {
+                        i
+                        for i, (old_tok, new_tok) in enumerate(
+                            zip(orig_t_words, t_words, strict=True)
+                        )
+                        if old_tok.word != new_tok.word
+                    }
+                    if changed_word_indices:
+                        transcript = transcript.model_copy(
+                            update={
+                                "words": t_words,
+                                "text": " ".join(w.word for w in t_words),
+                            }
+                        )
+                        for i, cand in enumerate(candidates):
+                            if (
+                                cand.start_word_idx is not None
+                                and cand.end_word_idx is not None
+                                and 0 <= cand.start_word_idx <= cand.end_word_idx < len(t_words)
+                            ):
+                                sliced = list(
+                                    t_words[cand.start_word_idx : cand.end_word_idx + 1]
+                                )
+                                candidates[i] = cand.model_copy(
+                                    update={
+                                        "words": sliced,
+                                        "transcript_text": " ".join(w.word for w in sliced),
+                                    }
+                                )
+                                if any(
+                                    cand.start_word_idx <= idx <= cand.end_word_idx
+                                    for idx in changed_word_indices
+                                ):
+                                    if cand.clip_id == clip_id:
+                                        target_render_modified = True
+                                    else:
+                                        other_state = new_states.get(
+                                            cand.clip_id, self._default_clip_ui_state()
+                                        )
+                                        if _is_clip_rendered(other_state):
+                                            new_states[cand.clip_id] = other_state.model_copy(
+                                                update={"needs_rerender": True}
+                                            )
+                        target_clip = candidates[clip_idx]
                 else:
-                    c_words = list(target_clip.words)
+                    orig_c_words = target_clip.words
+                    c_words = list(orig_c_words)
                     for idx, new_word in word_edits:
                         if idx < 0 or idx >= len(c_words):
                             raise JobValidationError(
                                 f"word_index {idx} out of range [0, {max(0, len(c_words) - 1)}]"
                             )
                         c_words[idx] = c_words[idx].model_copy(update={"word": new_word})
-                    target_clip = target_clip.model_copy(
-                        update={
-                            "words": c_words,
-                            "transcript_text": " ".join(w.word for w in c_words),
-                        }
-                    )
-                    candidates[clip_idx] = target_clip
+                    if any(
+                        old_tok.word != new_tok.word
+                        for old_tok, new_tok in zip(orig_c_words, c_words, strict=True)
+                    ):
+                        target_clip = target_clip.model_copy(
+                            update={
+                                "words": c_words,
+                                "transcript_text": " ".join(w.word for w in c_words),
+                            }
+                        )
+                        candidates[clip_idx] = target_clip
+                        target_render_modified = True
 
             # 2. Word-boundary trim edits (recomputing start, end, words, transcript_text)
             clip_updates: dict[str, Any] = {}
@@ -1130,17 +1312,25 @@ class JobManager:
                         f"for transcript of {len(transcript.words)} words."
                     )
                 trimmed_words = list(transcript.words[new_start_idx : new_end_idx + 1])
-                clip_updates.update(
-                    {
-                        "start_word_idx": new_start_idx,
-                        "end_word_idx": new_end_idx,
-                        "start": trimmed_words[0].start,
-                        "end": trimmed_words[-1].end,
-                        "words": trimmed_words,
-                        "transcript_text": " ".join(w.word for w in trimmed_words),
-                        "keep_intervals": [],
-                    }
+                trim_changed = (
+                    new_start_idx != target_clip.start_word_idx
+                    or new_end_idx != target_clip.end_word_idx
+                    or trimmed_words[0].start != target_clip.start
+                    or trimmed_words[-1].end != target_clip.end
                 )
+                if trim_changed:
+                    clip_updates.update(
+                        {
+                            "start_word_idx": new_start_idx,
+                            "end_word_idx": new_end_idx,
+                            "start": trimmed_words[0].start,
+                            "end": trimmed_words[-1].end,
+                            "words": trimmed_words,
+                            "transcript_text": " ".join(w.word for w in trimmed_words),
+                            "keep_intervals": [],
+                        }
+                    )
+                    target_render_modified = True
 
             # 3. Editorial metadata updates
             if updates.get("title") is not None:
@@ -1151,12 +1341,19 @@ class JobManager:
                 clip_updates["hashtags"] = _normalize_hashtags(updates["hashtags"])
             if updates.get("hook_banner") is not None:
                 banner = str(updates["hook_banner"]).strip()
-                clip_updates["hook_banner"] = banner
-                clip_updates["hook_line"] = banner
+                prev_banner = target_clip.hook_banner or target_clip.hook_line
+                if banner != target_clip.hook_banner or banner != target_clip.hook_line:
+                    clip_updates["hook_banner"] = banner
+                    clip_updates["hook_line"] = banner
+                if banner != prev_banner:
+                    target_render_modified = True
             if updates.get("emphasis_words") is not None:
-                clip_updates["emphasis_words"] = [
+                new_emphasis = [
                     str(w).strip() for w in updates["emphasis_words"] if str(w).strip()
                 ]
+                if new_emphasis != list(target_clip.emphasis_words):
+                    clip_updates["emphasis_words"] = new_emphasis
+                    target_render_modified = True
 
             if clip_updates:
                 target_clip = target_clip.model_copy(update=clip_updates)
@@ -1164,14 +1361,20 @@ class JobManager:
 
             # 4. UI / render configuration toggles
             ui_updates: dict[str, Any] = {}
+            if updates.get("selected") is not None:
+                new_selected = bool(updates["selected"])
+                if new_selected != ui_state.selected:
+                    ui_updates["selected"] = new_selected
             for bool_key in (
-                "selected",
                 "jump_cuts_enabled",
                 "broll_enabled",
                 "captions_enabled",
             ):
                 if updates.get(bool_key) is not None:
-                    ui_updates[bool_key] = bool(updates[bool_key])
+                    new_val = bool(updates[bool_key])
+                    if new_val != getattr(ui_state, bool_key):
+                        ui_updates[bool_key] = new_val
+                        target_render_modified = True
             if updates.get("layout_mode") is not None:
                 mode = str(updates["layout_mode"]).strip()
                 if mode not in _VALID_LAYOUT_MODES:
@@ -1179,7 +1382,9 @@ class JobManager:
                     raise JobValidationError(
                         f"Invalid layout_mode {mode!r}; expected one of {valid_modes}"
                     )
-                ui_updates["layout_mode"] = mode
+                if mode != ui_state.layout_mode:
+                    ui_updates["layout_mode"] = mode
+                    target_render_modified = True
             if updates.get("preset") is not None:
                 preset_val = str(updates["preset"]).strip()
                 if (
@@ -1189,12 +1394,16 @@ class JobManager:
                     or ".." in preset_val
                 ):
                     raise JobValidationError("Invalid preset name.")
-                ui_updates["preset"] = preset_val
+                if preset_val != ui_state.preset:
+                    ui_updates["preset"] = preset_val
+                    target_render_modified = True
+
+            if target_render_modified and _is_clip_rendered(ui_state):
+                ui_updates["needs_rerender"] = True
 
             if ui_updates:
                 ui_state = ui_state.model_copy(update=ui_updates)
 
-            new_states = dict(record.clip_states)
             new_states[clip_id] = ui_state
 
             # Rebuild via AnalyzeResult immutably so domain contracts remain frozen
@@ -1389,6 +1598,7 @@ class JobManager:
                     render_progress=100,
                     render_error=None,
                     render_result=rr_info,
+                    needs_rerender=False,
                 )
                 rendered_count += 1
                 self._publish(
