@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClipForge Studio — AI Shorts Curation &amp; Render Pipeline</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366F1'/%3E%3Cstop offset='100%25' stop-color='%238B5CF6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M12 9l10 7-10 7V9z' fill='%23ffffff'/%3E%3C/svg%3E"
+  />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    window.tailwind = window.tailwind || {};
+    window.tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            studio: {
+              bg: '#0B0E14',
+              surface: '#131822',
+              elevated: '#181F2C',
+              border: '#242D3F',
+              accent: '#6366F1',
+              violet: '#8B5CF6',
+              emerald: '#10B981',
+            },
+          },
+        },
+      },
+    };
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="studio-body bg-[#0B0E14] text-slate-100 antialiased selection:bg-indigo-500/40 selection:text-white">
+  <div id="appRoot" class="studio-shell min-h-screen flex flex-col">
+    <!-- Top Bar & Intake Controls -->
+    <header class="studio-header sticky top-0 z-30 border-b border-slate-800/90 bg-[#0B0E14]/95 backdrop-blur-md">
+      <div class="max-w-[1680px] mx-auto px-4 lg:px-6 py-3 flex flex-col gap-3">
+        <!-- Row 1: Brand + Job Selector + Brand Kit Studio -->
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <div class="brand-mark w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-fuchsia-500 flex items-center justify-center shadow-lg shadow-indigo-500/25 shrink-0">
+              <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86A1 1 0 0 0 8 5.14z" />
+              </svg>
+            </div>
+            <div>
+              <div class="flex items-center gap-2">
+                <h1 class="text-base font-bold tracking-tight text-white">ClipForge Studio</h1>
+                <span class="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                  9:16 AI Director
+                </span>
+              </div>
+              <p class="text-xs text-slate-400 hidden sm:block">
+                Audio-first Groq Whisper &bull; Story-arc Virality AI &bull; Single-pass FFmpeg
+              </p>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2.5">
+            <div class="flex items-center gap-2 bg-[#131822] border border-slate-800 rounded-xl px-2.5 py-1.5">
+              <label for="jobSelect" class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Job
+              </label>
+              <select
+                id="jobSelect"
+                aria-label="Select Analysis Job"
+                class="bg-transparent text-xs font-medium text-slate-100 focus:outline-none max-w-[240px] sm:max-w-[300px] truncate cursor-pointer"
+              >
+                <option value="" class="bg-[#131822] text-slate-300">No jobs yet</option>
+              </select>
+            </div>
+
+            <button
+              id="openBrandKitBtn"
+              type="button"
+              class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[#131822] hover:bg-[#1A2232] text-slate-200 border border-slate-700/80 transition"
+            >
+              <svg class="w-4 h-4 text-violet-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 3a9 9 0 0 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A3.6 3.6 0 0 0 21 10.8C21 6.5 16.97 3 12 3z" />
+              </svg>
+              <span>Brand Kit Studio</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Row 2: Top Intake Bar -->
+        <form id="analyzeForm" class="intake-grid grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-stretch" novalidate>
+          <!-- YouTube URL -->
+          <div class="lg:col-span-4 relative flex items-center">
+            <span class="absolute left-3 text-slate-400 pointer-events-none">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 0 0-5.656 0l-4 4a4 4 0 1 0 5.656 5.656l1.102-1.101m-.758-4.899a4 4 0 0 0 5.656 0l4-4a4 4 0 0 0-5.656-5.656l-1.1 1.1" />
+              </svg>
+            </span>
+            <input
+              id="sourceUrlInput"
+              name="source_url"
+              type="url"
+              autocomplete="off"
+              placeholder="Paste YouTube URL (https://youtube.com/watch?v=...)"
+              class="w-full h-10 pl-9 pr-3 rounded-xl bg-[#131822] border border-slate-700/80 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/25 text-xs sm:text-sm text-slate-100 placeholder:text-slate-500 outline-none transition"
+            />
+          </div>
+
+          <!-- Local Video Dropzone / File Picker -->
+          <div class="lg:col-span-3">
+            <div
+              id="dropZone"
+              role="button"
+              tabindex="0"
+              aria-label="Drop local video file or click to browse"
+              class="dropzone h-10 px-3 rounded-xl bg-[#131822] border border-dashed border-slate-700 hover:border-indigo-400/80 flex items-center justify-between gap-2 cursor-pointer transition text-xs"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <svg class="w-4 h-4 text-indigo-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 0 1-.88-7.903A5 5 0 1 1 15.9 6L16 6a5 5 0 0 1 1 9.9M15 13l-3-3m0 0-3 3m3-3v12" />
+                </svg>
+                <span id="dropZoneLabel" class="truncate text-slate-300">
+                  Drop local video or click to browse
+                </span>
+              </div>
+              <button
+                id="clearFileBtn"
+                type="button"
+                aria-label="Clear selected file"
+                class="hidden px-1.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold shrink-0"
+              >
+                &times;
+              </button>
+              <input
+                id="fileInput"
+                name="file"
+                type="file"
+                accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a"
+                class="hidden"
+              />
+            </div>
+          </div>
+
+          <!-- Custom Prompt -->
+          <div class="lg:col-span-3 relative flex items-center">
+            <span class="absolute left-3 text-slate-400 pointer-events-none">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636-.707.707M21 12h-1M4 12H3m3.343-5.657-.707-.707m2.828 9.9a5 5 0 1 1 7.072 0l-.548.547A3.374 3.374 0 0 0 14 18.469V19a2 2 0 1 1-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
+              </svg>
+            </span>
+            <input
+              id="customPromptInput"
+              name="custom_prompt"
+              type="text"
+              autocomplete="off"
+              placeholder="Custom Prompt (e.g., find debates about AI)"
+              class="w-full h-10 pl-9 pr-3 rounded-xl bg-[#131822] border border-slate-700/80 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/25 text-xs sm:text-sm text-slate-100 placeholder:text-slate-500 outline-none transition"
+            />
+          </div>
+
+          <!-- Analyze CTA -->
+          <div class="lg:col-span-2 flex">
+            <button
+              id="analyzeBtn"
+              type="submit"
+              class="w-full h-10 px-4 rounded-xl font-semibold text-xs sm:text-sm text-white bg-gradient-to-r from-indigo-500 via-violet-500 to-indigo-600 hover:from-indigo-400 hover:to-violet-500 shadow-lg shadow-indigo-500/25 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition"
+            >
+              <svg id="analyzeSpinner" class="hidden w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+              </svg>
+              <span id="analyzeBtnLabel">Analyze</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Row 3: Live SSE Progress Stepper -->
+        <div id="pipelineBanner" class="pipeline-banner rounded-xl bg-[#131822] border border-slate-800/90 px-3.5 py-2.5 flex flex-col gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5 sm:gap-2" id="stageStepper" aria-label="Analysis Pipeline Progress">
+              <div data-step="ingest" class="stage-step flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800/70 text-slate-400 border border-slate-700/60">
+                <span class="step-dot w-2 h-2 rounded-full bg-slate-500"></span>
+                <span>Ingest</span>
+              </div>
+              <span class="text-slate-600 text-xs">&rarr;</span>
+              <div data-step="groq_whisper" class="stage-step flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800/70 text-slate-400 border border-slate-700/60">
+                <span class="step-dot w-2 h-2 rounded-full bg-slate-500"></span>
+                <span>Groq Whisper</span>
+              </div>
+              <span class="text-slate-600 text-xs">&rarr;</span>
+              <div data-step="virality_ai" class="stage-step flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800/70 text-slate-400 border border-slate-700/60">
+                <span class="step-dot w-2 h-2 rounded-full bg-slate-500"></span>
+                <span>Virality AI</span>
+              </div>
+              <span class="text-slate-600 text-xs">&rarr;</span>
+              <div data-step="ready" class="stage-step flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800/70 text-slate-400 border border-slate-700/60">
+                <span class="step-dot w-2 h-2 rounded-full bg-slate-500"></span>
+                <span>Ready</span>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-3 text-xs">
+              <span id="jobStatusMessage" class="text-slate-300 font-medium truncate max-w-[360px]">
+                Paste a YouTube link or upload a video to begin
+              </span>
+              <span id="jobProgressPct" class="font-mono text-indigo-300 font-semibold tabular-nums">0%</span>
+            </div>
+          </div>
+
+          <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              id="jobProgressBar"
+              class="h-full rounded-full bg-gradient-to-r from-indigo-500 via-violet-500 to-emerald-400 transition-all duration-300"
+              style="width: 0%"
+            ></div>
+          </div>
+
+          <div id="jobErrorAlert" class="hidden rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-1.5 text-xs text-rose-300 flex items-center justify-between gap-2">
+            <span id="jobErrorText"></span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Studio Workspace -->
+    <main class="flex-1 max-w-[1680px] w-full mx-auto px-4 lg:px-6 py-5">
+      <!-- Empty Studio Welcome State -->
+      <section
+        id="emptyStatePanel"
+        class="rounded-2xl bg-[#131822] border border-slate-800/90 p-8 sm:p-12 text-center flex flex-col items-center justify-center gap-4 my-4"
+      >
+        <div class="w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+          <svg class="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+          </svg>
+        </div>
+        <div class="max-w-lg space-y-1.5">
+          <h2 class="text-lg font-bold text-white">Ready to Forge High-Retention Shorts</h2>
+          <p class="text-sm text-slate-400">
+            Paste any YouTube link or drop a local video above. ClipForge extracts 16kHz audio,
+            transcribes with word-level precision, and ranks story-arc Shorts with virality scoring.
+          </p>
+        </div>
+      </section>
+
+      <!-- Populated 3-Column Studio -->
+      <div id="studioWorkspace" class="hidden workspace-grid grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        <!-- Left Rail: Ranked Clip Grid -->
+        <aside class="xl:col-span-3 rounded-2xl bg-[#131822] border border-slate-800/90 flex flex-col overflow-hidden xl:max-h-[calc(100vh-215px)]">
+          <div class="px-4 py-3.5 border-b border-slate-800/90 flex flex-col gap-2.5 bg-[#151B26]">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h2 class="text-sm font-bold text-white tracking-tight">Ranked Clips</h2>
+                <span id="clipCountBadge" class="px-2 py-0.5 text-[11px] font-bold rounded-full bg-slate-800 text-slate-300 tabular-nums">
+                  0
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5 text-[11px]">
+                <button
+                  id="selectAllClipsBtn"
+                  type="button"
+                  class="px-2 py-1 rounded-md text-slate-300 hover:text-white hover:bg-slate-800 transition"
+                >
+                  All
+                </button>
+                <button
+                  id="clearSelectedClipsBtn"
+                  type="button"
+                  class="px-2 py-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                >
+                  None
+                </button>
+              </div>
+            </div>
+
+            <button
+              id="renderSelectedBtn"
+              type="button"
+              disabled
+              class="w-full py-2 px-3 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed shadow-sm flex items-center justify-center gap-2 transition"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              <span>Render Selected</span>
+              <span id="selectedCountBadge" class="px-1.5 py-0.2 rounded-full bg-black/25 text-[11px] font-bold tabular-nums">
+                0
+              </span>
+            </button>
+          </div>
+
+          <div id="clipList" class="p-3 space-y-2.5 overflow-y-auto studio-scroll flex-1">
+            <!-- Ranked clip cards injected dynamically -->
+          </div>
+        </aside>
+
+        <!-- Center Workspace: Interactive Clip Inspector -->
+        <section class="xl:col-span-5 flex flex-col gap-4">
+          <!-- Inspector Header -->
+          <div class="rounded-2xl bg-[#131822] border border-slate-800/90 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span id="inspectorRankBadge" class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  #1
+                </span>
+                <span id="inspectorScoreBadge" class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 tabular-nums">
+                  Score 0
+                </span>
+                <span id="inspectorDurationBadge" class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-slate-800 text-slate-300 tabular-nums">
+                  0.0s
+                </span>
+                <span id="inspectorTimeRange" class="text-xs font-mono text-slate-400 tabular-nums">
+                  00:00.0 &ndash; 00:00.0
+                </span>
+              </div>
+              <h2 id="inspectorJobTitle" class="text-xs text-slate-400 mt-1 truncate">
+                Source video
+              </h2>
+            </div>
+            <span id="inspectorSaveState" class="text-[11px] font-medium px-2.5 py-1 rounded-full bg-slate-800/80 text-slate-400">
+              Synced
+            </span>
+          </div>
+
+          <!-- Clickable Word-Level Transcript -->
+          <div class="rounded-2xl bg-[#131822] border border-slate-800/90 overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-800/90 bg-[#151B26] flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+                  Word-Level Transcript
+                </h3>
+                <div class="inline-flex rounded-lg bg-[#0B0E14] p-0.5 border border-slate-800" role="group" aria-label="Word click trim target">
+                  <button
+                    id="trimStartPill"
+                    type="button"
+                    data-trim-mode="start"
+                    class="trim-pill px-2.5 py-1 rounded-md text-[11px] font-semibold transition text-slate-400 hover:text-white"
+                  >
+                    Trim: Start
+                  </button>
+                  <button
+                    id="trimEndPill"
+                    type="button"
+                    data-trim-mode="end"
+                    class="trim-pill active px-2.5 py-1 rounded-md text-[11px] font-semibold transition bg-indigo-500 text-white"
+                  >
+                    Trim: End
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <button
+                  id="toggleFullTranscriptBtn"
+                  type="button"
+                  class="hidden px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
+                >
+                  Show all words
+                </button>
+              </div>
+            </div>
+
+            <div class="px-4 py-2 bg-[#0F141D] border-b border-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>
+                Single-click a word to move <strong class="text-indigo-300">Start / End</strong> trim &bull; Double-click any word to fix typos
+              </span>
+              <span id="wordBoundsReadout" class="font-mono text-slate-300 tabular-nums">
+                Words 0&ndash;0
+              </span>
+            </div>
+
+            <div
+              id="transcriptWords"
+              class="p-4 max-h-[280px] overflow-y-auto studio-scroll flex flex-wrap items-baseline gap-x-1.5 gap-y-2.5 leading-relaxed text-sm"
+            >
+              <!-- Word tokens rendered dynamically -->
+            </div>
+          </div>
+
+          <!-- Clip Styling, Layout & Pipeline Toggles -->
+          <div class="rounded-2xl bg-[#131822] border border-slate-800/90 p-4 space-y-4">
+            <div class="flex items-center justify-between">
+              <h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+                Clip Styling &amp; AI Director Controls
+              </h3>
+              <span class="text-[11px] text-slate-400">Auto-persists to job</span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="sm:col-span-2">
+                <label for="clipTitleInput" class="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Shorts Title
+                </label>
+                <input
+                  id="clipTitleInput"
+                  type="text"
+                  placeholder="Catchy Shorts title..."
+                  class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 focus:border-indigo-500 text-sm text-white outline-none transition"
+                />
+              </div>
+
+              <div>
+                <label for="clipHookBannerInput" class="block text-[11px] font-semibold text-slate-400 mb-1">
+                  2.5s Hook Banner (Top Safe Zone)
+                </label>
+                <input
+                  id="clipHookBannerInput"
+                  type="text"
+                  placeholder="3-6 punchy words..."
+                  class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 focus:border-indigo-500 text-xs sm:text-sm text-white outline-none transition"
+                />
+              </div>
+
+              <div>
+                <label for="clipHashtagsInput" class="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Hashtags
+                </label>
+                <input
+                  id="clipHashtagsInput"
+                  type="text"
+                  placeholder="#ai #podcast #shorts"
+                  class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 focus:border-indigo-500 text-xs sm:text-sm text-white outline-none transition"
+                />
+              </div>
+
+              <div class="sm:col-span-2">
+                <label for="clipDescriptionInput" class="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Description
+                </label>
+                <textarea
+                  id="clipDescriptionInput"
+                  rows="2"
+                  placeholder="Short description for YouTube Shorts..."
+                  class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 focus:border-indigo-500 text-xs text-slate-200 outline-none transition resize-y"
+                ></textarea>
+              </div>
+            </div>
+
+            <!-- Brand Kit / Caption Preset & Layout Mode -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <label for="clipPresetSelect" class="text-[11px] font-semibold text-slate-400">
+                    Caption Preset / Brand Kit
+                  </label>
+                  <button
+                    id="customizePresetLinkBtn"
+                    type="button"
+                    class="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300"
+                  >
+                    + Customize Kit
+                  </button>
+                </div>
+                <select
+                  id="clipPresetSelect"
+                  class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 focus:border-indigo-500 text-xs sm:text-sm text-white outline-none cursor-pointer"
+                >
+                  <option value="hormozi">Hormozi</option>
+                  <option value="pillbox">Pillbox</option>
+                  <option value="minimal">Minimal</option>
+                  <option value="neon">Neon</option>
+                </select>
+              </div>
+
+              <div>
+                <span class="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Reframe Layout Mode
+                </span>
+                <div id="layoutModeGroup" class="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#0B0E14] border border-slate-800">
+                  <button type="button" data-layout="auto" class="layout-pill px-1.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-white transition truncate">
+                    Auto
+                  </button>
+                  <button type="button" data-layout="single" class="layout-pill px-1.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-white transition truncate">
+                    Single
+                  </button>
+                  <button type="button" data-layout="split" class="layout-pill px-1.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-white transition truncate" title="Split 2-Speaker">
+                    Split 2-Speaker
+                  </button>
+                  <button type="button" data-layout="screenshare" class="layout-pill px-1.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-white transition truncate">
+                    Screenshare
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Feature Toggles -->
+            <div class="grid grid-cols-3 gap-2.5 pt-1">
+              <label class="toggle-card flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-[#0B0E14] border border-slate-800 cursor-pointer hover:border-slate-700 transition">
+                <span class="text-xs font-semibold text-slate-200">Jump-Cuts</span>
+                <input id="toggleJumpCuts" type="checkbox" class="studio-switch" />
+              </label>
+
+              <label class="toggle-card flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-[#0B0E14] border border-slate-800 cursor-pointer hover:border-slate-700 transition">
+                <span class="text-xs font-semibold text-slate-200">Pexels B-Roll</span>
+                <input id="toggleBroll" type="checkbox" class="studio-switch" />
+              </label>
+
+              <label class="toggle-card flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-[#0B0E14] border border-slate-800 cursor-pointer hover:border-slate-700 transition">
+                <span class="text-xs font-semibold text-slate-200">Captions</span>
+                <input id="toggleCaptions" type="checkbox" class="studio-switch" />
+              </label>
+            </div>
+
+            <!-- B-Roll Cues Summary -->
+            <div id="brollCuesSection" class="hidden pt-1 border-t border-slate-800/80">
+              <span class="block text-[11px] font-semibold text-slate-400 mb-1.5">AI B-Roll Cues</span>
+              <div id="brollCuesList" class="flex flex-wrap gap-1.5"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Column: 9:16 Video Player, Safe-Zone Overlay & Publishing -->
+        <aside class="xl:col-span-4 rounded-2xl bg-[#131822] border border-slate-800/90 p-4 flex flex-col gap-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-bold text-white">9:16 Stage Preview</h3>
+              <p id="stageRenderMeta" class="text-[11px] text-slate-400">
+                1080 &times; 1920 vertical master
+              </p>
+            </div>
+
+            <button
+              id="safeZoneToggleBtn"
+              type="button"
+              aria-pressed="false"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#0B0E14] text-slate-300 border border-slate-700 hover:border-indigo-500/70 transition"
+            >
+              <svg class="w-4 h-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="6" y="2" width="12" height="20" rx="2" />
+                <path d="M6 7h12M6 16h12" stroke-dasharray="2 2" />
+              </svg>
+              <span>Safe-Zone Overlay</span>
+            </button>
+          </div>
+
+          <!-- 9:16 Stage Frame -->
+          <div class="w-full flex justify-center">
+            <div
+              id="phoneStage"
+              class="phone-stage relative w-full max-w-[330px] aspect-[9/16] rounded-2xl overflow-hidden bg-[#06080C] border border-slate-800 shadow-2xl"
+            >
+              <!-- HTML5 Video Player (shown when rendered) -->
+              <video
+                id="clipVideo"
+                controls
+                playsinline
+                preload="metadata"
+                class="hidden w-full h-full object-contain bg-black"
+              ></video>
+
+              <!-- Unrendered / Rendering Placeholder -->
+              <div
+                id="videoPlaceholder"
+                class="w-full h-full p-5 flex flex-col items-center justify-center text-center gap-4 bg-gradient-to-b from-[#121726] via-[#0B0E14] to-[#111827]"
+              >
+                <div class="w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+                  <svg class="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M7 4v16M17 4v16M3 8h4m10 0h4M3 12h18M3 16h4m10 0h4M4 20h16a1 1 0 001-1V5a1 1 0 00-1-1H4a1 1 0 00-1 1v14a1 1 0 001 1z" />
+                  </svg>
+                </div>
+
+                <div class="space-y-1.5 max-w-[230px]">
+                  <p id="placeholderTitle" class="text-sm font-bold text-white line-clamp-2">
+                    Clip not rendered yet
+                  </p>
+                  <p id="placeholderSubtitle" class="text-xs text-slate-400">
+                    Render this Short to preview single-pass FFmpeg crop, B-roll, and word-pop captions.
+                  </p>
+                </div>
+
+                <div id="placeholderProgressWrap" class="hidden w-full max-w-[220px] space-y-1.5">
+                  <div class="flex justify-between text-[11px] font-semibold">
+                    <span id="placeholderProgressLabel" class="text-indigo-300">Rendering...</span>
+                    <span id="placeholderProgressPct" class="font-mono text-slate-200">0%</span>
+                  </div>
+                  <div class="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div id="placeholderProgressBar" class="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all duration-300" style="width: 0%"></div>
+                  </div>
+                </div>
+
+                <button
+                  id="stageRenderBtn"
+                  type="button"
+                  class="relative z-20 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-400 hover:to-violet-500 shadow-lg shadow-indigo-500/25 transition"
+                >
+                  Render This Clip
+                </button>
+              </div>
+
+              <!-- Shorts / Reels Safe-Zone Overlay -->
+              <div
+                id="safeZoneOverlay"
+                aria-hidden="true"
+                class="hidden safe-zone-overlay pointer-events-none absolute inset-0 z-10"
+              >
+                <!-- Top Platform Header Danger Zone (~9.5% of 1920) -->
+                <div class="sz-top-header">
+                  <div class="flex items-center justify-between px-3 pt-2 text-[10px] font-semibold text-rose-200/90">
+                    <span>&larr; Shorts</span>
+                    <span class="px-1.5 py-0.5 rounded bg-rose-500/30 border border-rose-400/40 text-[9px] uppercase tracking-wider">
+                      Top UI Zone
+                    </span>
+                    <span>&#x2315; &vellip;</span>
+                  </div>
+                </div>
+
+                <!-- Top HookBanner Zone (MarginV=220 => ~11.5% from top) -->
+                <div class="sz-hook-banner">
+                  <span class="sz-hook-label">HookBanner Safe Zone &bull; MarginV=220</span>
+                  <span id="safeZoneHookPreview" class="sz-hook-preview">HOOK BANNER PREVIEW</span>
+                </div>
+
+                <!-- Right-side Action Column (Like / Comment / Share / Remix) -->
+                <div class="sz-right-actions">
+                  <div class="sz-action-pill">
+                    <span class="sz-action-circle">&#9829;</span>
+                    <span>Like</span>
+                  </div>
+                  <div class="sz-action-pill">
+                    <span class="sz-action-circle">&#9993;</span>
+                    <span>Comment</span>
+                  </div>
+                  <div class="sz-action-pill">
+                    <span class="sz-action-circle">&#8618;</span>
+                    <span>Share</span>
+                  </div>
+                  <div class="sz-action-pill">
+                    <span class="sz-action-circle">&#9835;</span>
+                    <span>Remix</span>
+                  </div>
+                </div>
+
+                <!-- MarginV=420 Caption Safe Boundary (420 / 1920 = 21.875% from bottom) -->
+                <div class="sz-margin-line">
+                  <span class="sz-margin-tag">Caption Safe Floor (MarginV=420)</span>
+                </div>
+
+                <!-- Bottom Title / Description Danger Zone -->
+                <div class="sz-bottom-ui">
+                  <div class="text-[10px] font-semibold text-slate-100/90 truncate">@creator_channel &bull; Subscribe</div>
+                  <div id="safeZoneTitlePreview" class="text-[10px] text-slate-200/80 truncate">
+                    Short Title &amp; #hashtags live inside bottom danger zone
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Stage Action Footer -->
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <button
+              id="renderOneBtn"
+              type="button"
+              class="px-3 py-2.5 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed transition"
+            >
+              Render Clip
+            </button>
+
+            <a
+              id="downloadMp4Btn"
+              href="#"
+              download
+              aria-disabled="true"
+              class="px-3 py-2.5 rounded-xl text-xs font-semibold text-center bg-[#0B0E14] border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 transition flex items-center justify-center gap-1.5 pointer-events-none opacity-45"
+            >
+              <span>Download MP4</span>
+            </a>
+
+            <button
+              id="openUploadModalBtn"
+              type="button"
+              disabled
+              class="px-3 py-2.5 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed transition"
+            >
+              Schedule YouTube
+            </button>
+          </div>
+
+          <div id="uploadStatusBanner" class="hidden rounded-xl px-3 py-2 text-xs border"></div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- Brand Kit Studio Modal -->
+  <div id="brandKitModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="brandKitModalTitle">
+    <div class="w-full max-w-xl rounded-2xl bg-[#131822] border border-slate-700/80 shadow-2xl overflow-hidden">
+      <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+        <div>
+          <h2 id="brandKitModalTitle" class="text-base font-bold text-white">Customize &amp; Save Brand Kit</h2>
+          <p class="text-xs text-slate-400">Saves reusable ASS caption &amp; hook banner styling to presets/</p>
+        </div>
+        <button id="closeBrandKitModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800">
+          &times;
+        </button>
+      </div>
+
+      <form id="brandKitForm" class="p-5 space-y-4 max-h-[80vh] overflow-y-auto studio-scroll">
+        <!-- Live Style Preview Strip -->
+        <div class="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 text-center">
+          <span class="block text-[10px] uppercase tracking-wider text-slate-500 mb-2">Live Word-Pop Preview</span>
+          <div id="brandKitPreviewText" class="text-2xl font-black tracking-wide">
+            <span id="previewPrimaryWord" class="text-white">THIS</span>
+            <span id="previewHighlightWord" class="text-yellow-300 mx-1">CHANGES</span>
+            <span id="previewPrimaryWord2" class="text-white">EVERYTHING</span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="bkName" class="block text-[11px] font-semibold text-slate-400 mb-1">Kit Name (slug)</label>
+            <input id="bkName" required type="text" placeholder="my-creator-kit" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500" />
+          </div>
+          <div>
+            <label for="bkFontName" class="block text-[11px] font-semibold text-slate-400 mb-1">Font Name</label>
+            <select id="bkFontName" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500">
+              <option value="Montserrat-Black">Montserrat-Black</option>
+              <option value="Montserrat-ExtraBold">Montserrat-ExtraBold</option>
+              <option value="Anton-Regular">Anton-Regular</option>
+              <option value="Arial Black">Arial Black</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="bkFontSize" class="block text-[11px] font-semibold text-slate-400 mb-1">Caption Font Size</label>
+            <input id="bkFontSize" type="number" min="32" max="140" value="76" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500" />
+          </div>
+          <div>
+            <label for="bkMarginV" class="block text-[11px] font-semibold text-slate-400 mb-1">Bottom MarginV (Safe Floor = 420)</label>
+            <input id="bkMarginV" type="number" min="80" max="900" value="420" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500" />
+          </div>
+
+          <div>
+            <label for="bkPrimaryColor" class="block text-[11px] font-semibold text-slate-400 mb-1">Primary Color</label>
+            <div class="flex items-center gap-2 bg-[#0B0E14] border border-slate-800 rounded-xl px-2.5 py-1.5">
+              <input id="bkPrimaryColor" type="color" value="#ffffff" class="w-7 h-7 rounded bg-transparent cursor-pointer border-0" />
+              <span id="bkPrimaryAss" class="font-mono text-xs text-slate-300">&amp;H00FFFFFF</span>
+            </div>
+          </div>
+          <div>
+            <label for="bkHighlightColor" class="block text-[11px] font-semibold text-slate-400 mb-1">Active Highlight Color</label>
+            <div class="flex items-center gap-2 bg-[#0B0E14] border border-slate-800 rounded-xl px-2.5 py-1.5">
+              <input id="bkHighlightColor" type="color" value="#ffff00" class="w-7 h-7 rounded bg-transparent cursor-pointer border-0" />
+              <span id="bkHighlightAss" class="font-mono text-xs text-slate-300">&amp;H0000FFFF</span>
+            </div>
+          </div>
+
+          <div>
+            <label for="bkOutlineWidth" class="block text-[11px] font-semibold text-slate-400 mb-1">Outline Width</label>
+            <input id="bkOutlineWidth" type="number" min="0" max="20" value="6" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500" />
+          </div>
+          <div>
+            <label for="bkBorderStyle" class="block text-[11px] font-semibold text-slate-400 mb-1">Caption Box Style</label>
+            <select id="bkBorderStyle" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500">
+              <option value="1">Outline + Drop Shadow (1)</option>
+              <option value="3">Opaque Pillbox (3)</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="bkMusicVolume" class="block text-[11px] font-semibold text-slate-400 mb-1">Background Music Duck Level (0-1)</label>
+            <input id="bkMusicVolume" type="number" step="0.02" min="0" max="1" value="0.22" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500" />
+          </div>
+          <div>
+            <label for="bkWatermarkText" class="block text-[11px] font-semibold text-slate-400 mb-1">Watermark Handle (optional)</label>
+            <input id="bkWatermarkText" type="text" placeholder="@mychannel" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-indigo-500" />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-4 pt-1">
+          <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+            <input id="bkUppercase" type="checkbox" checked class="rounded border-slate-700 bg-[#0B0E14] text-indigo-500" />
+            <span>Uppercase Captions</span>
+          </label>
+          <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+            <input id="bkHookEnabled" type="checkbox" checked class="rounded border-slate-700 bg-[#0B0E14] text-indigo-500" />
+            <span>Enable 2.5s Hook Banner</span>
+          </label>
+        </div>
+
+        <div class="flex justify-end gap-2.5 pt-2 border-t border-slate-800">
+          <button id="cancelBrandKitBtn" type="button" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700">
+            Cancel
+          </button>
+          <button id="saveBrandKitBtn" type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500">
+            Save Brand Kit
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Schedule to YouTube Modal -->
+  <div id="uploadModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+    <div class="w-full max-w-lg rounded-2xl bg-[#131822] border border-slate-700/80 shadow-2xl overflow-hidden">
+      <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+        <div>
+          <h2 id="uploadModalTitle" class="text-base font-bold text-white">Schedule / Upload to YouTube</h2>
+          <p class="text-xs text-slate-400">Uses OAuth 2.0 YouTube Data API v3 resumable uploader</p>
+        </div>
+        <button id="closeUploadModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800">
+          &times;
+        </button>
+      </div>
+
+      <form id="uploadForm" class="p-5 space-y-4">
+        <div>
+          <label for="uploadTitleInput" class="block text-[11px] font-semibold text-slate-400 mb-1">Video Title</label>
+          <input id="uploadTitleInput" required type="text" maxlength="100" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-sm text-white outline-none focus:border-emerald-500" />
+        </div>
+
+        <div>
+          <label for="uploadDescInput" class="block text-[11px] font-semibold text-slate-400 mb-1">Description</label>
+          <textarea id="uploadDescInput" rows="3" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-slate-200 outline-none focus:border-emerald-500"></textarea>
+        </div>
+
+        <div>
+          <label for="uploadTagsInput" class="block text-[11px] font-semibold text-slate-400 mb-1">Tags (comma-separated)</label>
+          <input id="uploadTagsInput" type="text" placeholder="shorts, ai, podcast" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-white outline-none focus:border-emerald-500" />
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="uploadPrivacySelect" class="block text-[11px] font-semibold text-slate-400 mb-1">Privacy Status</label>
+            <select id="uploadPrivacySelect" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm text-white outline-none focus:border-emerald-500">
+              <option value="private">Private (required for schedule)</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="public">Public</option>
+            </select>
+          </div>
+          <div>
+            <label for="uploadPublishAtInput" class="block text-[11px] font-semibold text-slate-400 mb-1">Schedule Time (optional)</label>
+            <input id="uploadPublishAtInput" type="datetime-local" class="w-full px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-white outline-none focus:border-emerald-500" />
+          </div>
+        </div>
+
+        <div id="uploadModalAlert" class="hidden rounded-xl px-3 py-2 text-xs bg-rose-500/10 border border-rose-500/30 text-rose-300"></div>
+
+        <div class="flex justify-end gap-2.5 pt-2 border-t border-slate-800">
+          <button id="cancelUploadBtn" type="button" class="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700">
+            Cancel
+          </button>
+          <button id="submitUploadBtn" type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50">
+            Upload Short
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" aria-live="polite" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -61,9 +61,9 @@ def create_server_app(*, settings: AppSettings | None = None) -> Any:
 
 def _resolve_serve_app(settings: AppSettings) -> Any:
     try:
-        server_mod = importlib.import_module("src.server")
+        server_mod = importlib.import_module("src.web.server")
     except ModuleNotFoundError as exc:
-        if exc.name != "src.server":
+        if exc.name not in {"src.web", "src.web.server"}:
             raise
         return create_server_app(settings=settings)
 

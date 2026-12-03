@@ -1,0 +1,1538 @@
+"""Persistent job state, immutable domain updates, and worker queues for the Web Studio."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import tempfile
+import threading
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+import src.pipeline as pipeline_mod
+from src.ass_builder import DEFAULT_PRESETS_DIR, load_brand_preset
+from src.config import AppSettings, load_settings
+from src.contracts import (
+    AnalyzeResult,
+    BrandKit,
+    BRollCue,
+    ClipCandidate,
+    HeatmapPeak,
+    KeepInterval,
+    LayoutRegion,
+    RenderRequest,
+    RenderResult,
+    ScreensharePiPMetadata,
+    SplitScreenMetadata,
+    Transcript,
+    ViralityBreakdown,
+    VocalPeak,
+    WordToken,
+)
+from src.ffmpeg_utils import clamp_crop_x, ensure_even
+from src.ingest import is_remote_url
+
+logger = logging.getLogger(__name__)
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_BRAND_NAME_RE = re.compile(r"[^a-z0-9_-]+")
+_VALID_LAYOUT_MODES = frozenset({"auto", "single", "split", "screenshare"})
+_VALID_RENDER_STATUSES = frozenset({"idle", "queued", "rendering", "rendered", "failed"})
+_VALID_UPLOAD_STATUSES = frozenset({"idle", "uploading", "uploaded", "failed"})
+
+
+class JobNotFoundError(KeyError):
+    """Raised when a requested job ID does not exist in memory or on disk."""
+
+
+class ClipNotFoundError(KeyError):
+    """Raised when a requested clip ID does not exist inside a job."""
+
+
+class JobValidationError(ValueError):
+    """Raised when a job or clip operation violates input or state constraints."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _sanitize_id(raw: str, default: str = "item") -> str:
+    cleaned = _SAFE_ID_RE.sub("_", raw).strip("._-")
+    return cleaned[:80] or default
+
+
+def sanitize_filename(filename: str | None, default: str = "upload.mp4") -> str:
+    """Sanitize an uploaded filename to a safe basename without path traversal."""
+    raw = Path(filename or "").name.strip()
+    if not raw:
+        return default
+    stem = _SAFE_ID_RE.sub("_", Path(raw).stem).strip("._-") or "upload"
+    suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(raw).suffix)[:16]
+    if suffix and not suffix.startswith("."):
+        suffix = f".{suffix}"
+    return f"{stem[:80]}{suffix or '.mp4'}"
+
+
+def sanitize_brand_kit_name(name: str) -> str:
+    """Validate and sanitize a BrandKit preset name against path traversal."""
+    raw = str(name or "").strip()
+    if not raw or "\x00" in raw or "/" in raw or "\\" in raw or ".." in raw:
+        raise JobValidationError("Invalid brand kit name.")
+    cleaned = _SAFE_BRAND_NAME_RE.sub("_", raw.lower()).strip("_-")
+    if not cleaned:
+        raise JobValidationError("Brand kit name must contain alphanumeric characters.")
+    return cleaned[:64]
+
+
+def _is_safe_job_id(job_id: str) -> bool:
+    return bool(job_id) and "/" not in job_id and "\\" not in job_id and ".." not in job_id
+
+
+class ClipRenderResultInfo(BaseModel):
+    """Canonical serialized render metadata attached to a rendered clip."""
+
+    model_config = ConfigDict(frozen=True)
+
+    output_path: str
+    duration_sec: float = Field(default=0.0, ge=0.0)
+    encoder_used: str = ""
+    file_size_bytes: int = Field(default=0, ge=0)
+    video_url: str = ""
+
+
+class ClipUIState(BaseModel):
+    """Mutable-via-copy UI, rendering, and publishing state for one clip."""
+
+    model_config = ConfigDict(frozen=True)
+
+    selected: bool = False
+    preset: str = "hormozi"
+    layout_mode: Literal["auto", "single", "split", "screenshare"] = "auto"
+    jump_cuts_enabled: bool = True
+    broll_enabled: bool = True
+    captions_enabled: bool = True
+    render_status: Literal["idle", "queued", "rendering", "rendered", "failed"] = "idle"
+    render_progress: int = Field(default=0, ge=0, le=100)
+    render_error: str | None = None
+    render_result: ClipRenderResultInfo | None = None
+    upload_status: Literal["idle", "uploading", "uploaded", "failed"] = "idle"
+    upload_result: dict[str, Any] | None = None
+
+
+class JobRecord(BaseModel):
+    """Immutable snapshot of a pipeline job persisted under ``<logs>/jobs/<job_id>.json``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    job_id: str
+    status: Literal["queued", "running", "ready", "failed"] = "queued"
+    stage: str = "ingest"
+    progress: int = Field(default=0, ge=0, le=100)
+    message: str = ""
+    error: str | None = None
+    source_url: str = ""
+    source_path: str = ""
+    audio_path: str = ""
+    title: str = ""
+    duration_sec: float = Field(default=0.0, ge=0.0)
+    custom_prompt: str | None = None
+    created_at: str = Field(default_factory=_utc_now_iso)
+    transcript: Transcript = Field(default_factory=Transcript)
+    heatmap_peaks: list[HeatmapPeak] = Field(default_factory=list)
+    vocal_peaks: list[VocalPeak] = Field(default_factory=list)
+    candidates: list[ClipCandidate] = Field(default_factory=list)
+    clip_states: dict[str, ClipUIState] = Field(default_factory=dict)
+
+    def sorted_candidates(self) -> list[ClipCandidate]:
+        """Return candidates sorted descending by virality_score, then start/end."""
+        return sorted(
+            self.candidates,
+            key=lambda c: (-c.virality_score, c.start, c.end),
+        )
+
+    def to_analyze_result(self) -> AnalyzeResult:
+        """Convert this job into an immutable ``AnalyzeResult`` for ``render_selected``."""
+        return AnalyzeResult(
+            job_id=self.job_id,
+            source_url=self.source_url,
+            source_path=self.source_path,
+            audio_path=self.audio_path,
+            title=self.title,
+            duration_sec=self.duration_sec,
+            transcript=self.transcript,
+            heatmap_peaks=self.heatmap_peaks,
+            vocal_peaks=self.vocal_peaks,
+            candidates=self.candidates,
+        )
+
+    def clip_to_dict(self, clip: ClipCandidate) -> dict[str, Any]:
+        """Serialize one ``ClipCandidate`` + its UI state into the canonical Clip JSON shape."""
+        state = self.clip_states.get(clip.clip_id, ClipUIState())
+        words = list(clip.words)
+        if (
+            not words
+            and clip.start_word_idx is not None
+            and clip.end_word_idx is not None
+            and 0 <= clip.start_word_idx <= clip.end_word_idx < len(self.transcript.words)
+        ):
+            words = list(self.transcript.words[clip.start_word_idx : clip.end_word_idx + 1])
+        transcript_text = clip.transcript_text or " ".join(w.word for w in words)
+
+        render_result_dict: dict[str, Any] | None = None
+        if state.render_result is not None:
+            video_url = (
+                state.render_result.video_url
+                or f"/api/jobs/{self.job_id}/clips/{clip.clip_id}/video"
+            )
+            render_result_dict = {
+                "output_path": state.render_result.output_path,
+                "duration_sec": state.render_result.duration_sec,
+                "encoder_used": state.render_result.encoder_used,
+                "file_size_bytes": state.render_result.file_size_bytes,
+                "video_url": video_url,
+            }
+
+        return {
+            "clip_id": clip.clip_id,
+            "start": clip.start,
+            "end": clip.end,
+            "duration": round(clip.end - clip.start, 6),
+            "start_word_idx": clip.start_word_idx,
+            "end_word_idx": clip.end_word_idx,
+            "virality_score": clip.virality_score,
+            "breakdown": clip.breakdown.model_dump() if clip.breakdown is not None else None,
+            "title": clip.title,
+            "description": clip.description,
+            "hashtags": list(clip.hashtags),
+            "hook_banner": clip.hook_banner or clip.hook_line,
+            "emphasis_words": list(clip.emphasis_words),
+            "transcript_text": transcript_text,
+            "words": [w.model_dump() for w in words],
+            "broll_cues": [c.model_dump() for c in clip.broll_cues],
+            "selected": state.selected,
+            "preset": state.preset,
+            "layout_mode": state.layout_mode,
+            "jump_cuts_enabled": state.jump_cuts_enabled,
+            "broll_enabled": state.broll_enabled,
+            "captions_enabled": state.captions_enabled,
+            "render_status": state.render_status,
+            "render_progress": state.render_progress,
+            "render_error": state.render_error,
+            "render_result": render_result_dict,
+            "upload_status": state.upload_status,
+            "upload_result": dict(state.upload_result) if state.upload_result is not None else None,
+        }
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize full job into the canonical Job JSON schema."""
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "stage": self.stage,
+            "progress": self.progress,
+            "message": self.message,
+            "error": self.error,
+            "source_url": self.source_url,
+            "source_path": self.source_path,
+            "title": self.title,
+            "duration_sec": self.duration_sec,
+            "custom_prompt": self.custom_prompt,
+            "created_at": self.created_at,
+            "transcript": {
+                "source_id": self.transcript.source_id,
+                "language": self.transcript.language,
+                "duration_sec": self.transcript.duration_sec,
+                "text": self.transcript.text,
+                "words": [w.model_dump() for w in self.transcript.words],
+            },
+            "clips": [self.clip_to_dict(c) for c in self.sorted_candidates()],
+        }
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Serialize compact summary for ``GET /api/jobs`` listings."""
+        rendered_count = sum(
+            1
+            for c in self.candidates
+            if self.clip_states.get(c.clip_id, ClipUIState()).render_status == "rendered"
+        )
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "stage": self.stage,
+            "progress": self.progress,
+            "message": self.message,
+            "error": self.error,
+            "source_url": self.source_url,
+            "source_path": self.source_path,
+            "title": self.title,
+            "duration_sec": self.duration_sec,
+            "custom_prompt": self.custom_prompt,
+            "clips_count": len(self.candidates),
+            "rendered_count": rendered_count,
+            "created_at": self.created_at,
+        }
+
+    def to_disk_dict(self) -> dict[str, Any]:
+        """Serialize canonical job JSON plus internal pipeline fields needed across restarts."""
+        payload = self.to_public_dict()
+        payload["audio_path"] = self.audio_path
+        if self.heatmap_peaks:
+            payload["heatmap_peaks"] = [p.model_dump() for p in self.heatmap_peaks]
+        if self.vocal_peaks:
+            payload["vocal_peaks"] = [p.model_dump() for p in self.vocal_peaks]
+        return payload
+
+    @classmethod
+    def from_disk_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        settings: AppSettings | None = None,
+    ) -> JobRecord:
+        """Hydrate a ``JobRecord`` from canonical or persisted JSON on disk."""
+        job_id = str(data.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("Job JSON missing 'job_id'")
+
+        raw_transcript = data.get("transcript") or {}
+        t_words = [
+            WordToken.model_validate(w) for w in (raw_transcript.get("words") or [])
+        ]
+        t_text = str(raw_transcript.get("text") or "")
+        if not t_text and t_words:
+            t_text = " ".join(w.word for w in t_words)
+        transcript = Transcript(
+            source_id=str(raw_transcript.get("source_id") or ""),
+            language=str(raw_transcript.get("language") or "en"),
+            duration_sec=float(
+                raw_transcript.get("duration_sec") or data.get("duration_sec") or 0.0
+            ),
+            words=t_words,
+            text=t_text,
+        )
+
+        default_jump_cuts = settings.highlight.jump_cuts_enabled if settings is not None else True
+        default_broll = settings.broll.enabled if settings is not None else True
+        default_captions = settings.captions.enabled if settings is not None else True
+
+        candidates: list[ClipCandidate] = []
+        clip_states: dict[str, ClipUIState] = {}
+
+        for raw_clip in data.get("clips") or []:
+            clip_id = str(raw_clip.get("clip_id") or "").strip()
+            if not clip_id:
+                continue
+
+            raw_breakdown = raw_clip.get("breakdown")
+            breakdown = (
+                ViralityBreakdown.model_validate(raw_breakdown)
+                if isinstance(raw_breakdown, dict)
+                else None
+            )
+            c_words = [WordToken.model_validate(w) for w in (raw_clip.get("words") or [])]
+            start_idx = raw_clip.get("start_word_idx")
+            end_idx = raw_clip.get("end_word_idx")
+            if (
+                not c_words
+                and start_idx is not None
+                and end_idx is not None
+                and 0 <= int(start_idx) <= int(end_idx) < len(t_words)
+            ):
+                c_words = list(t_words[int(start_idx) : int(end_idx) + 1])
+
+            c_text = str(raw_clip.get("transcript_text") or "")
+            if not c_text and c_words:
+                c_text = " ".join(w.word for w in c_words)
+
+            broll_cues = [BRollCue.model_validate(c) for c in (raw_clip.get("broll_cues") or [])]
+            keep_intervals = [
+                KeepInterval.model_validate(k) for k in (raw_clip.get("keep_intervals") or [])
+            ]
+            hook_banner = str(raw_clip.get("hook_banner") or raw_clip.get("hook_line") or "")
+            hook_line = str(raw_clip.get("hook_line") or hook_banner)
+
+            candidate = ClipCandidate(
+                clip_id=clip_id,
+                start=float(raw_clip.get("start") or 0.0),
+                end=float(raw_clip.get("end") or 0.0),
+                start_word_idx=int(start_idx) if start_idx is not None else None,
+                end_word_idx=int(end_idx) if end_idx is not None else None,
+                hook_line=hook_line,
+                hook_banner=hook_banner,
+                hook_type=str(raw_clip.get("hook_type") or ""),
+                payoff_type=str(raw_clip.get("payoff_type") or ""),
+                title=str(raw_clip.get("title") or ""),
+                description=str(raw_clip.get("description") or ""),
+                hashtags=[str(h) for h in (raw_clip.get("hashtags") or [])],
+                emphasis_words=[str(e) for e in (raw_clip.get("emphasis_words") or [])],
+                virality_score=float(raw_clip.get("virality_score") or 0.0),
+                breakdown=breakdown,
+                broll_cues=broll_cues,
+                keep_intervals=keep_intervals,
+                transcript_text=c_text,
+                words=c_words,
+            )
+            candidates.append(candidate)
+
+            layout_mode = str(raw_clip.get("layout_mode") or "auto")
+            if layout_mode not in _VALID_LAYOUT_MODES:
+                layout_mode = "auto"
+            render_status = str(raw_clip.get("render_status") or "idle")
+            if render_status not in _VALID_RENDER_STATUSES:
+                render_status = "idle"
+            upload_status = str(raw_clip.get("upload_status") or "idle")
+            if upload_status not in _VALID_UPLOAD_STATUSES:
+                upload_status = "idle"
+
+            raw_rr = raw_clip.get("render_result")
+            render_result: ClipRenderResultInfo | None = None
+            if isinstance(raw_rr, dict) and raw_rr.get("output_path"):
+                out_path = str(raw_rr["output_path"])
+                file_size = int(raw_rr.get("file_size_bytes") or 0)
+                if file_size <= 0 and Path(out_path).is_file():
+                    file_size = Path(out_path).stat().st_size
+                render_result = ClipRenderResultInfo(
+                    output_path=out_path,
+                    duration_sec=float(raw_rr.get("duration_sec") or 0.0),
+                    encoder_used=str(raw_rr.get("encoder_used") or ""),
+                    file_size_bytes=file_size,
+                    video_url=(
+                        str(raw_rr.get("video_url") or "")
+                        or f"/api/jobs/{job_id}/clips/{clip_id}/video"
+                    ),
+                )
+
+            raw_ur = raw_clip.get("upload_result")
+            clip_states[clip_id] = ClipUIState(
+                selected=bool(raw_clip.get("selected", False)),
+                preset=str(raw_clip.get("preset") or "hormozi"),
+                layout_mode=layout_mode,  # type: ignore[arg-type]
+                jump_cuts_enabled=bool(raw_clip.get("jump_cuts_enabled", default_jump_cuts)),
+                broll_enabled=bool(raw_clip.get("broll_enabled", default_broll)),
+                captions_enabled=bool(raw_clip.get("captions_enabled", default_captions)),
+                render_status=render_status,  # type: ignore[arg-type]
+                render_progress=int(raw_clip.get("render_progress") or 0),
+                render_error=raw_clip.get("render_error"),
+                render_result=render_result,
+                upload_status=upload_status,  # type: ignore[arg-type]
+                upload_result=dict(raw_ur) if isinstance(raw_ur, dict) else None,
+            )
+
+        candidates.sort(key=lambda c: (-c.virality_score, c.start, c.end))
+
+        raw_status = str(data.get("status") or "ready")
+        status: Literal["queued", "running", "ready", "failed"] = (
+            raw_status  # type: ignore[assignment]
+            if raw_status in {"queued", "running", "ready", "failed"}
+            else "ready"
+        )
+        heatmap_peaks = [
+            HeatmapPeak.model_validate(p) for p in (data.get("heatmap_peaks") or [])
+        ]
+        vocal_peaks = [VocalPeak.model_validate(p) for p in (data.get("vocal_peaks") or [])]
+
+        return cls(
+            job_id=job_id,
+            status=status,
+            stage=str(data.get("stage") or ("ready" if status == "ready" else "ingest")),
+            progress=int(data.get("progress") if data.get("progress") is not None else 100),
+            message=str(data.get("message") or ""),
+            error=data.get("error"),
+            source_url=str(data.get("source_url") or ""),
+            source_path=str(data.get("source_path") or ""),
+            audio_path=str(data.get("audio_path") or ""),
+            title=str(data.get("title") or ""),
+            duration_sec=float(data.get("duration_sec") or transcript.duration_sec or 0.0),
+            custom_prompt=data.get("custom_prompt"),
+            created_at=str(data.get("created_at") or _utc_now_iso()),
+            transcript=transcript,
+            heatmap_peaks=heatmap_peaks,
+            vocal_peaks=vocal_peaks,
+            candidates=candidates,
+            clip_states=clip_states,
+        )
+
+
+def _build_split_fallback(
+    source_w: int,
+    source_h: int,
+    target_w: int,
+    target_h: int,
+) -> SplitScreenMetadata:
+    """Synthesize a clean 2-panel vertical split when user forces ``layout_mode='split'``."""
+    top_h = ensure_even(target_h / 2.0, minimum=2)
+    bot_h = max(2, target_h - top_h)
+    aspect = target_w / top_h
+    crop_h = ensure_even(source_h, minimum=2)
+    crop_w = ensure_even(crop_h * aspect, minimum=2)
+    if crop_w > source_w:
+        crop_w = ensure_even(source_w, minimum=2)
+        crop_h = ensure_even(crop_w / aspect, minimum=2)
+
+    left_x = clamp_crop_x(source_w * 0.25 - crop_w / 2.0, source_w, crop_w)
+    right_x = clamp_crop_x(source_w * 0.75 - crop_w / 2.0, source_w, crop_w)
+    src_y = clamp_crop_x(source_h * 0.5 - crop_h / 2.0, source_h, crop_h)
+
+    top_region = LayoutRegion(
+        role="top_speaker",
+        speaker_id=0,
+        x=left_x / source_w,
+        y=src_y / source_h,
+        width=max(1e-6, min(1.0, crop_w / source_w)),
+        height=max(1e-6, min(1.0, crop_h / source_h)),
+        src_x=left_x,
+        src_y=src_y,
+        src_w=crop_w,
+        src_h=crop_h,
+        dst_x=0,
+        dst_y=0,
+        dst_w=target_w,
+        dst_h=top_h,
+    )
+    bottom_region = LayoutRegion(
+        role="bottom_speaker",
+        speaker_id=1,
+        x=right_x / source_w,
+        y=src_y / source_h,
+        width=max(1e-6, min(1.0, crop_w / source_w)),
+        height=max(1e-6, min(1.0, crop_h / source_h)),
+        src_x=right_x,
+        src_y=src_y,
+        src_w=crop_w,
+        src_h=crop_h,
+        dst_x=0,
+        dst_y=top_h,
+        dst_w=target_w,
+        dst_h=bot_h,
+    )
+    return SplitScreenMetadata(
+        top_region=top_region,
+        bottom_region=bottom_region,
+        speaker_separation=0.5,
+        co_active=True,
+    )
+
+
+def _build_pip_fallback(
+    source_w: int,
+    source_h: int,
+    target_w: int,
+    target_h: int,
+) -> ScreensharePiPMetadata:
+    """Synthesize screenshare + corner PiP framing when ``layout_mode='screenshare'``."""
+    src_even_w = ensure_even(source_w, minimum=2)
+    src_even_h = ensure_even(source_h, minimum=2)
+    bg_region = LayoutRegion(
+        role="background",
+        speaker_id=None,
+        x=0.0,
+        y=0.0,
+        width=1.0,
+        height=1.0,
+        src_x=0,
+        src_y=0,
+        src_w=src_even_w,
+        src_h=src_even_h,
+        dst_x=0,
+        dst_y=0,
+        dst_w=target_w,
+        dst_h=target_h,
+    )
+    pip_dst_w = ensure_even(target_w * 0.30, minimum=2)
+    pip_dst_h = ensure_even(pip_dst_w * 4.0 / 3.0, minimum=2)
+    margin_x = max(16, int(round(target_w * 0.04)))
+    safe_bottom_pad = max(120, int(round(target_h * 0.24)))
+    pip_dst_x = max(0, target_w - pip_dst_w - margin_x)
+    pip_dst_y = max(0, target_h - pip_dst_h - safe_bottom_pad)
+
+    crop_h = ensure_even(source_h * 0.32, minimum=2)
+    crop_w = ensure_even(crop_h * (pip_dst_w / pip_dst_h), minimum=2)
+    crop_w = min(src_even_w, crop_w)
+    src_x = clamp_crop_x(source_w * 0.85 - crop_w / 2.0, source_w, crop_w)
+    src_y = clamp_crop_x(source_h * 0.80 - crop_h / 2.0, source_h, crop_h)
+
+    face_region = LayoutRegion(
+        role="pip_face",
+        speaker_id=0,
+        x=src_x / source_w,
+        y=src_y / source_h,
+        width=max(1e-6, min(1.0, crop_w / source_w)),
+        height=max(1e-6, min(1.0, crop_h / source_h)),
+        src_x=src_x,
+        src_y=src_y,
+        src_w=crop_w,
+        src_h=crop_h,
+        dst_x=pip_dst_x,
+        dst_y=pip_dst_y,
+        dst_w=pip_dst_w,
+        dst_h=pip_dst_h,
+    )
+    return ScreensharePiPMetadata(
+        background_region=bg_region,
+        face_region=face_region,
+        corner="bottom_right",
+    )
+
+
+def apply_forced_layout_mode(
+    request: RenderRequest,
+    layout_mode: Literal["auto", "single", "split", "screenshare"],
+) -> RenderRequest:
+    """Return a copy of ``RenderRequest`` enforcing a non-auto UI ``layout_mode``."""
+    if layout_mode == "auto" or request.layout_plan is None:
+        return request
+
+    plan = request.layout_plan
+    if layout_mode == "single":
+        updated_plan = plan.model_copy(
+            update={
+                "mode": "single",
+                "layout_mode": "single_crop",
+                "split_metadata": None,
+                "pip_metadata": None,
+            }
+        )
+        return request.model_copy(update={"layout_plan": updated_plan})
+
+    if layout_mode == "split":
+        split_meta = plan.split_metadata or next(
+            (seg.split_metadata for seg in plan.segments if seg.split_metadata is not None),
+            None,
+        )
+        if split_meta is None:
+            split_meta = _build_split_fallback(
+                plan.source_width,
+                plan.source_height,
+                plan.target_width,
+                plan.target_height,
+            )
+        updated_plan = plan.model_copy(
+            update={
+                "mode": "split",
+                "layout_mode": "split_vertical_2speaker",
+                "split_metadata": split_meta,
+                "pip_metadata": None,
+            }
+        )
+        return request.model_copy(update={"layout_plan": updated_plan})
+
+    pip_meta = plan.pip_metadata or next(
+        (seg.pip_metadata for seg in plan.segments if seg.pip_metadata is not None),
+        None,
+    )
+    if pip_meta is None:
+        pip_meta = _build_pip_fallback(
+            plan.source_width,
+            plan.source_height,
+            plan.target_width,
+            plan.target_height,
+        )
+    updated_plan = plan.model_copy(
+        update={
+            "mode": "wide",
+            "layout_mode": "screenshare_pip",
+            "pip_metadata": pip_meta,
+            "split_metadata": None,
+        }
+    )
+    return request.model_copy(update={"layout_plan": updated_plan})
+
+
+def _normalize_hashtags(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items = [part.strip() for part in re.split(r"[\s,]+", raw) if part.strip()]
+    elif isinstance(raw, Sequence):
+        items = [str(part).strip() for part in raw if str(part).strip()]
+    else:
+        raise JobValidationError("hashtags must be a list of strings or whitespace/comma string.")
+    normalized: list[str] = []
+    for item in items:
+        cleaned = item.lstrip("#").strip()
+        if cleaned:
+            normalized.append(f"#{cleaned}")
+    return normalized
+
+
+def _parse_word_edits(updates: dict[str, Any]) -> list[tuple[int, str]]:
+    """Extract validated ``[(word_index, cleaned_word_text), ...]`` from PATCH body."""
+    edits: list[tuple[int, str]] = []
+    has_idx = updates.get("word_index") is not None
+    has_text = updates.get("word_text") is not None
+    if has_idx != has_text:
+        raise JobValidationError("word_index and word_text must both be provided.")
+    if has_idx and has_text:
+        idx = int(updates["word_index"])
+        text = " ".join(str(updates["word_text"]).split())
+        if not text:
+            raise JobValidationError("word_text must not be empty.")
+        edits.append((idx, text))
+
+    raw_batch = updates.get("word_edits")
+    if raw_batch is not None:
+        if isinstance(raw_batch, dict):
+            for k, v in raw_batch.items():
+                text = " ".join(str(v).split())
+                if not text:
+                    raise JobValidationError("word_text in word_edits must not be empty.")
+                edits.append((int(k), text))
+        elif isinstance(raw_batch, list):
+            for item in raw_batch:
+                if not isinstance(item, dict):
+                    raise JobValidationError("Each item in word_edits must be an object.")
+                raw_idx = item.get("word_index", item.get("index"))
+                raw_word = item.get("word_text", item.get("word"))
+                if raw_idx is None or raw_word is None:
+                    raise JobValidationError(
+                        "word_edits entries require word_index and word_text."
+                    )
+                text = " ".join(str(raw_word).split())
+                if not text:
+                    raise JobValidationError("word_text in word_edits must not be empty.")
+                edits.append((int(raw_idx), text))
+        else:
+            raise JobValidationError("word_edits must be a list or mapping.")
+    return edits
+
+
+class JobManager:
+    """Thread-safe job store, SSE pub/sub broker, and background analysis/render workers."""
+
+    def __init__(
+        self,
+        settings: AppSettings | None = None,
+        *,
+        presets_dir: Path | None = None,
+    ) -> None:
+        self.settings = settings if settings is not None else load_settings()
+        self.jobs_dir = self.settings.resolve_path(self.settings.paths.logs) / "jobs"
+        self.downloads_dir = self.settings.resolve_path(self.settings.paths.downloads)
+        self.presets_dir = Path(presets_dir) if presets_dir is not None else DEFAULT_PRESETS_DIR
+
+        self._lock = threading.RLock()
+        self._jobs: dict[str, JobRecord] = {}
+        self._subscribers: dict[
+            str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]
+        ] = {}
+        self._analyze_executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="shorts-analyze"
+        )
+        self._render_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="shorts-render"
+        )
+        self._closed = False
+
+    def shutdown(self) -> None:
+        """Signal SSE listeners and stop background executors."""
+        with self._lock:
+            self._closed = True
+            all_subs = [
+                sub
+                for sub_set in self._subscribers.values()
+                for sub in list(sub_set)
+            ]
+        for loop, queue in all_subs:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(queue.put_nowait, None)
+            except RuntimeError:
+                pass
+        self._analyze_executor.shutdown(wait=False, cancel_futures=True)
+        self._render_executor.shutdown(wait=False, cancel_futures=True)
+
+    def subscribe(
+        self,
+        job_id: str,
+        loop: asyncio.AbstractEventLoop,
+    ) -> asyncio.Queue[dict[str, Any] | None]:
+        """Register an asyncio queue for SSE events on ``job_id``."""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        with self._lock:
+            self._subscribers.setdefault(job_id, set()).add((loop, queue))
+        return queue
+
+    def unsubscribe(
+        self,
+        job_id: str,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[dict[str, Any] | None],
+    ) -> None:
+        """Remove an SSE subscriber queue."""
+        with self._lock:
+            subs = self._subscribers.get(job_id)
+            if subs is not None:
+                subs.discard((loop, queue))
+                if not subs:
+                    self._subscribers.pop(job_id, None)
+
+    def _publish(self, job_id: str, event: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subscribers.get(job_id, ()))
+        if not subs:
+            return
+        payload = {"event": event, "data": data}
+        for loop, queue in subs:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(queue.put_nowait, payload)
+            except RuntimeError:
+                pass
+
+    def _job_file_path(self, job_id: str) -> Path:
+        if not _is_safe_job_id(job_id):
+            raise JobNotFoundError(f"Invalid job_id: {job_id!r}")
+        return self.jobs_dir / f"{job_id}.json"
+
+    def _persist_job(self, record: JobRecord) -> None:
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        target = self._job_file_path(record.job_id)
+        serialized = json.dumps(record.to_disk_dict(), indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{record.job_id}.", dir=self.jobs_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(serialized)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_path, target)
+
+    def _load_job_from_disk(self, job_id: str) -> JobRecord | None:
+        if not _is_safe_job_id(job_id):
+            return None
+        path = self.jobs_dir / f"{job_id}.json"
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to read job file %s: %s", path, exc)
+            return None
+        if not isinstance(raw, dict):
+            return None
+        raw.setdefault("job_id", job_id)
+        return JobRecord.from_disk_dict(raw, settings=self.settings)
+
+    def get_job(self, job_id: str) -> JobRecord:
+        """Return ``JobRecord`` from memory or load it from ``<logs>/jobs/<job_id>.json``."""
+        with self._lock:
+            existing = self._jobs.get(job_id)
+            if existing is not None:
+                return existing
+            loaded = self._load_job_from_disk(job_id)
+            if loaded is None:
+                raise JobNotFoundError(f"Job not found: {job_id}")
+            self._jobs[job_id] = loaded
+            return loaded
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        """List newest-first summaries for all in-memory and persisted jobs."""
+        with self._lock:
+            if self.jobs_dir.is_dir():
+                for path in self.jobs_dir.glob("*.json"):
+                    jid = path.stem
+                    if jid not in self._jobs and _is_safe_job_id(jid):
+                        loaded = self._load_job_from_disk(jid)
+                        if loaded is not None:
+                            self._jobs[jid] = loaded
+            records = list(self._jobs.values())
+
+        records.sort(key=lambda r: (r.created_at, r.job_id), reverse=True)
+        return [r.to_summary_dict() for r in records]
+
+    def _default_clip_ui_state(self) -> ClipUIState:
+        return ClipUIState(
+            selected=False,
+            preset="hormozi",
+            layout_mode="auto",
+            jump_cuts_enabled=self.settings.highlight.jump_cuts_enabled,
+            broll_enabled=self.settings.broll.enabled,
+            captions_enabled=self.settings.captions.enabled,
+        )
+
+    def create_analyze_job(
+        self,
+        *,
+        job_id: str | None = None,
+        source: str,
+        source_url: str = "",
+        source_path: str = "",
+        title: str = "",
+        custom_prompt: str | None = None,
+    ) -> JobRecord:
+        """Create a persisted job record and enqueue background analysis."""
+        resolved_id = _sanitize_id(job_id, "job") if job_id else f"job-{uuid4().hex[:12]}"
+        cleaned_prompt = (custom_prompt or "").strip() or None
+        resolved_url = source_url
+        resolved_path = source_path
+        if not resolved_url and not resolved_path:
+            if is_remote_url(source):
+                resolved_url = source
+            else:
+                resolved_path = source
+
+        record = JobRecord(
+            job_id=resolved_id,
+            status="queued",
+            stage="ingest",
+            progress=5,
+            message="Queued for audio-first ingestion...",
+            source_url=resolved_url,
+            source_path=resolved_path,
+            title=title,
+            custom_prompt=cleaned_prompt,
+        )
+        with self._lock:
+            self._jobs[resolved_id] = record
+            self._persist_job(record)
+
+        self._analyze_executor.submit(
+            self._run_analyze_job,
+            resolved_id,
+            source,
+            cleaned_prompt,
+        )
+        return record
+
+    def _update_job(self, job_id: str, **updates: Any) -> JobRecord:
+        with self._lock:
+            current = self.get_job(job_id)
+            updated = current.model_copy(update=updates)
+            self._jobs[job_id] = updated
+            self._persist_job(updated)
+            return updated
+
+    def _emit_stage(self, record: JobRecord, *, include_job: bool = False) -> None:
+        payload: dict[str, Any] = {
+            "job_id": record.job_id,
+            "status": record.status,
+            "stage": record.stage,
+            "progress": record.progress,
+            "message": record.message,
+            "error": record.error,
+        }
+        if include_job:
+            payload["job"] = record.to_public_dict()
+        self._publish(record.job_id, "stage", payload)
+
+    def _run_analyze_job(
+        self,
+        job_id: str,
+        source: str,
+        custom_prompt: str | None,
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            running = self._update_job(
+                job_id,
+                status="running",
+                stage="ingest",
+                progress=15,
+                message="Extracting 16kHz audio and signals...",
+                error=None,
+            )
+            self._emit_stage(running)
+
+            work_dir = self.downloads_dir / job_id
+            result: AnalyzeResult = pipeline_mod.analyze(
+                source,
+                custom_prompt=custom_prompt,
+                settings=self.settings,
+                job_id=job_id,
+                work_dir=work_dir,
+            )
+            if self._closed:
+                return
+
+            whisper_stage = self._update_job(
+                job_id,
+                status="running",
+                stage="groq_whisper",
+                progress=55,
+                message="Transcribed audio with Groq whisper-large-v3-turbo",
+            )
+            self._emit_stage(whisper_stage)
+
+            virality_stage = self._update_job(
+                job_id,
+                status="running",
+                stage="virality_ai",
+                progress=85,
+                message="Scored story-arc highlights and virality breakdowns",
+            )
+            self._emit_stage(virality_stage)
+
+            sorted_candidates = sorted(
+                result.candidates,
+                key=lambda c: (-c.virality_score, c.start, c.end),
+            )
+            default_ui = self._default_clip_ui_state()
+            with self._lock:
+                current = self.get_job(job_id)
+                clip_states = {
+                    c.clip_id: current.clip_states.get(c.clip_id, default_ui)
+                    for c in sorted_candidates
+                }
+                ready_record = current.model_copy(
+                    update={
+                        "status": "ready",
+                        "stage": "ready",
+                        "progress": 100,
+                        "message": f"Ready with {len(sorted_candidates)} viral clip(s)",
+                        "error": None,
+                        "source_url": result.source_url or current.source_url,
+                        "source_path": result.source_path or current.source_path,
+                        "audio_path": result.audio_path,
+                        "title": result.title or current.title,
+                        "duration_sec": result.duration_sec or result.transcript.duration_sec,
+                        "transcript": result.transcript,
+                        "heatmap_peaks": list(result.heatmap_peaks),
+                        "vocal_peaks": list(result.vocal_peaks),
+                        "candidates": sorted_candidates,
+                        "clip_states": clip_states,
+                    }
+                )
+                self._jobs[job_id] = ready_record
+                self._persist_job(ready_record)
+
+            self._emit_stage(ready_record, include_job=True)
+        except Exception as exc:
+            logger.exception("Analyze job %s failed", job_id)
+            try:
+                failed = self._update_job(
+                    job_id,
+                    status="failed",
+                    stage="failed",
+                    progress=0,
+                    error=str(exc),
+                    message=f"Analysis failed: {exc}",
+                )
+                self._publish(
+                    job_id,
+                    "error",
+                    {
+                        "job_id": job_id,
+                        "status": failed.status,
+                        "stage": failed.stage,
+                        "progress": failed.progress,
+                        "message": failed.message,
+                        "error": failed.error,
+                    },
+                )
+            except Exception:
+                logger.exception("Failed to persist failure state for %s", job_id)
+
+    def patch_clip(
+        self,
+        job_id: str,
+        clip_id: str,
+        updates: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Apply immutable ``.model_copy()`` edits to a clip and/or transcript words."""
+        word_edits = _parse_word_edits(updates)
+
+        with self._lock:
+            record = self.get_job(job_id)
+            clip_idx = next(
+                (i for i, c in enumerate(record.candidates) if c.clip_id == clip_id),
+                None,
+            )
+            if clip_idx is None:
+                raise ClipNotFoundError(f"Clip {clip_id!r} not found in job {job_id!r}")
+
+            transcript = record.transcript
+            candidates = list(record.candidates)
+            target_clip = candidates[clip_idx]
+            ui_state = record.clip_states.get(clip_id, self._default_clip_ui_state())
+
+            # 1. Word typo edits across Transcript + affected ClipCandidates
+            if word_edits:
+                if transcript.words:
+                    t_words = list(transcript.words)
+                    for idx, new_word in word_edits:
+                        if idx < 0 or idx >= len(t_words):
+                            raise JobValidationError(
+                                f"word_index {idx} out of range [0, {len(t_words) - 1}]"
+                            )
+                        t_words[idx] = t_words[idx].model_copy(update={"word": new_word})
+                    transcript = transcript.model_copy(
+                        update={
+                            "words": t_words,
+                            "text": " ".join(w.word for w in t_words),
+                        }
+                    )
+                    for i, cand in enumerate(candidates):
+                        if (
+                            cand.start_word_idx is not None
+                            and cand.end_word_idx is not None
+                            and 0 <= cand.start_word_idx <= cand.end_word_idx < len(t_words)
+                        ):
+                            sliced = list(t_words[cand.start_word_idx : cand.end_word_idx + 1])
+                            candidates[i] = cand.model_copy(
+                                update={
+                                    "words": sliced,
+                                    "transcript_text": " ".join(w.word for w in sliced),
+                                }
+                            )
+                    target_clip = candidates[clip_idx]
+                else:
+                    c_words = list(target_clip.words)
+                    for idx, new_word in word_edits:
+                        if idx < 0 or idx >= len(c_words):
+                            raise JobValidationError(
+                                f"word_index {idx} out of range [0, {max(0, len(c_words) - 1)}]"
+                            )
+                        c_words[idx] = c_words[idx].model_copy(update={"word": new_word})
+                    target_clip = target_clip.model_copy(
+                        update={
+                            "words": c_words,
+                            "transcript_text": " ".join(w.word for w in c_words),
+                        }
+                    )
+                    candidates[clip_idx] = target_clip
+
+            # 2. Word-boundary trim edits (recomputing start, end, words, transcript_text)
+            clip_updates: dict[str, Any] = {}
+            req_start_idx = updates.get("start_word_idx")
+            req_end_idx = updates.get("end_word_idx")
+            if req_start_idx is not None or req_end_idx is not None:
+                if not transcript.words:
+                    raise JobValidationError(
+                        "Cannot trim by word index when transcript has no words."
+                    )
+                new_start_idx = (
+                    int(req_start_idx) if req_start_idx is not None else target_clip.start_word_idx
+                )
+                new_end_idx = (
+                    int(req_end_idx) if req_end_idx is not None else target_clip.end_word_idx
+                )
+                if new_start_idx is None or new_end_idx is None:
+                    raise JobValidationError(
+                        "Both start_word_idx and end_word_idx are required."
+                    )
+                if (
+                    new_start_idx < 0
+                    or new_end_idx >= len(transcript.words)
+                    or new_end_idx < new_start_idx
+                ):
+                    raise JobValidationError(
+                        f"Invalid trim word range [{new_start_idx}, {new_end_idx}] "
+                        f"for transcript of {len(transcript.words)} words."
+                    )
+                trimmed_words = list(transcript.words[new_start_idx : new_end_idx + 1])
+                clip_updates.update(
+                    {
+                        "start_word_idx": new_start_idx,
+                        "end_word_idx": new_end_idx,
+                        "start": trimmed_words[0].start,
+                        "end": trimmed_words[-1].end,
+                        "words": trimmed_words,
+                        "transcript_text": " ".join(w.word for w in trimmed_words),
+                        "keep_intervals": [],
+                    }
+                )
+
+            # 3. Editorial metadata updates
+            if updates.get("title") is not None:
+                clip_updates["title"] = str(updates["title"]).strip()
+            if updates.get("description") is not None:
+                clip_updates["description"] = str(updates["description"]).strip()
+            if updates.get("hashtags") is not None:
+                clip_updates["hashtags"] = _normalize_hashtags(updates["hashtags"])
+            if updates.get("hook_banner") is not None:
+                banner = str(updates["hook_banner"]).strip()
+                clip_updates["hook_banner"] = banner
+                clip_updates["hook_line"] = banner
+            if updates.get("emphasis_words") is not None:
+                clip_updates["emphasis_words"] = [
+                    str(w).strip() for w in updates["emphasis_words"] if str(w).strip()
+                ]
+
+            if clip_updates:
+                target_clip = target_clip.model_copy(update=clip_updates)
+                candidates[clip_idx] = target_clip
+
+            # 4. UI / render configuration toggles
+            ui_updates: dict[str, Any] = {}
+            for bool_key in (
+                "selected",
+                "jump_cuts_enabled",
+                "broll_enabled",
+                "captions_enabled",
+            ):
+                if updates.get(bool_key) is not None:
+                    ui_updates[bool_key] = bool(updates[bool_key])
+            if updates.get("layout_mode") is not None:
+                mode = str(updates["layout_mode"]).strip()
+                if mode not in _VALID_LAYOUT_MODES:
+                    valid_modes = sorted(_VALID_LAYOUT_MODES)
+                    raise JobValidationError(
+                        f"Invalid layout_mode {mode!r}; expected one of {valid_modes}"
+                    )
+                ui_updates["layout_mode"] = mode
+            if updates.get("preset") is not None:
+                preset_val = str(updates["preset"]).strip()
+                if (
+                    not preset_val
+                    or "/" in preset_val
+                    or "\\" in preset_val
+                    or ".." in preset_val
+                ):
+                    raise JobValidationError("Invalid preset name.")
+                ui_updates["preset"] = preset_val
+
+            if ui_updates:
+                ui_state = ui_state.model_copy(update=ui_updates)
+
+            new_states = dict(record.clip_states)
+            new_states[clip_id] = ui_state
+
+            # Rebuild via AnalyzeResult immutably so domain contracts remain frozen
+            updated_analyze = record.to_analyze_result().model_copy(
+                update={"transcript": transcript, "candidates": candidates}
+            )
+            updated_record = record.model_copy(
+                update={
+                    "transcript": updated_analyze.transcript,
+                    "candidates": updated_analyze.candidates,
+                    "clip_states": new_states,
+                }
+            )
+            self._jobs[job_id] = updated_record
+            self._persist_job(updated_record)
+            clip_payload = updated_record.clip_to_dict(target_clip)
+            event_payload: dict[str, Any] = {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "clip": clip_payload,
+            }
+            if word_edits:
+                event_payload["transcript"] = updated_record.to_public_dict()["transcript"]
+
+        self._publish(job_id, "clip_updated", event_payload)
+        return clip_payload
+
+    def queue_render(
+        self,
+        job_id: str,
+        clip_ids: Sequence[str] | None = None,
+    ) -> tuple[list[str], JobRecord]:
+        """Queue specific or selected clips on the ``concurrency=1`` render worker."""
+        with self._lock:
+            record = self.get_job(job_id)
+            if record.status in {"queued", "running"} and not record.candidates:
+                raise JobValidationError("Job analysis is still running.")
+
+            by_id = {c.clip_id: c for c in record.candidates}
+            if clip_ids is not None:
+                target_ids: list[str] = []
+                seen: set[str] = set()
+                for cid in clip_ids:
+                    if cid not in by_id:
+                        raise JobValidationError(f"Unknown clip_id: {cid}")
+                    if cid not in seen:
+                        seen.add(cid)
+                        target_ids.append(cid)
+            else:
+                target_ids = [
+                    c.clip_id
+                    for c in record.sorted_candidates()
+                    if record.clip_states.get(c.clip_id, ClipUIState()).selected
+                ]
+
+            if not target_ids:
+                raise JobValidationError("No clips selected for rendering.")
+
+            new_states = dict(record.clip_states)
+            for cid in target_ids:
+                prev_state = new_states.get(cid, self._default_clip_ui_state())
+                new_states[cid] = prev_state.model_copy(
+                    update={
+                        "render_status": "queued",
+                        "render_progress": 0,
+                        "render_error": None,
+                    }
+                )
+
+            updated_record = record.model_copy(update={"clip_states": new_states})
+            self._jobs[job_id] = updated_record
+            self._persist_job(updated_record)
+
+            queued_events = [
+                (cid, updated_record.clip_to_dict(by_id[cid])) for cid in target_ids
+            ]
+
+        for cid, clip_dict in queued_events:
+            self._publish(
+                job_id,
+                "clip_progress",
+                {
+                    "job_id": job_id,
+                    "clip_id": cid,
+                    "render_status": "queued",
+                    "render_progress": 0,
+                    "render_error": None,
+                    "render_result": clip_dict["render_result"],
+                    "clip": clip_dict,
+                },
+            )
+
+        self._render_executor.submit(self._run_render_batch, job_id, target_ids)
+        return target_ids, updated_record
+
+    def _update_clip_render_state(
+        self,
+        job_id: str,
+        clip_id: str,
+        **state_updates: Any,
+    ) -> dict[str, Any]:
+        with self._lock:
+            record = self.get_job(job_id)
+            clip = next((c for c in record.candidates if c.clip_id == clip_id), None)
+            if clip is None:
+                raise ClipNotFoundError(f"Clip {clip_id!r} not found in job {job_id!r}")
+            new_states = dict(record.clip_states)
+            prev = new_states.get(clip_id, self._default_clip_ui_state())
+            new_states[clip_id] = prev.model_copy(update=state_updates)
+            updated_record = record.model_copy(update={"clip_states": new_states})
+            self._jobs[job_id] = updated_record
+            self._persist_job(updated_record)
+            return updated_record.clip_to_dict(clip)
+
+    def _resolve_clip_brand_kit(self, preset_name: str) -> BrandKit | str:
+        if self.presets_dir != DEFAULT_PRESETS_DIR:
+            try:
+                return load_brand_preset(preset_name, presets_dir=self.presets_dir)
+            except FileNotFoundError:
+                return preset_name
+        return preset_name
+
+    def _run_render_batch(self, job_id: str, clip_ids: list[str]) -> None:
+        rendered_count = 0
+        failed_count = 0
+
+        for clip_id in clip_ids:
+            if self._closed:
+                return
+            try:
+                rendering_clip = self._update_clip_render_state(
+                    job_id,
+                    clip_id,
+                    render_status="rendering",
+                    render_progress=25,
+                    render_error=None,
+                )
+                self._publish(
+                    job_id,
+                    "clip_progress",
+                    {
+                        "job_id": job_id,
+                        "clip_id": clip_id,
+                        "render_status": "rendering",
+                        "render_progress": 25,
+                        "render_error": None,
+                        "render_result": rendering_clip["render_result"],
+                        "clip": rendering_clip,
+                    },
+                )
+
+                with self._lock:
+                    record = self.get_job(job_id)
+                    clip_state = record.clip_states.get(clip_id, self._default_clip_ui_state())
+                    analyze_result = record.to_analyze_result()
+
+                if not clip_state.broll_enabled:
+                    updated_cands = [
+                        c.model_copy(update={"broll_cues": []}) if c.clip_id == clip_id else c
+                        for c in analyze_result.candidates
+                    ]
+                    analyze_result = analyze_result.model_copy(
+                        update={"candidates": updated_cands}
+                    )
+
+                brand_kit = self._resolve_clip_brand_kit(clip_state.preset)
+                results = self._invoke_render_selected(
+                    analyze_result=analyze_result,
+                    clip_id=clip_id,
+                    brand_kit=brand_kit,
+                    clip_state=clip_state,
+                )
+                if not results:
+                    raise RuntimeError(f"render_selected produced no output for {clip_id}")
+
+                res: RenderResult = results[0]
+                file_size = res.file_size_bytes
+                if file_size <= 0 and Path(res.output_path).is_file():
+                    file_size = Path(res.output_path).stat().st_size
+
+                rr_info = ClipRenderResultInfo(
+                    output_path=res.output_path,
+                    duration_sec=res.duration_sec,
+                    encoder_used=res.encoder_used,
+                    file_size_bytes=file_size,
+                    video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video",
+                )
+                done_clip = self._update_clip_render_state(
+                    job_id,
+                    clip_id,
+                    render_status="rendered",
+                    render_progress=100,
+                    render_error=None,
+                    render_result=rr_info,
+                )
+                rendered_count += 1
+                self._publish(
+                    job_id,
+                    "clip_progress",
+                    {
+                        "job_id": job_id,
+                        "clip_id": clip_id,
+                        "render_status": "rendered",
+                        "render_progress": 100,
+                        "render_error": None,
+                        "render_result": done_clip["render_result"],
+                        "clip": done_clip,
+                    },
+                )
+            except Exception as exc:
+                logger.exception("Render failed for job %s clip %s", job_id, clip_id)
+                failed_count += 1
+                try:
+                    failed_clip = self._update_clip_render_state(
+                        job_id,
+                        clip_id,
+                        render_status="failed",
+                        render_progress=0,
+                        render_error=str(exc),
+                    )
+                    self._publish(
+                        job_id,
+                        "clip_progress",
+                        {
+                            "job_id": job_id,
+                            "clip_id": clip_id,
+                            "render_status": "failed",
+                            "render_progress": 0,
+                            "render_error": str(exc),
+                            "render_result": failed_clip["render_result"],
+                            "clip": failed_clip,
+                        },
+                    )
+                except Exception:
+                    logger.exception("Failed persisting clip error for %s/%s", job_id, clip_id)
+
+        try:
+            final_job = self.get_job(job_id).to_public_dict()
+        except JobNotFoundError:
+            return
+        self._publish(
+            job_id,
+            "render_complete",
+            {
+                "job_id": job_id,
+                "clip_ids": clip_ids,
+                "rendered_count": rendered_count,
+                "failed_count": failed_count,
+                "job": final_job,
+            },
+        )
+
+    def _invoke_render_selected(
+        self,
+        *,
+        analyze_result: AnalyzeResult,
+        clip_id: str,
+        brand_kit: BrandKit | str,
+        clip_state: ClipUIState,
+    ) -> list[RenderResult]:
+        if clip_state.layout_mode == "auto":
+            return pipeline_mod.render_selected(
+                analyze_result,
+                clip_ids=[clip_id],
+                brand_kit=brand_kit,
+                settings=self.settings,
+                jump_cuts_enabled=clip_state.jump_cuts_enabled,
+                burn_captions=clip_state.captions_enabled,
+            )
+
+        orig_render_clip = pipeline_mod.render_clip
+
+        def _render_clip_with_layout(request: RenderRequest, **kwargs: Any) -> RenderResult:
+            adjusted = apply_forced_layout_mode(request, clip_state.layout_mode)
+            return orig_render_clip(adjusted, **kwargs)
+
+        pipeline_mod.render_clip = _render_clip_with_layout
+        try:
+            return pipeline_mod.render_selected(
+                analyze_result,
+                clip_ids=[clip_id],
+                brand_kit=brand_kit,
+                settings=self.settings,
+                jump_cuts_enabled=clip_state.jump_cuts_enabled,
+                burn_captions=clip_state.captions_enabled,
+            )
+        finally:
+            pipeline_mod.render_clip = orig_render_clip
+
+    def get_clip_and_state(
+        self, job_id: str, clip_id: str
+    ) -> tuple[JobRecord, ClipCandidate, ClipUIState]:
+        """Return ``(JobRecord, ClipCandidate, ClipUIState)`` or raise 404 errors."""
+        record = self.get_job(job_id)
+        clip = next((c for c in record.candidates if c.clip_id == clip_id), None)
+        if clip is None:
+            raise ClipNotFoundError(f"Clip {clip_id!r} not found in job {job_id!r}")
+        state = record.clip_states.get(clip_id, self._default_clip_ui_state())
+        return record, clip, state
+
+    def get_clip_video_path(self, job_id: str, clip_id: str) -> Path:
+        """Resolve an existing rendered MP4 path for ``(job_id, clip_id)``."""
+        _, _, state = self.get_clip_and_state(job_id, clip_id)
+        if state.render_result is None or not state.render_result.output_path:
+            raise JobValidationError("Clip has not been rendered yet.")
+        video_path = Path(state.render_result.output_path)
+        if not video_path.is_file():
+            raise FileNotFoundError(f"Rendered video file not found: {video_path}")
+        return video_path
+
+    def set_upload_state(
+        self,
+        job_id: str,
+        clip_id: str,
+        *,
+        upload_status: Literal["idle", "uploading", "uploaded", "failed"],
+        upload_result: dict[str, Any] | None = None,
+        emit_event: bool = True,
+    ) -> dict[str, Any]:
+        """Persist upload status/result for a clip via immutable ``.model_copy()``."""
+        with self._lock:
+            record, clip, prev_state = self.get_clip_and_state(job_id, clip_id)
+            new_states = dict(record.clip_states)
+            new_states[clip_id] = prev_state.model_copy(
+                update={
+                    "upload_status": upload_status,
+                    "upload_result": upload_result,
+                }
+            )
+            updated_record = record.model_copy(update={"clip_states": new_states})
+            self._jobs[job_id] = updated_record
+            self._persist_job(updated_record)
+            clip_dict = updated_record.clip_to_dict(clip)
+
+        if emit_event:
+            self._publish(
+                job_id,
+                "clip_updated",
+                {"job_id": job_id, "clip_id": clip_id, "clip": clip_dict},
+            )
+        return clip_dict

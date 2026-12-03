@@ -1,0 +1,594 @@
+"""FastAPI application and HTTP/SSE routes for the Shorts Studio web interface."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import tempfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
+
+import src.uploader as uploader_mod
+from src.ass_builder import (
+    DEFAULT_PRESETS_DIR,
+    _normalize_ass_color,
+    list_brand_presets,
+    load_brand_preset,
+)
+from src.config import AppSettings, load_settings
+from src.contracts import BrandKit
+from src.web.jobs import (
+    ClipNotFoundError,
+    JobManager,
+    JobNotFoundError,
+    JobValidationError,
+    sanitize_brand_kit_name,
+    sanitize_filename,
+)
+
+DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+_COLOR_FIELDS = (
+    "primary_color",
+    "highlight_color",
+    "outline_color",
+    "back_color",
+    "hook_back_color",
+)
+
+_FALLBACK_INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shorts Studio API</title>
+</head>
+<body style="background:#0B0E14;color:#E5E7EB;font-family:system-ui,sans-serif;padding:2rem;">
+  <h1>Shorts Studio API Running</h1>
+  <p>Static UI bundle (<code>src/web/static/index.html</code>) was not found.</p>
+  <p>Inspect <a href="/health" style="color:#818CF8;">/health</a>,
+     <a href="/presets" style="color:#818CF8;">/presets</a>, or
+     <a href="/api/jobs" style="color:#818CF8;">/api/jobs</a>.</p>
+</body>
+</html>
+"""
+
+
+class ClipPatchBody(BaseModel):
+    """Partial update payload accepted by ``PATCH /api/jobs/{job_id}/clips/{clip_id}``."""
+
+    start_word_idx: int | None = None
+    end_word_idx: int | None = None
+    word_index: int | None = None
+    word_text: str | None = None
+    word_edits: list[dict[str, Any]] | dict[str, str] | None = None
+    title: str | None = None
+    description: str | None = None
+    hashtags: list[str] | str | None = None
+    hook_banner: str | None = None
+    emphasis_words: list[str] | None = None
+    jump_cuts_enabled: bool | None = None
+    broll_enabled: bool | None = None
+    captions_enabled: bool | None = None
+    layout_mode: Literal["auto", "single", "split", "screenshare"] | None = None
+    preset: str | None = None
+    selected: bool | None = None
+
+
+class RenderTriggerBody(BaseModel):
+    """Optional clip selection payload accepted by ``POST /api/jobs/{job_id}/render``."""
+
+    clip_ids: list[str] | None = None
+
+
+class UploadTriggerBody(BaseModel):
+    """YouTube upload/scheduling payload for clip upload route."""
+
+    title: str | None = None
+    description: str | None = None
+    tags: list[str] | str | None = None
+    privacy_status: Literal["private", "unlisted", "public"] | None = None
+    publish_at: str | None = None
+    category_id: str | None = None
+    made_for_kids: bool | None = None
+
+
+def _format_sse(event_name: str, data: dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
+
+
+def _perform_upload(
+    cfg: AppSettings,
+    file_path: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    uploader = uploader_mod.get_uploader(cfg)
+    return uploader.upload(file_path, metadata)
+
+
+def _normalize_upload_tags(
+    raw_tags: list[str] | str | None, fallback_hashtags: list[str]
+) -> list[str]:
+    if isinstance(raw_tags, str):
+        parsed = [t.lstrip("#").strip() for t in re.split(r"[\s,]+", raw_tags) if t.strip()]
+    elif isinstance(raw_tags, list):
+        parsed = [str(t).lstrip("#").strip() for t in raw_tags if str(t).strip()]
+    else:
+        parsed = [t.lstrip("#").strip() for t in fallback_hashtags if t.lstrip("#").strip()]
+    return [t for t in parsed if t] or ["shorts"]
+
+
+async def _parse_analyze_request(
+    request: Request,
+    downloads_dir: Path,
+) -> tuple[str, str, str, str, str | None, str]:
+    """Parse JSON or multipart/form-data analyze request.
+
+    Returns ``(job_id, source, source_url, source_path, custom_prompt, title)``.
+    """
+    content_type = (request.headers.get("content-type") or "").lower()
+    job_id = f"job-{uuid4().hex[:12]}"
+
+    if "application/json" in content_type:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object.")
+
+        source_url = str(payload.get("source_url") or payload.get("source") or "").strip()
+        source_path = str(payload.get("source_path") or "").strip()
+        raw_prompt = payload.get("custom_prompt")
+        custom_prompt = str(raw_prompt).strip() or None if raw_prompt is not None else None
+        source = source_url or source_path
+        if not source:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either 'source_url', 'source', or 'source_path'.",
+            )
+        return job_id, source, source_url, source_path, custom_prompt, ""
+
+    try:
+        form = await request.form()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
+
+    source_url = str(form.get("source_url") or form.get("source") or "").strip()
+    source_path = str(form.get("source_path") or "").strip()
+    raw_prompt = form.get("custom_prompt")
+    custom_prompt = str(raw_prompt).strip() or None if raw_prompt is not None else None
+
+    file_item = form.get("file")
+    has_upload = (
+        file_item is not None
+        and hasattr(file_item, "read")
+        and bool(str(getattr(file_item, "filename", "") or "").strip())
+    )
+    if has_upload:
+        safe_name = sanitize_filename(getattr(file_item, "filename", None))
+        dest_dir = downloads_dir / job_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / safe_name
+        bytes_written = 0
+        try:
+            with dest_path.open("wb") as handle:
+                while True:
+                    chunk = await file_item.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    bytes_written += len(chunk)
+        finally:
+            close_fn = getattr(file_item, "close", None)
+            if callable(close_fn):
+                await close_fn()
+
+        if bytes_written <= 0:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Uploaded media file is empty.")
+
+        return (
+            job_id,
+            str(dest_path),
+            "",
+            str(dest_path),
+            custom_prompt,
+            Path(safe_name).stem,
+        )
+
+    source = source_url or source_path
+    if not source:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either 'source_url', 'source_path', or upload a media 'file'.",
+        )
+    return job_id, source, source_url, source_path, custom_prompt, ""
+
+
+def create_app(
+    settings: AppSettings | None = None,
+    *,
+    static_dir: Path | None = None,
+    presets_dir: Path | None = None,
+) -> FastAPI:
+    """Construct the FastAPI Web Studio app backed by ``JobManager``."""
+    cfg = settings if settings is not None else load_settings()
+    resolved_static_dir = Path(static_dir) if static_dir is not None else DEFAULT_STATIC_DIR
+    resolved_presets_dir = Path(presets_dir) if presets_dir is not None else DEFAULT_PRESETS_DIR
+    manager = JobManager(cfg, presets_dir=resolved_presets_dir)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            manager.shutdown()
+
+    app = FastAPI(
+        title="Shorts Automation Studio",
+        version="0.2.0",
+        lifespan=_lifespan,
+    )
+    app.state.settings = cfg
+    app.state.job_manager = manager
+    app.state.static_dir = resolved_static_dir
+    app.state.presets_dir = resolved_presets_dir
+
+    app.mount(
+        "/static",
+        StaticFiles(directory=str(resolved_static_dir), check_dir=False),
+        name="static",
+    )
+
+    @app.get("/", response_model=None)
+    def index() -> FileResponse | HTMLResponse:
+        index_file = resolved_static_dir / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file, media_type="text/html")
+        return HTMLResponse(content=_FALLBACK_INDEX_HTML, status_code=200)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/presets")
+    def presets() -> dict[str, list[str]]:
+        return {"presets": list_brand_presets(resolved_presets_dir)}
+
+    @app.get("/config")
+    def config_summary() -> dict[str, Any]:
+        return {
+            "transcription_model": cfg.transcription.model,
+            "llm_provider": cfg.llm.provider,
+            "llm_model": cfg.llm.model,
+            "target_width": cfg.render.target_width,
+            "target_height": cfg.render.target_height,
+            "fps": cfg.render.fps,
+            "jump_cuts_enabled": cfg.highlight.jump_cuts_enabled,
+            "broll_enabled": cfg.broll.enabled,
+            "captions_enabled": cfg.captions.enabled,
+            "default_privacy_status": cfg.upload.privacy_status,
+            "has_groq_key": bool(cfg.groq_api_key.strip()),
+            "has_pexels_key": bool(cfg.pexels_api_key.strip()),
+            "has_gemini_key": bool(cfg.gemini_api_key.strip()),
+            "presets": list_brand_presets(resolved_presets_dir),
+        }
+
+    @app.post("/api/analyze", status_code=202)
+    async def api_analyze(request: Request) -> JSONResponse:
+        job_id, source, source_url, source_path, custom_prompt, title = (
+            await _parse_analyze_request(request, manager.downloads_dir)
+        )
+        record = manager.create_analyze_job(
+            job_id=job_id,
+            source=source,
+            source_url=source_url,
+            source_path=source_path,
+            title=title,
+            custom_prompt=custom_prompt,
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": record.job_id,
+                "status": record.status,
+                "stage": record.stage,
+                "progress": record.progress,
+                "job": record.to_public_dict(),
+            },
+        )
+
+    @app.get("/api/jobs")
+    def api_list_jobs() -> dict[str, list[dict[str, Any]]]:
+        return {"jobs": manager.list_jobs()}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_get_job(job_id: str) -> dict[str, Any]:
+        try:
+            record = manager.get_job(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return record.to_public_dict()
+
+    @app.get("/api/jobs/{job_id}/events")
+    async def api_job_events(job_id: str, request: Request) -> StreamingResponse:
+        try:
+            manager.get_job(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        async def event_stream() -> AsyncIterator[str]:
+            loop = asyncio.get_running_loop()
+            queue = manager.subscribe(job_id, loop)
+            idle_ticks = 0
+            try:
+                snapshot = manager.get_job(job_id).to_public_dict()
+                yield _format_sse("snapshot", snapshot)
+
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    except TimeoutError:
+                        idle_ticks += 1
+                        if idle_ticks >= 30:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
+                        continue
+
+                    if item is None:
+                        break
+                    idle_ticks = 0
+                    yield _format_sse(item["event"], item["data"])
+            finally:
+                manager.unsubscribe(job_id, loop, queue)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.patch("/api/jobs/{job_id}/clips/{clip_id}")
+    def api_patch_clip(
+        job_id: str,
+        clip_id: str,
+        body: ClipPatchBody,
+    ) -> dict[str, Any]:
+        updates = body.model_dump(exclude_unset=True)
+        try:
+            return manager.patch_clip(job_id, clip_id, updates)
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/render", status_code=202)
+    def api_render_job(
+        job_id: str,
+        body: RenderTriggerBody | None = Body(default=None),
+    ) -> JSONResponse:
+        clip_ids = body.clip_ids if body is not None else None
+        try:
+            queued_ids, updated_job = manager.queue_render(job_id, clip_ids=clip_ids)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "queued_clip_ids": queued_ids,
+                "status": "queued",
+                "job": updated_job.to_public_dict(),
+            },
+        )
+
+    @app.get("/api/jobs/{job_id}/clips/{clip_id}/video")
+    def api_stream_clip_video(
+        job_id: str,
+        clip_id: str,
+        download: bool = False,
+    ) -> FileResponse:
+        try:
+            video_path = manager.get_clip_video_path(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if download:
+            return FileResponse(
+                path=video_path,
+                media_type="video/mp4",
+                filename=f"{job_id}_{clip_id}.mp4",
+                content_disposition_type="attachment",
+            )
+        return FileResponse(
+            path=video_path,
+            media_type="video/mp4",
+            content_disposition_type="inline",
+        )
+
+    @app.get("/api/brand-kits")
+    def api_list_brand_kits() -> dict[str, Any]:
+        kits: list[dict[str, Any]] = []
+        for preset_name in list_brand_presets(resolved_presets_dir):
+            try:
+                kit = load_brand_preset(preset_name, presets_dir=resolved_presets_dir)
+                kits.append(kit.model_dump())
+            except (FileNotFoundError, ValueError, PydanticValidationError):
+                continue
+        return {
+            "brand_kits": kits,
+            "presets": [item["name"] for item in kits],
+        }
+
+    @app.post("/api/brand-kits")
+    def api_save_brand_kit(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str):
+            raise HTTPException(status_code=400, detail="Brand kit 'name' must be a string.")
+        try:
+            safe_name = sanitize_brand_kit_name(raw_name)
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        for color_field in _COLOR_FIELDS:
+            if color_field in payload and payload[color_field] is not None:
+                try:
+                    _normalize_ass_color(str(payload[color_field]))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            kit = BrandKit.model_validate({**payload, "name": safe_name})
+        except PydanticValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        resolved_presets_dir.mkdir(parents=True, exist_ok=True)
+        target_path = (resolved_presets_dir / f"{safe_name}.json").resolve()
+        if target_path.parent != resolved_presets_dir.resolve():
+            raise HTTPException(status_code=400, detail="Invalid brand kit target path.")
+
+        serialized = kit.model_dump_json(indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_name}.", dir=resolved_presets_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(serialized)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_path, target_path)
+
+        return {
+            "brand_kit": kit.model_dump(),
+            "name": kit.name,
+            "presets": list_brand_presets(resolved_presets_dir),
+        }
+
+    @app.post("/api/jobs/{job_id}/clips/{clip_id}/upload")
+    async def api_upload_clip(
+        job_id: str,
+        clip_id: str,
+        body: UploadTriggerBody | None = Body(default=None),
+    ) -> dict[str, Any]:
+        try:
+            record, clip, state = manager.get_clip_and_state(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if (
+            state.render_status != "rendered"
+            or state.render_result is None
+            or not state.render_result.output_path
+            or not Path(state.render_result.output_path).is_file()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Clip must be rendered to an existing .mp4 file before uploading.",
+            )
+
+        payload = body or UploadTriggerBody()
+        privacy_status = payload.privacy_status or cfg.upload.privacy_status
+        publish_at = (payload.publish_at or "").strip() or None
+        if publish_at and privacy_status != "private":
+            raise HTTPException(
+                status_code=400,
+                detail="Scheduled publishing (publish_at) requires privacy_status='private'.",
+            )
+
+        metadata = {
+            "title": (payload.title or clip.title or record.title or "My Short #Shorts").strip(),
+            "description": (
+                payload.description
+                if payload.description is not None
+                else (clip.description or "#Shorts")
+            ),
+            "tags": _normalize_upload_tags(payload.tags, clip.hashtags),
+            "category_id": payload.category_id or cfg.upload.category_id,
+            "privacy_status": privacy_status,
+            "publish_at": publish_at,
+            "made_for_kids": (
+                payload.made_for_kids
+                if payload.made_for_kids is not None
+                else cfg.upload.made_for_kids
+            ),
+        }
+
+        manager.set_upload_state(
+            job_id,
+            clip_id,
+            upload_status="uploading",
+            upload_result=None,
+            emit_event=False,
+        )
+
+        try:
+            result = await run_in_threadpool(
+                _perform_upload,
+                cfg,
+                state.render_result.output_path,
+                metadata,
+            )
+        except (FileNotFoundError, ImportError) as exc:
+            manager.set_upload_state(
+                job_id,
+                clip_id,
+                upload_status="failed",
+                upload_result={"error": str(exc)},
+                emit_event=False,
+            )
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            manager.set_upload_state(
+                job_id,
+                clip_id,
+                upload_status="failed",
+                upload_result={"error": str(exc)},
+                emit_event=False,
+            )
+            raise HTTPException(status_code=502, detail=f"Upload failed: {exc}") from exc
+
+        updated_clip = manager.set_upload_state(
+            job_id,
+            clip_id,
+            upload_status="uploaded",
+            upload_result=result,
+            emit_event=True,
+        )
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "upload_status": "uploaded",
+            "upload_result": result,
+            "clip": updated_clip,
+        }
+
+    return app
+
+
+app = create_app()
+
+__all__ = ["app", "create_app"]
