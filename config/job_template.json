@@ -1,0 +1,21 @@
+{
+  "source": "https://www.youtube.com/watch?v=REPLACE_ME",
+  "prompt": null,
+  "top_k": 3,
+  "clips": null,
+  "preset": "spotlight",
+  "music_track": null,
+  "jump_cuts": true,
+  "captions": true,
+  "output_dir": null,
+  "upload": {
+    "enabled": false,
+    "privacy": "private",
+    "publish_at": null,
+    "title": null,
+    "description": null,
+    "tags": [
+      "shorts"
+    ]
+  }
+}

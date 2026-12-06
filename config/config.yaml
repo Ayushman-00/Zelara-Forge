@@ -1,0 +1,118 @@
+# Zelara Forge Configuration (Single-Path Architecture)
+# ----------------------------------------------------
+
+paths:
+  downloads: downloads
+  clips: output/clips
+  final: output/final
+  logs: output/logs
+  music: music
+  credentials: credentials
+  fonts: assets/fonts
+
+ingest:
+  audio_sample_rate: 16000
+  audio_channels: 1
+  audio_bitrate: "32k"
+  audio_format: "mp3"
+  chunk_max_mb: 22.0
+  chunk_max_minutes: 90.0
+  silence_noise_db: -30.0
+  silence_min_duration_sec: 0.4
+  section_video_format: "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]"
+  # Optional YouTube cookies for age-gated or member-only videos:
+  # cookies_file: credentials/cookies.txt
+  # cookies_from_browser: chrome # or edge, firefox, brave
+  cookies_file: null
+  cookies_from_browser: null
+
+transcription:
+  provider: "groq"
+  model: "whisper-large-v3-turbo"
+  response_format: "verbose_json"
+  timestamp_granularities:
+    - "word"
+    - "segment"
+  language: null
+
+llm:
+  # Default is 100% free Groq openai/gpt-oss-120b.
+  # Optional BYOK: set provider to "gemini" and provide GEMINI_API_KEY in .env (zero fallbacks).
+  provider: "groq"
+  model: "openai/gpt-oss-120b"
+  reasoning_effort: "low"
+  tpm_limit: 8000
+  temperature: 0.2
+  max_completion_tokens: 2048
+
+highlight:
+  max_candidates: 10
+  top_candidates: 5
+  min_duration_sec: 20.0
+  max_duration_sec: 75.0
+  min_candidate_separation_sec: 20.0
+  llm_weight: 0.60
+  weights:
+    hook: 0.30
+    flow: 0.20
+    engagement: 0.20
+    value: 0.15
+    trend: 0.15
+  jump_cuts_enabled: true
+  jump_cut_padding_sec: 0.12
+  jump_cut_min_silence_sec: 0.50
+
+tracking:
+  pipe_width: 320
+  sample_fps: 2.5
+  smoothing_alpha: 0.25
+  split_screen_threshold: 0.35
+
+render:
+  target_width: 1080
+  target_height: 1920
+  fps: 30
+  crf: 21
+  cpu_preset: "veryfast"
+  cpu_threads: 4
+  filter_threads: 2
+  music_volume: 0.22
+  duck_threshold: 0.03
+  duck_ratio: 6.0
+
+captions:
+  enabled: true
+  font_name: "Montserrat-ExtraBold"
+  font_size: 74
+  margin_v: 420
+  margin_l: 60
+  margin_r: 60
+  outline_width: 5
+  shadow: 2
+  primary_color: "&H00FFFFFF"
+  highlight_color: "&H0000FFFF"
+  hook_banner_enabled: true
+  hook_font_size: 64
+  hook_margin_v: 220
+  hook_duration_sec: 2.5
+
+broll:
+  enabled: true
+  orientation: "portrait"
+  cache_dir: downloads/broll
+  max_cues_per_clip: 2
+  min_duration_sec: 2.0
+  max_duration_sec: 5.0
+  default_opacity: 1.0
+  per_page: 5
+  timeout_sec: 15.0
+
+upload:
+  platform: "youtube"
+  category_id: "22"
+  privacy_status: "private"
+  made_for_kids: false
+
+server:
+  host: "127.0.0.1"
+  port: 8000

@@ -1,0 +1,216 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and Linux runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0 fontconfig fonts-dejavu-core
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Architecture guardrail & banned-reference check
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import ast
+          import re
+          import sys
+
+          legacy_paths = [
+              "main.py",
+              "requirements.txt",
+              "core",
+              "ui",
+              "yt_shorts_automation",
+          ]
+          existing_legacy = [p for p in legacy_paths if Path(p).exists()]
+          if existing_legacy:
+              print(f"Legacy paths must not exist: {existing_legacy}", file=sys.stderr)
+              sys.exit(1)
+
+          banned_terms = [
+              "faster_whisper",
+              "faster-whisper",
+              "openai-whisper",
+              "openai_whisper",
+              "ctranslate2",
+              "torch",
+              "ollama",
+              "youtube_transcript_api",
+              "youtube-transcript-api",
+              "webvtt",
+              "streamlit",
+              "customtkinter",
+              "cv2",
+              "videowriter",
+              "llama-3.3-70b",
+              "gemini-2.5-flash",
+          ]
+          banned_import_roots = {
+              "faster_whisper",
+              "ctranslate2",
+              "torch",
+              "ollama",
+              "youtube_transcript_api",
+              "webvtt",
+              "streamlit",
+              "customtkinter",
+              "cv2",
+              "tkinter",
+              "whisper",
+          }
+
+          def _iter_text_files(root: Path) -> list[Path]:
+              if not root.exists():
+                  return []
+              binary_suffixes = {
+                  ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+                  ".ico", ".task", ".mp4", ".mp3", ".wav", ".m4a", ".ogg",
+              }
+              return [
+                  p
+                  for p in root.rglob("*")
+                  if p.is_file()
+                  and "__pycache__" not in p.parts
+                  and p.suffix.lower() not in binary_suffixes
+              ]
+
+          scan_files = [
+              Path("cli.py"),
+              Path("pyproject.toml"),
+              Path("README.md"),
+              *_iter_text_files(Path("src")),
+              *_iter_text_files(Path("config")),
+              *_iter_text_files(Path("presets")),
+              *_iter_text_files(Path("scripts")),
+          ]
+
+          errors = []
+          for path in scan_files:
+              if not path.is_file():
+                  errors.append(f"Expected file missing: {path}")
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              lowered = text.lower()
+              for term in banned_terms:
+                  if term in lowered:
+                      errors.append(f"Banned term {term!r} found in {path}")
+              if path.suffix == ".py":
+                  tree = ast.parse(text, filename=str(path))
+                  for node in ast.walk(tree):
+                      if isinstance(node, ast.Import):
+                          for alias in node.names:
+                              root = alias.name.split(".")[0].lower()
+                              if root in banned_import_roots:
+                                  errors.append(f"Banned import {alias.name!r} found in {path}")
+                      elif isinstance(node, ast.ImportFrom):
+                          root = (node.module or "").split(".")[0].lower()
+                          if root in banned_import_roots:
+                              errors.append(f"Banned import {node.module!r} found in {path}")
+
+          readme_lower = Path("README.md").read_text(encoding="utf-8").lower()
+          for legacy_ref in (
+              "main.py",
+              "requirements.txt",
+              "core/",
+              "ui/",
+              "yt_shorts_automation",
+          ):
+              if legacy_ref in readme_lower:
+                  errors.append(f"Legacy reference {legacy_ref!r} found in README.md")
+
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Architecture guardrail check passed ({len(scan_files)} files scanned).")
+          PY
+
+      - name: Brand hygiene CI guard
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          def _iter_brand_files(root: Path) -> list[Path]:
+              if not root.exists():
+                  return []
+              binary_suffixes = {
+                  ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+                  ".ico", ".task", ".mp4", ".mp3", ".wav", ".m4a", ".ogg",
+              }
+              return [
+                  p
+                  for p in root.rglob("*")
+                  if p.is_file()
+                  and "__pycache__" not in p.parts
+                  and p.suffix.lower() not in binary_suffixes
+              ]
+
+          brand_patterns = [
+              ("old_brand_1", re.compile(re.escape("op" + "us" + " clip"), re.IGNORECASE)),
+              ("old_brand_2", re.compile(re.escape("op" + "us" + "clip"), re.IGNORECASE)),
+              ("old_brand_3", re.compile(re.escape("op" + "us" + "-clip"), re.IGNORECASE)),
+              ("old_brand_4", re.compile(re.escape("clip" + "forge"), re.IGNORECASE)),
+              ("old_brand_5", re.compile(re.escape("clip" + "anything"), re.IGNORECASE)),
+              ("old_brand_6", re.compile(re.escape("horm" + "ozi"), re.IGNORECASE)),
+              ("old_brand_7", re.compile(r"\b" + "de" + r"script\b", re.IGNORECASE)),
+          ]
+
+          scan_paths = [
+              Path("cli.py"),
+              Path("README.md"),
+              *_iter_brand_files(Path("src")),
+              *_iter_brand_files(Path("presets")),
+              *_iter_brand_files(Path("config")),
+              *_iter_brand_files(Path("docs")),
+              *_iter_brand_files(Path("scripts")),
+          ]
+
+          hits = []
+          for path in scan_paths:
+              if not path.is_file():
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for label, pattern in brand_patterns:
+                  if pattern.search(text):
+                      hits.append(f"Brand hygiene violation ({label}) in {path}")
+
+          if hits:
+              for hit in hits:
+                  print(hit, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Brand hygiene CI guard passed ({len(scan_paths)} files scanned).")
+          PY
+
+      - name: Lint with Ruff
+        run: ruff check --no-cache src tests cli.py scripts
+
+      - name: Run test suite
+        run: pytest -p no:cacheprovider -q
