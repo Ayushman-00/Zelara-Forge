@@ -1,10 +1,12 @@
-"""Tests for Pexels B-roll resolution/caching and hardware H.264 encoder probing."""
+"""Tests for Pixabay B-roll resolution/24h caching and hardware H.264 encoder probing."""
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,11 +16,13 @@ import pytest
 from pydantic import ValidationError
 
 from src.broll import (
-    PEXELS_VIDEO_SEARCH_URL,
-    PexelsVideoAsset,
+    DEFAULT_CACHE_TTL_SEC,
+    PIXABAY_VIDEO_SEARCH_URL,
+    BRollError,
+    PixabayVideoAsset,
     download_broll_asset,
     resolve_broll_cues,
-    search_pexels_videos,
+    search_pixabay_videos,
 )
 from src.config import AppSettings, BRollConfig, RenderConfig, load_settings
 from src.contracts import BRollCue
@@ -34,9 +38,11 @@ from src.hw_encoder import (
 def test_broll_config_defaults_yaml_and_immutability() -> None:
     settings = load_settings()
     assert isinstance(settings.broll, BRollConfig)
+    assert settings.broll.provider == "pixabay"
     assert settings.broll.enabled is True
     assert settings.broll.orientation == "portrait"
     assert settings.broll.cache_dir == Path("downloads/broll")
+    assert settings.broll.cache_ttl_sec == 86400
     assert settings.broll.max_cues_per_clip == 2
     assert settings.broll.min_duration_sec == 2.0
     assert settings.broll.max_duration_sec == 5.0
@@ -52,6 +58,9 @@ def test_broll_config_defaults_yaml_and_immutability() -> None:
 
     with pytest.raises(ValidationError):
         BRollConfig(default_opacity=1.5)
+
+    with pytest.raises(ValidationError):
+        BRollConfig(cache_ttl_sec=3600)
 
 
 def test_broll_noop_when_disabled_or_api_key_missing_makes_zero_http_calls(
@@ -69,7 +78,7 @@ def test_broll_noop_when_disabled_or_api_key_missing_makes_zero_http_calls(
         # 1. Disabled config with a key still performs zero HTTP calls.
         disabled_cfg = BRollConfig(enabled=False, cache_dir=tmp_path)
         assert (
-            search_pexels_videos(
+            search_pixabay_videos(
                 "city skyline",
                 api_key="valid-key",
                 broll_config=disabled_cfg,
@@ -87,100 +96,97 @@ def test_broll_noop_when_disabled_or_api_key_missing_makes_zero_http_calls(
             == []
         )
 
-        # 2. Unset PEXELS_API_KEY env & settings returns [] with zero HTTP calls.
-        monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+        # 2. Unset PIXABAY_API_KEY env & settings returns [] with zero HTTP calls.
+        monkeypatch.delenv("PIXABAY_API_KEY", raising=False)
         enabled_cfg = BRollConfig(enabled=True, cache_dir=tmp_path)
-        assert search_pexels_videos("city skyline", broll_config=enabled_cfg, client=client) == []
+        assert search_pixabay_videos("city skyline", broll_config=enabled_cfg, client=client) == []
         assert resolve_broll_cues(cues, broll_config=enabled_cfg, client=client) == []
 
-        # 3. Explicit empty api_key / empty settings.pexels_api_key returns [] even if env set.
-        monkeypatch.setenv("PEXELS_API_KEY", "env-key-should-not-bypass-explicit-empty")
+        # 3. Explicit empty api_key / empty settings.pixabay_api_key returns [] even if env set.
+        monkeypatch.setenv("PIXABAY_API_KEY", "env-key-should-not-bypass-explicit-empty")
         assert (
             resolve_broll_cues(cues, api_key="", broll_config=enabled_cfg, client=client) == []
         )
-        empty_settings = AppSettings(pexels_api_key="", broll=enabled_cfg)
+        empty_settings = AppSettings(pixabay_api_key="", broll=enabled_cfg)
         assert resolve_broll_cues(cues, settings=empty_settings, client=client) == []
 
     assert calls == []
 
 
-def test_pexels_portrait_selection_caching_and_frozen_cue_model_copy(
+def test_pixabay_portrait_selection_24h_caching_and_frozen_cue_model_copy(
     tmp_path: Path,
 ) -> None:
     search_requests: list[httpx.Request] = []
     download_requests: list[httpx.Request] = []
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42mock-portrait-broll"
 
-    selected_url = "https://cdn.example.com/videos/4242-1080p.mp4"
+    selected_url = "https://cdn.pixabay.com/video/2026/4242-1080p.mp4"
     payload = {
-        "page": 1,
-        "per_page": 5,
-        "videos": [
+        "total": 2,
+        "totalHits": 2,
+        "hits": [
+            {
+                "id": 1001,
+                "duration": 10,
+                "pageURL": "https://pixabay.com/videos/id-1001/",
+                "videos": {
+                    "large": {
+                        "url": "https://cdn.pixabay.com/video/2026/1001-1080p-landscape.mp4",
+                        "width": 1920,
+                        "height": 1080,
+                        "size": 5400000,
+                    },
+                    "medium": {
+                        "url": "https://cdn.pixabay.com/video/2026/1001-720p-landscape.mp4",
+                        "width": 1280,
+                        "height": 720,
+                        "size": 2400000,
+                    },
+                },
+            },
             {
                 "id": 4242,
                 "duration": 8,
-                "url": "https://www.pexels.com/video/4242/",
-                "video_files": [
-                    {
-                        "id": 1,
-                        "quality": "hd",
-                        "file_type": "video/mp4",
-                        "width": 1920,
-                        "height": 1080,
-                        "link": "https://cdn.example.com/videos/4242-landscape.mp4",
+                "pageURL": "https://pixabay.com/videos/id-4242/",
+                "videos": {
+                    "tiny": {
+                        "url": "https://cdn.pixabay.com/video/2026/4242-360p.mp4",
+                        "width": 360,
+                        "height": 640,
+                        "size": 450000,
                     },
-                    {
-                        "id": 2,
-                        "quality": "hd",
-                        "file_type": "video/webm",
-                        "width": 1080,
-                        "height": 1920,
-                        "link": "https://cdn.example.com/videos/4242-portrait.webm",
-                    },
-                    {
-                        "id": 3,
-                        "quality": "sd",
-                        "file_type": "video/mp4",
+                    "small": {
+                        "url": "https://cdn.pixabay.com/video/2026/4242-540p.mp4",
                         "width": 540,
                         "height": 960,
-                        "link": "https://cdn.example.com/videos/4242-540p.mp4",
+                        "size": 900000,
                     },
-                    {
-                        "id": 4,
-                        "quality": "uhd",
-                        "file_type": "video/mp4",
-                        "width": 2160,
-                        "height": 3840,
-                        "link": "https://cdn.example.com/videos/4242-4k.mp4",
-                    },
-                    {
-                        "id": 5,
-                        "quality": "hd",
-                        "file_type": "video/mp4",
+                    "medium": {
+                        "url": "https://cdn.pixabay.com/video/2026/4242-720p.mp4",
                         "width": 720,
                         "height": 1280,
-                        "link": "https://cdn.example.com/videos/4242-720p.mp4",
+                        "size": 1900000,
                     },
-                    {
-                        "id": 6,
-                        "quality": "hd",
-                        "file_type": "video/mp4",
+                    "large": {
+                        "url": selected_url,
                         "width": 1080,
                         "height": 1920,
-                        "link": selected_url,
+                        "size": 4200000,
                     },
-                ],
-            }
+                },
+            },
         ],
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url).startswith(PEXELS_VIDEO_SEARCH_URL):
+        if str(request.url).startswith(PIXABAY_VIDEO_SEARCH_URL):
             search_requests.append(request)
-            assert request.headers.get("Authorization") == "test-pexels-key"
-            assert request.url.params.get("orientation") == "portrait"
+            assert "Authorization" not in request.headers
+            assert request.url.params.get("key") == "test-pixabay-key"
+            assert request.url.params.get("q") == "rocket launch"
+            assert request.url.params.get("video_type") == "all"
+            assert request.url.params.get("safesearch") == "true"
             assert request.url.params.get("per_page") == "5"
-            assert request.url.params.get("query") == "rocket launch"
             return httpx.Response(200, json=payload)
         if str(request.url) == selected_url:
             download_requests.append(request)
@@ -194,25 +200,31 @@ def test_pexels_portrait_selection_caching_and_frozen_cue_model_copy(
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         first_resolved = resolve_broll_cues(
             [original_cue],
-            api_key="test-pexels-key",
+            api_key="test-pixabay-key",
             broll_config=cfg,
             client=client,
         )
-        # Second call should reuse the cached local MP4 without re-downloading.
+        # Repeat call within 24h must reuse BOTH cached search JSON and cached local MP4.
         second_resolved = resolve_broll_cues(
             [original_cue],
-            api_key="test-pexels-key",
+            api_key="test-pixabay-key",
             broll_config=cfg,
             client=client,
         )
 
-    assert len(search_requests) == 2
+    assert len(search_requests) == 1
     assert len(download_requests) == 1
 
     expected_path = cache_dir / "4242.mp4"
     assert expected_path.is_file()
     assert expected_path.read_bytes() == mp4_bytes
     assert list(cache_dir.glob("*.tmp")) == []
+
+    search_cache_files = list((cache_dir / "search_cache").glob("*.json"))
+    assert len(search_cache_files) == 1
+    assert list((cache_dir / "search_cache").glob("*.tmp")) == []
+    # Cached JSON must never persist the raw Pixabay API key.
+    assert "test-pixabay-key" not in search_cache_files[0].read_text(encoding="utf-8")
 
     # Original cue remained frozen and unmodified.
     assert original_cue.asset_path is None
@@ -231,52 +243,147 @@ def test_pexels_portrait_selection_caching_and_frozen_cue_model_copy(
     with pytest.raises(ValidationError):
         resolved_cue.asset_path = "mutated.mp4"  # type: ignore[misc]
 
+    # Expire both caches (> 24 hours) and verify fresh search + download occur.
+    expired_ts = time.time() - (DEFAULT_CACHE_TTL_SEC + 60)
+    os.utime(search_cache_files[0], (expired_ts, expired_ts))
+    os.utime(expected_path, (expired_ts, expired_ts))
 
-def test_pexels_portrait_prefers_720p_mp4_over_landscape_and_hashes_string_urls(
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        refreshed = resolve_broll_cues(
+            [original_cue],
+            api_key="test-pixabay-key",
+            broll_config=cfg,
+            client=client,
+        )
+
+    assert len(search_requests) == 2
+    assert len(download_requests) == 2
+    assert refreshed == first_resolved
+
+
+def test_pixabay_tier_selection_per_page_clamping_cache_keys_and_secret_redaction(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    url_720 = "https://cdn.example.com/720p-portrait.mp4"
-    payload = {
-        "videos": [
-            {
-                "id": 99,
-                "video_files": [
-                    {
-                        "quality": "hd",
-                        "file_type": "video/mp4",
-                        "width": 1920,
-                        "height": 1080,
-                        "link": "https://cdn.example.com/1080p-landscape.mp4",
-                    },
-                    {
-                        "quality": "hd",
-                        "file_type": "video/mp4",
-                        "width": 720,
-                        "height": 1280,
-                        "link": url_720,
-                    },
-                ],
-            }
-        ]
-    }
+    url_720 = "https://cdn.pixabay.com/video/2026/720p-portrait.mp4?token=abc"
+    url_small_fallback = "https://cdn.pixabay.com/video/2026/540p-portrait.mp4"
+    recorded_per_page: list[str | None] = []
     downloads = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal downloads
-        if str(request.url).startswith(PEXELS_VIDEO_SEARCH_URL):
-            return httpx.Response(200, json=payload)
+        if str(request.url).startswith(PIXABAY_VIDEO_SEARCH_URL):
+            recorded_per_page.append(request.url.params.get("per_page"))
+            q = request.url.params.get("q")
+            if q == "secret error":
+                return httpx.Response(429, json={"error": "rate limit"})
+            if q == "fallback tiers":
+                return httpx.Response(
+                    200,
+                    json={
+                        "hits": [
+                            {
+                                "id": 123,
+                                "duration": 6,
+                                "pageURL": "https://pixabay.com/videos/id-123/",
+                                "videos": {
+                                    "large": {"url": "", "width": 0, "height": 0, "size": 0},
+                                    "medium": {"url": "", "width": 0, "height": 0, "size": 0},
+                                    "small": {
+                                        "url": url_small_fallback,
+                                        "width": 540,
+                                        "height": 960,
+                                        "size": 800000,
+                                    },
+                                    "tiny": {
+                                        "url": "https://cdn.pixabay.com/video/2026/360p.mp4",
+                                        "width": 360,
+                                        "height": 640,
+                                        "size": 300000,
+                                    },
+                                },
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "hits": [
+                        {
+                            "id": 99,
+                            "duration": 9,
+                            "pageURL": "https://pixabay.com/videos/id-99/",
+                            "videos": {
+                                "large": {
+                                    "url": "https://cdn.pixabay.com/video/2026/4k-portrait.mp4",
+                                    "width": 2160,
+                                    "height": 3840,
+                                    "size": 12000000,
+                                },
+                                "medium": {
+                                    "url": url_720,
+                                    "width": 720,
+                                    "height": 1280,
+                                    "size": 2100000,
+                                },
+                            },
+                        }
+                    ]
+                },
+            )
         downloads += 1
         return httpx.Response(200, content=b"mp4-content")
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        assets = search_pexels_videos("coding", api_key="k", client=client)
+        # Clamps per_page=1 -> 3 and per_page=500 -> 200; distinct cache keys per per_page.
+        assets = search_pixabay_videos(
+            "coding",
+            api_key="super-secret-pixabay-key",
+            cache_dir=tmp_path,
+            per_page=1,
+            client=client,
+        )
         assert len(assets) == 1
-        assert isinstance(assets[0], PexelsVideoAsset)
+        assert isinstance(assets[0], PixabayVideoAsset)
         assert assets[0].url == url_720
+        assert assets[0].tier == "medium"
         assert assets[0].width == 720
         assert assets[0].height == 1280
+        assert assets[0].size_bytes == 2100000
 
-        # Raw URL downloads hash to <sha256[:16]>.mp4 and skip re-download when non-empty.
+        # Repeat with per_page=3 hits the same cache key (0 extra HTTP calls).
+        cached_assets = search_pixabay_videos(
+            "coding",
+            api_key="super-secret-pixabay-key",
+            cache_dir=tmp_path,
+            per_page=3,
+            client=client,
+        )
+        assert cached_assets == assets
+
+        # Different per_page=500 clamps to 200 and misses cache.
+        search_pixabay_videos(
+            "coding",
+            api_key="super-secret-pixabay-key",
+            cache_dir=tmp_path,
+            per_page=500,
+            client=client,
+        )
+        assert recorded_per_page == ["3", "200"]
+
+        # Falls back to small when large/medium URLs are empty.
+        fb_assets = search_pixabay_videos(
+            "fallback tiers",
+            api_key="super-secret-pixabay-key",
+            cache_dir=tmp_path,
+            client=client,
+        )
+        assert len(fb_assets) == 1
+        assert fb_assets[0].url == url_small_fallback
+        assert fb_assets[0].tier == "small"
+
+        # Raw URL downloads hash to <sha256[:16]>.mp4 and skip re-download within 24h.
         p1 = download_broll_asset(url_720, cache_dir=tmp_path, client=client)
         p2 = download_broll_asset(url_720, cache_dir=tmp_path, client=client)
         expected_hash = hashlib.sha256(url_720.encode("utf-8")).hexdigest()[:16]
@@ -289,30 +396,60 @@ def test_pexels_portrait_prefers_720p_mp4_over_landscape_and_hashes_string_urls(
         assert p3.read_bytes() == b"mp4-content"
         assert downloads == 2
 
+        # Expired (> 24h) MP4 cache triggers fresh atomic download.
+        old_ts = time.time() - (DEFAULT_CACHE_TTL_SEC + 30)
+        os.utime(p3, (old_ts, old_ts))
+        download_broll_asset(url_720, cache_dir=tmp_path, client=client)
+        assert downloads == 3
+
+        # HTTP search errors must redact PIXABAY_API_KEY in exception text & logs.
+        with pytest.raises(BRollError) as exc_info:
+            search_pixabay_videos(
+                "secret error",
+                api_key="super-secret-pixabay-key",
+                cache_dir=tmp_path,
+                client=client,
+            )
+        assert "super-secret-pixabay-key" not in str(exc_info.value)
+
+        with caplog.at_level(logging.WARNING):
+            assert (
+                resolve_broll_cues(
+                    [BRollCue(start=0.0, end=2.0, query="secret error")],
+                    api_key="super-secret-pixabay-key",
+                    broll_config=BRollConfig(cache_dir=tmp_path),
+                    client=client,
+                )
+                == []
+            )
+        assert "super-secret-pixabay-key" not in caplog.text
+
 
 def test_broll_skips_empty_results_and_http_errors_gracefully(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url).startswith(PEXELS_VIDEO_SEARCH_URL):
-            query = request.url.params.get("query")
+        if str(request.url).startswith(PIXABAY_VIDEO_SEARCH_URL):
+            query = request.url.params.get("q")
             if query == "empty query":
-                return httpx.Response(200, json={"videos": []})
+                return httpx.Response(200, json={"total": 0, "totalHits": 0, "hits": []})
             if query == "http error":
                 return httpx.Response(500, json={"error": "server error"})
             if query == "bad download":
                 return httpx.Response(
                     200,
                     json={
-                        "videos": [
+                        "hits": [
                             {
                                 "id": 777,
-                                "video_files": [
-                                    {
-                                        "file_type": "video/mp4",
+                                "duration": 5,
+                                "pageURL": "https://pixabay.com/videos/id-777/",
+                                "videos": {
+                                    "large": {
+                                        "url": "https://cdn.pixabay.com/broken.mp4",
                                         "width": 1080,
                                         "height": 1920,
-                                        "link": "https://cdn.example.com/broken.mp4",
+                                        "size": 100000,
                                     }
-                                ],
+                                },
                             }
                         ]
                     },
@@ -321,24 +458,26 @@ def test_broll_skips_empty_results_and_http_errors_gracefully(tmp_path: Path) ->
                 return httpx.Response(
                     200,
                     json={
-                        "videos": [
+                        "hits": [
                             {
                                 "id": 888,
-                                "video_files": [
-                                    {
-                                        "file_type": "video/mp4",
+                                "duration": 7,
+                                "pageURL": "https://pixabay.com/videos/id-888/",
+                                "videos": {
+                                    "large": {
+                                        "url": "https://cdn.pixabay.com/ocean.mp4",
                                         "width": 1080,
                                         "height": 1920,
-                                        "link": "https://cdn.example.com/ocean.mp4",
+                                        "size": 3000000,
                                     }
-                                ],
+                                },
                             }
                         ]
                     },
                 )
-        if str(request.url) == "https://cdn.example.com/broken.mp4":
+        if str(request.url) == "https://cdn.pixabay.com/broken.mp4":
             return httpx.Response(502, content=b"bad gateway")
-        if str(request.url) == "https://cdn.example.com/ocean.mp4":
+        if str(request.url) == "https://cdn.pixabay.com/ocean.mp4":
             return httpx.Response(200, content=b"valid-ocean-mp4")
         return httpx.Response(404)
 

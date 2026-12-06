@@ -97,9 +97,11 @@ captions:
   hook_duration_sec: 2.5
 
 broll:
+  provider: "pixabay"
   enabled: true
   orientation: "portrait"
   cache_dir: downloads/broll
+  cache_ttl_sec: 86400
   max_cues_per_clip: 2
   min_duration_sec: 2.0
   max_duration_sec: 5.0

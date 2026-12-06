@@ -1,15 +1,19 @@
-"""Free Pexels stock B-roll search, local atomic caching, and cue resolution."""
+"""Free Pixabay Video API stock B-roll search, 24h atomic caching, and cue resolution."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
+import re
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,7 +23,10 @@ from src.contracts import BRollCue
 
 logger = logging.getLogger(__name__)
 
-PEXELS_VIDEO_SEARCH_URL = "https://api.pexels.com/videos/search"
+PIXABAY_VIDEO_SEARCH_URL = "https://pixabay.com/api/videos/"
+DEFAULT_CACHE_TTL_SEC = 86400
+_PIXABAY_TIERS: tuple[str, ...] = ("large", "medium", "small", "tiny")
+_PIXABAY_TIER_ORDER: dict[str, int] = {name: idx for idx, name in enumerate(_PIXABAY_TIERS)}
 _TARGET_DIMENSIONS: dict[Literal["portrait", "landscape", "square"], tuple[int, int]] = {
     "portrait": (1080, 1920),
     "landscape": (1920, 1080),
@@ -28,11 +35,11 @@ _TARGET_DIMENSIONS: dict[Literal["portrait", "landscape", "square"], tuple[int, 
 
 
 class BRollError(RuntimeError):
-    """Raised when Pexels B-roll search or download fails."""
+    """Raised when Pixabay B-roll search or download fails."""
 
 
-class PexelsVideoAsset(BaseModel):
-    """Selected video file candidate returned from Pexels Video Search."""
+class PixabayVideoAsset(BaseModel):
+    """Selected video stream candidate returned from Pixabay Video API."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -41,7 +48,8 @@ class PexelsVideoAsset(BaseModel):
     width: int = Field(default=0, ge=0)
     height: int = Field(default=0, ge=0)
     file_type: str = "video/mp4"
-    quality: str = ""
+    tier: str = ""
+    size_bytes: int = Field(default=0, ge=0)
     duration_sec: float = Field(default=0.0, ge=0.0)
     page_url: str = ""
     query: str = ""
@@ -58,20 +66,20 @@ def _resolve_broll_config(
     return BRollConfig()
 
 
-def _resolve_pexels_api_key(
+def _resolve_pixabay_api_key(
     api_key: str | None = None,
     settings: AppSettings | None = None,
 ) -> str:
-    """Resolve PEXELS_API_KEY from explicit arg, AppSettings, or os.environ."""
+    """Resolve PIXABAY_API_KEY from explicit arg, AppSettings, or os.environ."""
     if api_key is not None:
         return api_key.strip()
     if settings is not None:
-        cleaned = settings.pexels_api_key.strip()
+        cleaned = settings.pixabay_api_key.strip()
         if cleaned:
             return cleaned
-        if "pexels_api_key" in settings.model_fields_set:
+        if "pixabay_api_key" in settings.model_fields_set:
             return ""
-    return os.environ.get("PEXELS_API_KEY", "").strip()
+    return os.environ.get("PIXABAY_API_KEY", "").strip()
 
 
 def _resolve_cache_dir(
@@ -84,6 +92,25 @@ def _resolve_cache_dir(
     if settings is not None:
         return settings.resolve_path(broll_config.cache_dir)
     return broll_config.cache_dir
+
+
+def _resolve_cache_ttl_sec(
+    cache_ttl_sec: float | None,
+    broll_config: BRollConfig,
+) -> float:
+    raw = float(cache_ttl_sec) if cache_ttl_sec is not None else float(broll_config.cache_ttl_sec)
+    if not math.isfinite(raw):
+        return float(DEFAULT_CACHE_TTL_SEC)
+    # Pixabay API terms require caching search responses and media for at least 24 hours.
+    return max(float(DEFAULT_CACHE_TTL_SEC), raw)
+
+
+def _sanitize_error_text(text: str, secret: str = "") -> str:
+    """Redact Pixabay API key parameters from error text before logging or raising."""
+    sanitized = re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", text)
+    if secret:
+        sanitized = sanitized.replace(secret, "***")
+    return sanitized
 
 
 def _parse_non_negative_int(value: Any) -> int:
@@ -122,110 +149,223 @@ def _matches_orientation(
     return (abs(width - height) <= tolerance, width == height)
 
 
-def _video_file_rank(
-    item: dict[str, Any],
+def _url_mp4_rank(url: str) -> int:
+    path_lower = urlsplit(url).path.lower()
+    if path_lower.endswith(".mp4"):
+        return 0
+    if "." not in Path(path_lower).name:
+        return 1
+    return 2
+
+
+def _file_type_from_url(url: str) -> str:
+    path_lower = urlsplit(url).path.lower()
+    if path_lower.endswith(".webm"):
+        return "video/webm"
+    if path_lower.endswith(".mov"):
+        return "video/quicktime"
+    return "video/mp4"
+
+
+def _video_entry_rank(
+    tier_name: str,
+    entry: dict[str, Any],
     orientation: Literal["portrait", "landscape", "square"],
 ) -> tuple[Any, ...]:
-    """Rank Pexels ``video_files`` entries so best MP4 in target orientation sorts lowest."""
-    file_type = str(item.get("file_type") or "").strip().lower()
-    link = str(item.get("link") or "").strip()
-    not_mp4 = 0 if file_type == "video/mp4" else (1 if link.lower().endswith(".mp4") else 2)
+    """Rank Pixabay ``videos`` tier entries so best MP4 in target orientation sorts lowest."""
+    url = str(entry.get("url") or "").strip()
+    not_mp4 = _url_mp4_rank(url)
 
-    width = _parse_non_negative_int(item.get("width"))
-    height = _parse_non_negative_int(item.get("height"))
+    width = _parse_non_negative_int(entry.get("width"))
+    height = _parse_non_negative_int(entry.get("height"))
     loose_orient, strict_orient = _matches_orientation(width, height, orientation)
     missing_dims = 0 if (width > 0 and height > 0) else 1
 
+    tier_key = tier_name.strip().lower()
+    # Prefer large/medium HD tiers; fall back to small/tiny only when large/medium are unavailable.
+    not_primary_tier = 0 if tier_key in {"large", "medium"} else 1
+    tier_rank = _PIXABAY_TIER_ORDER.get(tier_key, 99)
+
     target_w, target_h = _TARGET_DIMENSIONS[orientation]
-    not_hd = 0 if (width >= 720 and height >= 720) else 1
+    not_hd = 0 if (min(width, height) >= 720) else 1
     dist = (
         abs(width - target_w) + abs(height - target_h)
         if (width > 0 and height > 0)
         else 10**9
     )
     oversized = 0 if (width <= target_w and height <= target_h) else 1
-    quality = str(item.get("quality") or "").strip().lower()
-    not_hd_label = 0 if quality == "hd" else 1
 
     return (
         not_mp4,
         0 if loose_orient else 1,
         0 if strict_orient else 1,
+        not_primary_tier,
         missing_dims,
         not_hd,
         dist,
         oversized,
-        not_hd_label,
+        tier_rank,
         -(width * height),
     )
 
 
-def _select_best_video_file(
-    video: dict[str, Any],
+def _select_best_video_entry(
+    hit: dict[str, Any],
     orientation: Literal["portrait", "landscape", "square"],
-) -> dict[str, Any] | None:
-    """Select the optimal downloadable video file entry from a Pexels video object."""
-    raw_files = video.get("video_files")
-    if not isinstance(raw_files, list):
+) -> tuple[str, dict[str, Any]] | None:
+    """Select the optimal downloadable video tier entry from a Pixabay hit object."""
+    raw_videos = hit.get("videos")
+    if not isinstance(raw_videos, dict):
         return None
 
-    valid_files = [
-        item
-        for item in raw_files
-        if isinstance(item, dict)
-        and isinstance(item.get("link"), str)
-        and item["link"].strip()
+    valid_entries = [
+        (str(tier_name), entry)
+        for tier_name, entry in raw_videos.items()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("url"), str)
+        and entry["url"].strip()
     ]
-    if not valid_files:
+    if not valid_entries:
         return None
 
-    return min(valid_files, key=lambda item: _video_file_rank(item, orientation))
+    return min(
+        valid_entries,
+        key=lambda pair: _video_entry_rank(pair[0], pair[1], orientation),
+    )
 
 
-def _asset_from_video_dict(
-    video: dict[str, Any],
+def _asset_from_hit_dict(
+    hit: dict[str, Any],
     *,
     orientation: Literal["portrait", "landscape", "square"],
     query: str,
-) -> PexelsVideoAsset | None:
-    best_file = _select_best_video_file(video, orientation)
-    if best_file is None:
+) -> PixabayVideoAsset | None:
+    selected = _select_best_video_entry(hit, orientation)
+    if selected is None:
         return None
+    tier_name, best_entry = selected
+    url = str(best_entry["url"]).strip()
 
-    return PexelsVideoAsset(
-        video_id=_parse_non_negative_int(video.get("id")),
-        url=str(best_file["link"]).strip(),
-        width=_parse_non_negative_int(best_file.get("width")),
-        height=_parse_non_negative_int(best_file.get("height")),
-        file_type=str(best_file.get("file_type") or "video/mp4").strip(),
-        quality=str(best_file.get("quality") or "").strip(),
-        duration_sec=_parse_non_negative_float(video.get("duration")),
-        page_url=str(video.get("url") or "").strip(),
+    return PixabayVideoAsset(
+        video_id=_parse_non_negative_int(hit.get("id")),
+        url=url,
+        width=_parse_non_negative_int(best_entry.get("width")),
+        height=_parse_non_negative_int(best_entry.get("height")),
+        file_type=_file_type_from_url(url),
+        tier=tier_name.strip().lower(),
+        size_bytes=_parse_non_negative_int(best_entry.get("size")),
+        duration_sec=_parse_non_negative_float(hit.get("duration")),
+        page_url=str(hit.get("pageURL") or "").strip(),
         query=query,
     )
 
 
-def search_pexels_videos(
+def _search_cache_path(
+    cache_dir: Path,
+    *,
+    query: str,
+    orientation: Literal["portrait", "landscape", "square"],
+    per_page: int,
+) -> Path:
+    key_payload = json.dumps(
+        {
+            "q": query.casefold(),
+            "orientation": orientation,
+            "per_page": per_page,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:24]
+    return cache_dir / "search_cache" / f"{digest}.json"
+
+
+def _read_search_cache(cache_file: Path, ttl_sec: float) -> dict[str, Any] | None:
+    if not cache_file.is_file():
+        return None
+    try:
+        stat = cache_file.stat()
+        if stat.st_size <= 0:
+            return None
+        now = time.time()
+        if (now - stat.st_mtime) >= ttl_sec:
+            return None
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+    if not isinstance(raw, dict):
+        return None
+    cached_at = raw.get("cached_at")
+    if isinstance(cached_at, bool) or not isinstance(cached_at, (int, float)):
+        return None
+    if not math.isfinite(float(cached_at)) or (now - float(cached_at)) >= ttl_sec:
+        return None
+    payload = raw.get("payload")
+    return payload if isinstance(payload, dict) else None
+
+
+def _write_search_cache(
+    cache_file: Path,
+    *,
+    query: str,
+    orientation: Literal["portrait", "landscape", "square"],
+    per_page: int,
+    payload: dict[str, Any],
+) -> None:
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    envelope = {
+        "cached_at": time.time(),
+        "query": query,
+        "orientation": orientation,
+        "per_page": per_page,
+        "payload": payload,
+    }
+    serialized = json.dumps(envelope, ensure_ascii=False)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache_file.parent,
+            prefix=f".{cache_file.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(serialized)
+            tmp_file.flush()
+        os.replace(tmp_path, cache_file)
+        tmp_path = None
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        logger.warning("Failed to write B-roll search cache %s: %s", cache_file, exc)
+
+
+def search_pixabay_videos(
     query: str,
     *,
     api_key: str | None = None,
     settings: AppSettings | None = None,
     broll_config: BRollConfig | None = None,
+    cache_dir: Path | str | None = None,
+    cache_ttl_sec: float | None = None,
     orientation: Literal["portrait", "landscape", "square"] | None = None,
     per_page: int | None = None,
     timeout_sec: float | None = None,
     client: httpx.Client | None = None,
-) -> list[PexelsVideoAsset]:
-    """Search Pexels Video API for stock B-roll matching ``query``.
+) -> list[PixabayVideoAsset]:
+    """Search Pixabay Video API for stock B-roll matching ``query`` with 24h JSON cache.
 
     Returns ``[]`` with zero HTTP requests when ``broll.enabled`` is ``False``,
-    ``PEXELS_API_KEY`` is unset/empty, or ``query`` is blank.
+    ``PIXABAY_API_KEY`` is unset/empty, or ``query`` is blank.
     """
     cfg = _resolve_broll_config(broll_config, settings)
     if not cfg.enabled:
         return []
 
-    resolved_key = _resolve_pexels_api_key(api_key=api_key, settings=settings)
+    resolved_key = _resolve_pixabay_api_key(api_key=api_key, settings=settings)
     if not resolved_key:
         return []
 
@@ -234,92 +374,122 @@ def search_pexels_videos(
         return []
 
     resolved_orientation = orientation or cfg.orientation
-    resolved_per_page = max(1, per_page if per_page is not None else cfg.per_page)
+    raw_per_page = per_page if per_page is not None else cfg.per_page
+    resolved_per_page = max(3, min(200, raw_per_page))
     resolved_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
+    resolved_ttl = _resolve_cache_ttl_sec(cache_ttl_sec, cfg)
+    target_dir = _resolve_cache_dir(cache_dir, cfg, settings)
 
-    headers = {"Authorization": resolved_key}
-    params = {
-        "query": cleaned_query,
-        "orientation": resolved_orientation,
-        "per_page": resolved_per_page,
-    }
+    cache_file = _search_cache_path(
+        target_dir,
+        query=cleaned_query,
+        orientation=resolved_orientation,
+        per_page=resolved_per_page,
+    )
+    payload = _read_search_cache(cache_file, resolved_ttl)
 
-    def _query_with(http_client: httpx.Client) -> dict[str, Any]:
-        response = http_client.get(PEXELS_VIDEO_SEARCH_URL, headers=headers, params=params)
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise BRollError("Unexpected non-object JSON payload from Pexels video search.")
-        return data
+    if payload is None:
+        params: dict[str, str | int] = {
+            "key": resolved_key,
+            "q": cleaned_query,
+            "video_type": "all",
+            "safesearch": "true",
+            "per_page": resolved_per_page,
+        }
 
-    try:
-        if client is not None:
-            payload = _query_with(client)
-        else:
-            with httpx.Client(follow_redirects=True, timeout=resolved_timeout) as owned_client:
-                payload = _query_with(owned_client)
-    except (httpx.HTTPError, ValueError) as exc:
-        if isinstance(exc, BRollError):
-            raise
-        raise BRollError(f"Pexels video search failed for {cleaned_query!r}: {exc}") from exc
+        def _query_with(http_client: httpx.Client) -> dict[str, Any]:
+            response = http_client.get(PIXABAY_VIDEO_SEARCH_URL, params=params)
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise BRollError("Unexpected non-object JSON payload from Pixabay video search.")
+            return data
 
-    raw_videos = payload.get("videos")
-    if not isinstance(raw_videos, list):
+        try:
+            if client is not None:
+                payload = _query_with(client)
+            else:
+                with httpx.Client(follow_redirects=True, timeout=resolved_timeout) as owned_client:
+                    payload = _query_with(owned_client)
+        except (httpx.HTTPError, ValueError) as exc:
+            if isinstance(exc, BRollError):
+                raise
+            safe_err = _sanitize_error_text(str(exc), resolved_key)
+            raise BRollError(
+                f"Pixabay video search failed for {cleaned_query!r}: {safe_err}"
+            ) from None
+
+        _write_search_cache(
+            cache_file,
+            query=cleaned_query,
+            orientation=resolved_orientation,
+            per_page=resolved_per_page,
+            payload=payload,
+        )
+
+    raw_hits = payload.get("hits")
+    if not isinstance(raw_hits, list):
         return []
 
-    assets: list[PexelsVideoAsset] = []
-    for raw_video in raw_videos:
-        if not isinstance(raw_video, dict):
+    assets: list[PixabayVideoAsset] = []
+    for raw_hit in raw_hits:
+        if not isinstance(raw_hit, dict):
             continue
-        asset = _asset_from_video_dict(
-            raw_video,
+        asset = _asset_from_hit_dict(
+            raw_hit,
             orientation=resolved_orientation,
             query=cleaned_query,
         )
         if asset is not None:
             assets.append(asset)
 
-    # Preserve Pexels search relevance order while preferring MP4 files in target orientation.
+    # Preserve Pixabay search relevance order while preferring MP4 files in target orientation.
     assets.sort(
         key=lambda asset: (
-            0 if asset.file_type.lower() == "video/mp4" else 1,
+            _url_mp4_rank(asset.url),
+            0 if _matches_orientation(asset.width, asset.height, resolved_orientation)[1] else 1,
             0 if _matches_orientation(asset.width, asset.height, resolved_orientation)[0] else 1,
         )
     )
     return assets
 
 
-def _cache_stem_for_asset(asset: PexelsVideoAsset | str, url: str) -> str:
-    if isinstance(asset, PexelsVideoAsset) and asset.video_id > 0:
+def _cache_stem_for_asset(asset: PixabayVideoAsset | str, url: str) -> str:
+    if isinstance(asset, PixabayVideoAsset) and asset.video_id > 0:
         return str(asset.video_id)
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
 
 
 def download_broll_asset(
-    asset: PexelsVideoAsset | str,
+    asset: PixabayVideoAsset | str,
     *,
     cache_dir: Path | str | None = None,
     settings: AppSettings | None = None,
     broll_config: BRollConfig | None = None,
+    cache_ttl_sec: float | None = None,
     timeout_sec: float | None = None,
     client: httpx.Client | None = None,
 ) -> Path:
     """Download and cache a stock B-roll MP4 atomically under ``cache_dir``.
 
-    Existing non-empty ``.mp4`` files are reused immediately without network I/O.
+    Existing non-empty ``.mp4`` files within the 24-hour TTL (``>= 86400s``) are
+    reused immediately without network I/O.
     """
-    url = asset.url.strip() if isinstance(asset, PexelsVideoAsset) else asset.strip()
+    url = asset.url.strip() if isinstance(asset, PixabayVideoAsset) else asset.strip()
     if not url:
         raise ValueError("B-roll asset URL must be non-empty.")
 
     cfg = _resolve_broll_config(broll_config, settings)
     resolved_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
+    resolved_ttl = _resolve_cache_ttl_sec(cache_ttl_sec, cfg)
     target_dir = _resolve_cache_dir(cache_dir, cfg, settings)
     cache_stem = _cache_stem_for_asset(asset, url)
     target_path = target_dir / f"{cache_stem}.mp4"
 
-    if target_path.is_file() and target_path.stat().st_size > 0:
-        return target_path
+    if target_path.is_file():
+        stat = target_path.stat()
+        if stat.st_size > 0 and (time.time() - stat.st_mtime) < resolved_ttl:
+            return target_path
 
     target_dir.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -372,10 +542,10 @@ def resolve_broll_cues(
     cache_dir: Path | str | None = None,
     client: httpx.Client | None = None,
 ) -> list[BRollCue]:
-    """Resolve ``BRollCue`` queries against Pexels and return frozen cues with local paths.
+    """Resolve ``BRollCue`` queries against Pixabay and return frozen cues with local paths.
 
     Gracefully returns ``[]`` with zero HTTP calls when B-roll is disabled or
-    ``PEXELS_API_KEY`` is missing/empty, and skips individual failed or empty queries.
+    ``PIXABAY_API_KEY`` is missing/empty, and skips individual failed or empty queries.
     """
     if not cues:
         return []
@@ -384,7 +554,7 @@ def resolve_broll_cues(
     if not cfg.enabled or cfg.max_cues_per_clip <= 0:
         return []
 
-    resolved_key = _resolve_pexels_api_key(api_key=api_key, settings=settings)
+    resolved_key = _resolve_pixabay_api_key(api_key=api_key, settings=settings)
     if not resolved_key:
         return []
 
@@ -407,23 +577,28 @@ def resolve_broll_cues(
                     continue
 
             try:
-                assets = search_pexels_videos(
+                assets = search_pixabay_videos(
                     query,
                     api_key=resolved_key,
                     settings=settings,
                     broll_config=cfg,
+                    cache_dir=target_dir,
                     client=http_client,
                 )
             except (BRollError, httpx.HTTPError, ValueError) as exc:
-                logger.warning("Skipping B-roll cue %r after search error: %s", query, exc)
+                logger.warning(
+                    "Skipping B-roll cue %r after search error: %s",
+                    query,
+                    _sanitize_error_text(str(exc), resolved_key),
+                )
                 continue
 
             if not assets:
-                logger.info("No Pexels B-roll matches found for query %r; skipping cue.", query)
+                logger.info("No Pixabay B-roll matches found for query %r; skipping cue.", query)
                 continue
 
             downloaded_path: Path | None = None
-            selected_asset: PexelsVideoAsset | None = None
+            selected_asset: PixabayVideoAsset | None = None
             for candidate in assets:
                 try:
                     downloaded_path = download_broll_asset(
@@ -437,7 +612,7 @@ def resolve_broll_cues(
                     break
                 except (BRollError, httpx.HTTPError, OSError, ValueError) as exc:
                     logger.warning(
-                        "Failed downloading Pexels asset %s for %r: %s",
+                        "Failed downloading Pixabay asset %s for %r: %s",
                         candidate.video_id,
                         query,
                         exc,
@@ -465,9 +640,10 @@ def resolve_broll_cues(
 
 __all__ = [
     "BRollError",
-    "PEXELS_VIDEO_SEARCH_URL",
-    "PexelsVideoAsset",
+    "DEFAULT_CACHE_TTL_SEC",
+    "PIXABAY_VIDEO_SEARCH_URL",
+    "PixabayVideoAsset",
     "download_broll_asset",
     "resolve_broll_cues",
-    "search_pexels_videos",
+    "search_pixabay_videos",
 ]

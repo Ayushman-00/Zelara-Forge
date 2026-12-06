@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "zelara-forge": {
+      "command": "/path/to/Zelara-Forge/.venv/Scripts/python.exe",
+      "args": [
+        "/path/to/Zelara-Forge/cli.py",
+        "mcp"
+      ],
+      "env": {
+        "GROQ_API_KEY": "gsk_your_groq_api_key_here",
+        "PIXABAY_API_KEY": "",
+        "GEMINI_API_KEY": ""
+      }
+    }
+  }
+}

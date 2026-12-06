@@ -5,7 +5,7 @@ and LLM story-arc highlight curation without downloading source 1080p video.
 
 Stage 2 (``render_selected``): lazy per-clip section download (only when
 ``source_path`` is not already local), 320px @ 2.5 FPS vision probing +
-reframing, Pexels B-roll resolution, jump-cut detection, and single-pass
+reframing, Pixabay B-roll resolution, jump-cut detection, and single-pass
 FFmpeg rendering.
 """
 

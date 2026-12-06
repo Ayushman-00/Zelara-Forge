@@ -400,7 +400,7 @@ def create_app(
             "captions_enabled": cfg.captions.enabled,
             "default_privacy_status": cfg.upload.privacy_status,
             "has_groq_key": bool(cfg.groq_api_key.strip()),
-            "has_pexels_key": bool(cfg.pexels_api_key.strip()),
+            "has_pixabay_key": bool(cfg.pixabay_api_key.strip()),
             "has_gemini_key": bool(cfg.gemini_api_key.strip()),
             "presets": list_brand_presets(resolved_presets_dir),
         }

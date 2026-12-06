@@ -709,7 +709,7 @@ class TestPipelineAnalyzeAndRenderSelected:
     ) -> None:
         settings = AppSettings(
             groq_api_key="test-groq-key",
-            pexels_api_key="test-pexels-key",
+            pixabay_api_key="test-pixabay-key",
             paths={
                 "downloads": tmp_path / "downloads",
                 "clips": tmp_path / "clips",
@@ -802,28 +802,32 @@ class TestPipelineAnalyzeAndRenderSelected:
         with pytest.raises(ValueError, match="Unknown clip_id"):
             render_selected(analysis, clip_ids=["clip-99"], settings=settings)
 
-        # Mock Pexels HTTP transport + section download + vision + render_clip
-        def pexels_handler(request: httpx.Request) -> httpx.Response:
-            if "api.pexels.com" in str(request.url):
+        # Mock Pixabay HTTP transport + section download + vision + render_clip
+        def pixabay_handler(request: httpx.Request) -> httpx.Response:
+            if "pixabay.com/api/videos" in str(request.url):
                 return httpx.Response(
                     200,
                     json={
-                        "videos": [
+                        "total": 1,
+                        "totalHits": 1,
+                        "hits": [
                             {
                                 "id": 555,
-                                "video_files": [
-                                    {
-                                        "file_type": "video/mp4",
+                                "duration": 4,
+                                "pageURL": "https://pixabay.com/videos/id-555/",
+                                "videos": {
+                                    "large": {
+                                        "url": "https://cdn.pixabay.com/555.mp4",
                                         "width": 1080,
                                         "height": 1920,
-                                        "link": "https://cdn.example.com/555.mp4",
+                                        "size": 12345,
                                     }
-                                ],
+                                },
                             }
-                        ]
+                        ],
                     },
                 )
-            return httpx.Response(200, content=b"fake-pexels-mp4")
+            return httpx.Response(200, content=b"fake-pixabay-mp4")
 
         downloaded_sections: list[tuple[str, float, float, Path, float]] = []
 
@@ -870,7 +874,7 @@ class TestPipelineAnalyzeAndRenderSelected:
             )
 
         with (
-            httpx.Client(transport=httpx.MockTransport(pexels_handler)) as broll_http,
+            httpx.Client(transport=httpx.MockTransport(pixabay_handler)) as broll_http,
             patch("src.pipeline.download_clip_section", side_effect=fake_download_section),
             patch("src.pipeline.probe_video_vision", return_value=vision_stub),
             patch("src.pipeline.render_clip", side_effect=fake_render),

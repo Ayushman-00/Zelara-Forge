@@ -1,0 +1,939 @@
+"""Unit and real stdio JSON-RPC subprocess tests for Zelara Forge MCP server."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import logging
+import os
+import queue
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import cli
+import src.mcp_server as mcp_server_mod
+import src.pipeline as pipeline_mod
+from src.config import PROJECT_ROOT, AppSettings, PathsConfig
+from src.contracts import (
+    AnalyzeResult,
+    ClipCandidate,
+    RenderResult,
+    Transcript,
+    ViralityBreakdown,
+    WordToken,
+)
+from src.web.jobs import ClipRenderResultInfo, ClipUIState, JobManager, JobRecord
+
+_EXPECTED_TOOLS = {
+    "zelara_analyze",
+    "zelara_list_jobs",
+    "zelara_get_job",
+    "zelara_update_clip",
+    "zelara_render_clips",
+    "zelara_export_subtitles",
+    "zelara_schedule_youtube",
+}
+
+_BANNED_TERMS = (
+    "faster_whisper",
+    "faster-whisper",
+    "openai-whisper",
+    "openai_whisper",
+    "ctranslate2",
+    "torch",
+    "ollama",
+    "youtube_transcript_api",
+    "youtube-transcript-api",
+    "webvtt",
+    "streamlit",
+    "customtkinter",
+    "cv2",
+    "videowriter",
+    "llama-3.3-70b",
+    "gemini-2.5-flash",
+)
+
+
+def _make_settings(tmp_path: Path) -> AppSettings:
+    paths = PathsConfig(
+        downloads=tmp_path / "downloads",
+        clips=tmp_path / "output" / "clips",
+        final=tmp_path / "output" / "final",
+        logs=tmp_path / "output" / "logs",
+        music=tmp_path / "music",
+        credentials=tmp_path / "credentials",
+        fonts=PROJECT_ROOT / "assets" / "fonts",
+    )
+    return AppSettings(
+        groq_api_key="test-groq-key",
+        gemini_api_key="",
+        paths=paths,
+    )
+
+
+def _write_test_config_yaml(tmp_path: Path) -> Path:
+    cfg_path = tmp_path / "test_config.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "paths:",
+                f"  downloads: {json.dumps(str(tmp_path / 'downloads'))}",
+                f"  clips: {json.dumps(str(tmp_path / 'output' / 'clips'))}",
+                f"  final: {json.dumps(str(tmp_path / 'output' / 'final'))}",
+                f"  logs: {json.dumps(str(tmp_path / 'output' / 'logs'))}",
+                f"  music: {json.dumps(str(tmp_path / 'music'))}",
+                f"  credentials: {json.dumps(str(tmp_path / 'credentials'))}",
+                f"  fonts: {json.dumps(str(PROJECT_ROOT / 'assets' / 'fonts'))}",
+                "broll:",
+                "  enabled: false",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return cfg_path
+
+
+def _sample_words() -> list[WordToken]:
+    return [
+        WordToken(word="AI", start=0.0, end=0.5, probability=0.98),
+        WordToken(word="changes", start=0.5, end=1.0, probability=0.97),
+        WordToken(word="everything", start=1.0, end=1.8, probability=0.96),
+        WordToken(word="right", start=2.0, end=2.5, probability=0.95),
+        WordToken(word="now.", start=2.5, end=3.2, probability=0.99),
+        WordToken(word="Watch", start=4.0, end=4.5, probability=0.97),
+        WordToken(word="this", start=4.5, end=5.0, probability=0.96),
+        WordToken(word="demo.", start=5.0, end=5.8, probability=0.98),
+    ]
+
+
+def _sample_analyze_result(tmp_path: Path, job_id: str = "job-mcp-1") -> AnalyzeResult:
+    words = _sample_words()
+    src_video = tmp_path / "source.mp4"
+    src_video.write_bytes(b"fake-source-mp4")
+    audio_file = tmp_path / "audio.mp3"
+    audio_file.write_bytes(b"fake-audio-mp3")
+
+    clip_low = ClipCandidate(
+        clip_id="clip-02",
+        start=4.0,
+        end=5.8,
+        start_word_idx=5,
+        end_word_idx=7,
+        hook_line="Watch Demo",
+        hook_banner="WATCH DEMO",
+        title="Second Clip",
+        description="Second clip desc",
+        hashtags=["#demo"],
+        emphasis_words=["demo"],
+        virality_score=74.0,
+        breakdown=ViralityBreakdown(
+            hook=18,
+            flow=19,
+            emotion=18,
+            shareability=19,
+            composite=74.0,
+            rationale="Solid demo payoff.",
+        ),
+        transcript_text="Watch this demo.",
+        words=words[5:8],
+    )
+    clip_high = ClipCandidate(
+        clip_id="clip-01",
+        start=0.0,
+        end=3.2,
+        start_word_idx=0,
+        end_word_idx=4,
+        hook_line="AI Changes Everything",
+        hook_banner="AI CHANGES EVERYTHING",
+        title="Top Viral Clip",
+        description="Strong opening statement",
+        hashtags=["#ai", "#shorts"],
+        emphasis_words=["everything"],
+        virality_score=91.5,
+        breakdown=ViralityBreakdown(
+            hook=24,
+            flow=23,
+            emotion=22,
+            shareability=22,
+            composite=91.5,
+            rationale="High-urgency opening hook.",
+        ),
+        transcript_text="AI changes everything right now.",
+        words=words[0:5],
+    )
+    return AnalyzeResult(
+        job_id=job_id,
+        source_url="https://youtube.com/watch?v=demo123",
+        source_path=str(src_video),
+        audio_path=str(audio_file),
+        title="AI Keynote",
+        duration_sec=6.0,
+        transcript=Transcript(
+            source_id="demo123",
+            language="en",
+            duration_sec=6.0,
+            words=words,
+            text=" ".join(w.word for w in words),
+        ),
+        candidates=[clip_low, clip_high],
+    )
+
+
+def _seed_job_on_disk(
+    cfg: AppSettings,
+    tmp_path: Path,
+    *,
+    job_id: str = "job-seeded-mcp",
+    rendered: bool = True,
+) -> Path:
+    sample = _sample_analyze_result(tmp_path, job_id=job_id)
+    out_mp4 = cfg.resolve_path(cfg.paths.final) / f"{job_id}_clip-01.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_mp4.write_bytes(b"rendered-mp4-payload")
+
+    clip_states: dict[str, ClipUIState] = {}
+    if rendered:
+        clip_states["clip-01"] = ClipUIState(
+            selected=True,
+            render_status="rendered",
+            render_progress=100,
+            render_result=ClipRenderResultInfo(
+                output_path=str(out_mp4),
+                duration_sec=3.2,
+                encoder_used="libx264",
+                file_size_bytes=out_mp4.stat().st_size,
+                video_url=f"/api/jobs/{job_id}/clips/clip-01/video",
+            ),
+        )
+    clip_states["clip-02"] = ClipUIState()
+
+    rec = JobRecord(
+        job_id=sample.job_id,
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_url=sample.source_url,
+        source_path=sample.source_path,
+        audio_path=sample.audio_path,
+        title=sample.title,
+        duration_sec=sample.duration_sec,
+        transcript=sample.transcript,
+        candidates=sample.candidates,
+        clip_states=clip_states,
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    job_file = jobs_dir / f"{job_id}.json"
+    job_file.write_text(json.dumps(rec.to_disk_dict(), indent=2), encoding="utf-8")
+    return out_mp4
+
+
+def _decode_call_tool_result(result: Any) -> dict[str, Any]:
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict):
+        return structured
+    content = getattr(result, "content", None) or []
+    assert content, f"Expected non-empty MCP tool result content: {result!r}"
+    return json.loads(content[0].text)
+
+
+def _decode_jsonrpc_tool_payload(response: dict[str, Any]) -> dict[str, Any]:
+    assert "error" not in response, f"Unexpected JSON-RPC error: {response}"
+    result = response["result"]
+    assert not result.get("isError", False), f"Tool returned isError=True: {result}"
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    return json.loads(result["content"][0]["text"])
+
+
+class _StdioJsonRpcClient:
+    """Line-delimited JSON-RPC client for verifying strict stdout purity."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self.raw_stdout_lines: list[bytes] = []
+        self.stderr_chunks: list[bytes] = []
+        self._stdout_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _read_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in iter(self.proc.stdout.readline, b""):
+                self.raw_stdout_lines.append(line)
+                self._stdout_queue.put(line)
+        finally:
+            self._stdout_queue.put(None)
+
+    def _read_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for chunk in iter(lambda: self.proc.stderr.read(4096), b""):
+            self.stderr_chunks.append(chunk)
+
+    def send(self, payload: dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        encoded = (json.dumps(payload) + "\n").encode("utf-8")
+        self.proc.stdin.write(encoded)
+        self.proc.stdin.flush()
+
+    def request(
+        self,
+        req_id: int,
+        method: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        message: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        self.send(message)
+
+        while True:
+            try:
+                raw_line = self._stdout_queue.get(timeout=15.0)
+            except queue.Empty as exc:
+                stderr_text = b"".join(self.stderr_chunks).decode("utf-8", errors="replace")
+                raise TimeoutError(
+                    f"Timed out waiting for JSON-RPC response to {method!r}.\n"
+                    f"STDERR:\n{stderr_text}"
+                ) from exc
+
+            if raw_line is None:
+                stderr_text = b"".join(self.stderr_chunks).decode("utf-8", errors="replace")
+                raise EOFError(
+                    f"MCP server closed stdout before answering {method!r}.\n"
+                    f"STDERR:\n{stderr_text}"
+                )
+
+            decoded = raw_line.decode("utf-8").strip()
+            assert decoded, f"Unexpected empty line on MCP stdout: {raw_line!r}"
+            parsed = json.loads(decoded)
+            assert parsed.get("jsonrpc") == "2.0"
+            if parsed.get("id") == req_id:
+                return parsed
+
+    def close_and_assert_pure_stdout(self) -> tuple[int, str]:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        rc = self.proc.wait(timeout=15.0)
+        self._stdout_thread.join(timeout=5.0)
+        self._stderr_thread.join(timeout=5.0)
+
+        assert self.raw_stdout_lines, "Expected JSON-RPC output lines on stdout"
+        for raw_line in self.raw_stdout_lines:
+            text = raw_line.decode("utf-8")
+            assert text.endswith("\n"), f"Stdout frame missing trailing newline: {raw_line!r}"
+            stripped = text.strip()
+            assert stripped, "Found whitespace-only non-JSON-RPC line on stdout"
+            parsed = json.loads(stripped)
+            assert isinstance(parsed, dict)
+            assert parsed.get("jsonrpc") == "2.0"
+
+        stderr_text = b"".join(self.stderr_chunks).decode("utf-8", errors="replace")
+        return rc, stderr_text
+
+
+def test_pyproject_config_example_cli_and_guardrails() -> None:
+    pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = pyproject["project"]["dependencies"]
+    assert "mcp>=1.2.0" in deps
+
+    example_path = PROJECT_ROOT / ".agents" / "mcp_config.example.json"
+    assert example_path.is_file()
+    raw_example = example_path.read_text(encoding="utf-8")
+    example_json = json.loads(raw_example)
+    server_cfg = example_json["mcpServers"]["zelara-forge"]
+    assert isinstance(server_cfg["command"], str) and server_cfg["command"]
+    assert server_cfg["args"][-1] == "mcp"
+    assert server_cfg["args"][-2].endswith("cli.py")
+    assert server_cfg["env"]["GROQ_API_KEY"].startswith("gsk_your_")
+    assert server_cfg["env"]["PIXABAY_API_KEY"] == ""
+    assert server_cfg["env"]["GEMINI_API_KEY"] == ""
+
+    parser = cli.build_parser()
+    parsed = parser.parse_args(["mcp", "--config", "custom.yaml"])
+    assert parsed.command == "mcp"
+    assert parsed.config == "custom.yaml"
+
+    for path in (
+        PROJECT_ROOT / "src" / "mcp_server.py",
+        PROJECT_ROOT / "cli.py",
+        example_path,
+    ):
+        text = path.read_text(encoding="utf-8")
+        lowered = text.lower()
+        for term in _BANNED_TERMS:
+            assert term not in lowered, f"Banned term {term!r} found in {path}"
+        if path.suffix == ".py":
+            tree = ast.parse(text, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        assert alias.name.split(".")[0].lower() not in {"cv2", "torch", "ollama"}
+                elif isinstance(node, ast.ImportFrom):
+                    assert (node.module or "").split(".")[0].lower() not in {
+                        "cv2",
+                        "torch",
+                        "ollama",
+                    }
+
+
+def test_logging_routed_strictly_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    orig_level = root_logger.level
+    try:
+        stdout_handler = logging.StreamHandler(sys.stdout)
+        named_logger = logging.getLogger("zelara.test.stdout_guard")
+        named_logger.addHandler(stdout_handler)
+        root_logger.addHandler(stdout_handler)
+
+        mcp_server_mod.configure_stderr_logging(logging.INFO)
+        named_logger.info("mcp stderr routing check")
+        logging.getLogger("zelara.root.check").warning("root stderr routing check")
+
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "mcp stderr routing check" in captured.err
+        assert "root stderr routing check" in captured.err
+        assert all(
+            not (isinstance(h, logging.StreamHandler) and h.stream is sys.stdout)
+            for h in root_logger.handlers
+        )
+        assert all(
+            not (isinstance(h, logging.StreamHandler) and h.stream is sys.stdout)
+            for h in named_logger.handlers
+        )
+    finally:
+        for h in list(root_logger.handlers):
+            root_logger.removeHandler(h)
+        for h in orig_handlers:
+            root_logger.addHandler(h)
+        root_logger.setLevel(orig_level)
+
+
+def test_mcp_tools_unit_end_to_end_and_error_paths(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    music_dir = cfg.resolve_path(cfg.paths.music)
+    music_dir.mkdir(parents=True, exist_ok=True)
+    (music_dir / "lofi.mp3").write_bytes(b"fake-mp3-bytes")
+
+    manager = JobManager(cfg)
+    try:
+        server = mcp_server_mod.create_mcp_server(settings=cfg, job_manager=manager)
+
+        async def _exercise() -> None:
+            tools = await server.list_tools()
+            tool_names = {tool.name for tool in tools}
+            assert tool_names == _EXPECTED_TOOLS
+
+            def fake_analyze(
+                source: str,
+                custom_prompt: str | None = None,
+                *,
+                settings: AppSettings | None = None,
+                job_id: str | None = None,
+                work_dir: Path | None = None,
+                **_: Any,
+            ) -> AnalyzeResult:
+                assert source == "https://www.youtube.com/watch?v=demo123"
+                assert custom_prompt == "founder lessons"
+                assert settings is not None
+                assert settings.ingest.cookies_from_browser == "chrome"
+                return _sample_analyze_result(tmp_path, job_id=job_id or "job-1")
+
+            with patch.object(pipeline_mod, "analyze", side_effect=fake_analyze):
+                analyze_res = await server.call_tool(
+                    "zelara_analyze",
+                    {
+                        "source": "https://www.youtube.com/watch?v=demo123",
+                        "custom_prompt": "founder lessons",
+                        "cookies_from_browser": "chrome",
+                    },
+                )
+            analyze_data = _decode_call_tool_result(analyze_res)
+            job_id = analyze_data["job_id"]
+            assert analyze_data["status"] == "ready"
+            assert analyze_data["clips_count"] == 2
+            assert [c["clip_id"] for c in analyze_data["clips"]] == ["clip-01", "clip-02"]
+            assert analyze_data["clips"][0]["virality_score"] == 91.5
+            assert analyze_data["clips"][0]["hook_rationale"] == "High-urgency opening hook."
+            assert analyze_data["clips"][0]["duration_sec"] == 3.2
+
+            list_data = _decode_call_tool_result(await server.call_tool("zelara_list_jobs", {}))
+            assert list_data["jobs_count"] == 1
+            assert list_data["jobs"][0]["job_id"] == job_id
+
+            job_data = _decode_call_tool_result(
+                await server.call_tool("zelara_get_job", {"job_id": job_id})
+            )
+            assert job_data["job_id"] == job_id
+            assert job_data["transcript"]["words"][0]["word_index"] == 0
+            assert job_data["transcript"]["words"][0]["word"] == "AI"
+            assert job_data["clips"][0]["words"][0]["word_index"] == 0
+
+            update_data = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_update_clip",
+                    {
+                        "job_id": job_id,
+                        "clip_id": "clip-01",
+                        "start_word_idx": 1,
+                        "end_word_idx": 3,
+                        "preset": "neon",
+                        "layout_mode": "split",
+                        "hook_banner": "TRIMMED HOOK",
+                        "jump_cuts_enabled": False,
+                        "broll_enabled": False,
+                        "music_file": "lofi.mp3",
+                        "music_volume": 0.35,
+                    },
+                )
+            )
+            updated_clip = update_data["clip"]
+            assert updated_clip["start_word_idx"] == 1
+            assert updated_clip["end_word_idx"] == 3
+            assert updated_clip["transcript_text"] == "changes everything right"
+            assert updated_clip["preset"] == "neon"
+            assert updated_clip["layout_mode"] == "split"
+            assert updated_clip["hook_banner"] == "TRIMMED HOOK"
+            assert updated_clip["jump_cuts_enabled"] is False
+            assert updated_clip["broll_enabled"] is False
+            assert updated_clip["music_file"] == "lofi.mp3"
+            assert updated_clip["music_volume"] == pytest.approx(0.35)
+
+            # Clearing music_file with "" works without touching music_volume
+            cleared = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_update_clip",
+                    {"job_id": job_id, "clip_id": "clip-01", "music_file": ""},
+                )
+            )
+            assert cleared["clip"]["music_file"] is None
+
+            # Render selected clip via JobManager + pipeline.render_selected
+            captured_render: dict[str, Any] = {}
+
+            def fake_render_selected(
+                analyze_result: AnalyzeResult,
+                clip_ids: list[str] | None = None,
+                brand_kit: Any = None,
+                *,
+                settings: AppSettings | None = None,
+                jump_cuts_enabled: bool | None = None,
+                music_track: str | None = None,
+                music_volume: float | None = None,
+                **_: Any,
+            ) -> list[RenderResult]:
+                cid = clip_ids[0]
+                captured_render["brand_kit_name"] = getattr(brand_kit, "name", str(brand_kit))
+                captured_render["jump_cuts_enabled"] = jump_cuts_enabled
+                captured_render["music_track"] = music_track
+                captured_render["music_volume"] = music_volume
+                out_dir = cfg.resolve_path(cfg.paths.final)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_file = out_dir / f"{analyze_result.job_id}_{cid}.mp4"
+                out_file.write_bytes(b"rendered-video-bytes")
+                return [
+                    RenderResult(
+                        job_id=analyze_result.job_id,
+                        clip_id=cid,
+                        output_path=str(out_file),
+                        duration_sec=2.0,
+                        encoder_used="h264_nvenc",
+                        file_size_bytes=out_file.stat().st_size,
+                    )
+                ]
+
+            with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+                render_data = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_render_clips",
+                        {"job_id": job_id, "clip_ids": ["clip-01"]},
+                    )
+                )
+            assert render_data["rendered_count"] == 1
+            rendered_item = render_data["rendered_clips"][0]
+            assert rendered_item["clip_id"] == "clip-01"
+            assert Path(rendered_item["output_path"]).is_file()
+            assert rendered_item["encoder_used"] == "h264_nvenc"
+            assert rendered_item["duration_sec"] == 2.0
+            assert captured_render["brand_kit_name"] == "neon"
+            assert captured_render["jump_cuts_enabled"] is False
+
+            # Export .srt and .ass subtitles
+            srt_data = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_export_subtitles",
+                    {"job_id": job_id, "clip_id": "clip-01", "fmt": "srt"},
+                )
+            )
+            assert srt_data["format"] == "srt"
+            assert Path(srt_data["subtitle_path"]).is_file()
+            assert "changes everything" in srt_data["content"]
+            assert "right" in srt_data["content"]
+
+            ass_data = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_export_subtitles",
+                    {"job_id": job_id, "clip_id": "clip-01", "fmt": "ass"},
+                )
+            )
+            assert ass_data["format"] == "ass"
+            assert Path(ass_data["subtitle_path"]).is_file()
+            assert "[V4+ Styles]" in ass_data["content"]
+            assert "TRIMMED HOOK" in ass_data["content"]
+
+            # Schedule YouTube upload rejects non-private privacy with publish_at
+            with pytest.raises(Exception, match="privacy='private'"):
+                await server.call_tool(
+                    "zelara_schedule_youtube",
+                    {
+                        "job_id": job_id,
+                        "clip_id": "clip-01",
+                        "publish_at": "2026-12-20T15:00:00Z",
+                        "privacy": "public",
+                    },
+                )
+
+            mock_uploader = MagicMock()
+            mock_uploader.upload.return_value = {"id": "yt_mcp_999"}
+            with patch("src.uploader.get_uploader", return_value=mock_uploader):
+                yt_data = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_schedule_youtube",
+                        {
+                            "job_id": job_id,
+                            "clip_id": "clip-01",
+                            "publish_at": "2026-12-20T15:00:00Z",
+                            "privacy": "private",
+                        },
+                    )
+                )
+            assert yt_data["upload_status"] == "uploaded"
+            assert yt_data["video_id"] == "yt_mcp_999"
+            assert yt_data["youtube_url"] == "https://youtube.com/watch?v=yt_mcp_999"
+            assert yt_data["publish_at"] == "2026-12-20T15:00:00Z"
+
+            # Verify failure paths fail loudly (no silent fallbacks)
+            with patch.object(pipeline_mod, "analyze", side_effect=RuntimeError("Groq 429")):
+                with pytest.raises(Exception, match="Groq 429"):
+                    await server.call_tool("zelara_analyze", {"source": "local.mp4"})
+
+            with pytest.raises(Exception):
+                await server.call_tool("zelara_render_clips", {"job_id": job_id, "clip_ids": []})
+
+        asyncio.run(_exercise())
+    finally:
+        manager.shutdown()
+
+
+def test_real_cli_mcp_subprocess_initialize_list_and_seeded_calls(tmp_path: Path) -> None:
+    cfg_path = _write_test_config_yaml(tmp_path)
+    from src.config import load_settings
+
+    cfg = load_settings(cfg_path)
+    _seed_job_on_disk(cfg, tmp_path, job_id="job-subproc", rendered=True)
+    music_dir = cfg.resolve_path(cfg.paths.music)
+    music_dir.mkdir(parents=True, exist_ok=True)
+    (music_dir / "beat.mp3").write_bytes(b"beat-bytes")
+
+    env = os.environ.copy()
+    env["GROQ_API_KEY"] = "test-groq-key"
+    proc = subprocess.Popen(
+        [sys.executable, str(PROJECT_ROOT / "cli.py"), "mcp", "--config", str(cfg_path)],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    client = _StdioJsonRpcClient(proc)
+
+    try:
+        init_resp = client.request(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest-stdio", "version": "1.0"},
+            },
+        )
+        assert init_resp["result"]["serverInfo"]["name"] == "zelara-forge"
+        client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        list_resp = client.request(2, "tools/list", {})
+        tool_names = {tool["name"] for tool in list_resp["result"]["tools"]}
+        assert tool_names == _EXPECTED_TOOLS
+
+        jobs_resp = client.request(
+            3, "tools/call", {"name": "zelara_list_jobs", "arguments": {}}
+        )
+        jobs_payload = _decode_jsonrpc_tool_payload(jobs_resp)
+        assert jobs_payload["jobs_count"] == 1
+        assert jobs_payload["jobs"][0]["job_id"] == "job-subproc"
+
+        get_resp = client.request(
+            4, "tools/call", {"name": "zelara_get_job", "arguments": {"job_id": "job-subproc"}}
+        )
+        get_payload = _decode_jsonrpc_tool_payload(get_resp)
+        assert get_payload["transcript"]["words"][0]["word_index"] == 0
+        assert get_payload["clips"][0]["clip_id"] == "clip-01"
+
+        upd_resp = client.request(
+            5,
+            "tools/call",
+            {
+                "name": "zelara_update_clip",
+                "arguments": {
+                    "job_id": "job-subproc",
+                    "clip_id": "clip-01",
+                    "start_word_idx": 1,
+                    "end_word_idx": 3,
+                    "preset": "pillbox",
+                    "layout_mode": "single",
+                    "hook_banner": "STDIO HOOK",
+                    "music_file": "beat.mp3",
+                    "music_volume": 0.2,
+                },
+            },
+        )
+        upd_payload = _decode_jsonrpc_tool_payload(upd_resp)
+        assert upd_payload["clip"]["needs_rerender"] is True
+        assert upd_payload["clip"]["transcript_text"] == "changes everything right"
+
+        sub_resp = client.request(
+            6,
+            "tools/call",
+            {
+                "name": "zelara_export_subtitles",
+                "arguments": {"job_id": "job-subproc", "clip_id": "clip-01", "fmt": "srt"},
+            },
+        )
+        sub_payload = _decode_jsonrpc_tool_payload(sub_resp)
+        assert Path(sub_payload["subtitle_path"]).is_file()
+        assert "changes everything" in sub_payload["content"]
+        assert "right" in sub_payload["content"]
+
+        err_resp = client.request(
+            7,
+            "tools/call",
+            {"name": "zelara_get_job", "arguments": {"job_id": "missing-job-404"}},
+        )
+        assert err_resp["result"]["isError"] is True
+        assert "missing-job-404" in err_resp["result"]["content"][0]["text"]
+    finally:
+        rc, _stderr_text = client.close_and_assert_pure_stdout()
+
+    assert rc == 0
+
+
+def test_real_stdio_jsonrpc_mocked_pipeline_tools_call_subprocess(tmp_path: Path) -> None:
+    cfg_path = _write_test_config_yaml(tmp_path)
+    harness = tmp_path / "mcp_mocked_harness.py"
+    harness.write_text(
+        f"""
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, {json.dumps(str(PROJECT_ROOT))})
+
+import cli
+import src.pipeline as pipeline_mod
+from src.contracts import (
+    AnalyzeResult,
+    ClipCandidate,
+    RenderResult,
+    Transcript,
+    ViralityBreakdown,
+    WordToken,
+)
+
+TMP_ROOT = Path({json.dumps(str(tmp_path))})
+
+
+def _fake_analyze(
+    source: str,
+    custom_prompt: str | None = None,
+    *,
+    job_id: str | None = None,
+    **_: Any,
+) -> AnalyzeResult:
+    logging.getLogger("zelara.mock.analyze").info("mock analyze log %s", source)
+    words = [
+        WordToken(word="Hello", start=0.0, end=0.4, probability=0.99),
+        WordToken(word="Zelara", start=0.4, end=0.9, probability=0.98),
+        WordToken(word="Forge", start=0.9, end=1.4, probability=0.99),
+        WordToken(word="world.", start=1.4, end=2.0, probability=0.97),
+    ]
+    src_mp4 = TMP_ROOT / "local_source.mp4"
+    src_mp4.write_bytes(b"src-bytes")
+    audio_mp3 = TMP_ROOT / "local_audio.mp3"
+    audio_mp3.write_bytes(b"aud-bytes")
+    cand = ClipCandidate(
+        clip_id="clip-01",
+        start=0.0,
+        end=2.0,
+        start_word_idx=0,
+        end_word_idx=3,
+        hook_line="Hello Zelara Forge",
+        hook_banner="HELLO ZELARA FORGE",
+        title="Mocked Short",
+        description="Mocked description",
+        hashtags=["#ai", "#shorts"],
+        virality_score=93.0,
+        breakdown=ViralityBreakdown(
+            hook=24,
+            flow=23,
+            emotion=23,
+            shareability=23,
+            composite=93.0,
+            rationale="Strong mocked hook.",
+        ),
+        transcript_text="Hello Zelara Forge world.",
+        words=words,
+    )
+    return AnalyzeResult(
+        job_id=job_id or "job-mocked",
+        source_url="",
+        source_path=str(src_mp4),
+        audio_path=str(audio_mp3),
+        title="Mocked Source",
+        duration_sec=2.0,
+        transcript=Transcript(
+            source_id="src1",
+            language="en",
+            duration_sec=2.0,
+            words=words,
+            text="Hello Zelara Forge world.",
+        ),
+        candidates=[cand],
+    )
+
+
+def _fake_render_selected(
+    analyze_result: AnalyzeResult,
+    clip_ids: list[str] | None = None,
+    **_: Any,
+) -> list[RenderResult]:
+    cid = (clip_ids or ["clip-01"])[0]
+    logging.getLogger("zelara.mock.render").info("mock render log %s", cid)
+    out_dir = TMP_ROOT / "output" / "final"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"{{analyze_result.job_id}}_{{cid}}.mp4"
+    out_file.write_bytes(b"mock-rendered-mp4")
+    return [
+        RenderResult(
+            job_id=analyze_result.job_id,
+            clip_id=cid,
+            output_path=str(out_file),
+            duration_sec=2.0,
+            encoder_used="h264_nvenc",
+            file_size_bytes=out_file.stat().st_size,
+        )
+    ]
+
+
+mock_uploader = MagicMock()
+mock_uploader.upload.return_value = {{"id": "yt_subproc_123"}}
+
+with (
+    patch.object(pipeline_mod, "analyze", side_effect=_fake_analyze),
+    patch.object(pipeline_mod, "render_selected", side_effect=_fake_render_selected),
+    patch("src.uploader.get_uploader", return_value=mock_uploader),
+):
+    raise SystemExit(cli.main(["mcp", "--config", {json.dumps(str(cfg_path))}]))
+""",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["GROQ_API_KEY"] = "test-groq-key"
+    proc = subprocess.Popen(
+        [sys.executable, str(harness)],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    client = _StdioJsonRpcClient(proc)
+
+    try:
+        init_resp = client.request(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest-harness", "version": "1.0"},
+            },
+        )
+        assert init_resp["result"]["serverInfo"]["name"] == "zelara-forge"
+        client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        analyze_resp = client.request(
+            2,
+            "tools/call",
+            {
+                "name": "zelara_analyze",
+                "arguments": {"source": "demo.mp4", "custom_prompt": "ai tools"},
+            },
+        )
+        analyze_payload = _decode_jsonrpc_tool_payload(analyze_resp)
+        job_id = analyze_payload["job_id"]
+        assert analyze_payload["clips"][0]["virality_score"] == 93.0
+        assert analyze_payload["clips"][0]["hook_rationale"] == "Strong mocked hook."
+
+        render_resp = client.request(
+            3,
+            "tools/call",
+            {
+                "name": "zelara_render_clips",
+                "arguments": {"job_id": job_id, "clip_ids": ["clip-01"]},
+            },
+        )
+        render_payload = _decode_jsonrpc_tool_payload(render_resp)
+        assert render_payload["rendered_count"] == 1
+        assert Path(render_payload["rendered_clips"][0]["output_path"]).is_file()
+        assert render_payload["rendered_clips"][0]["encoder_used"] == "h264_nvenc"
+
+        yt_resp = client.request(
+            4,
+            "tools/call",
+            {
+                "name": "zelara_schedule_youtube",
+                "arguments": {
+                    "job_id": job_id,
+                    "clip_id": "clip-01",
+                    "publish_at": "2026-12-25T10:00:00Z",
+                    "privacy": "private",
+                },
+            },
+        )
+        yt_payload = _decode_jsonrpc_tool_payload(yt_resp)
+        assert yt_payload["video_id"] == "yt_subproc_123"
+        assert yt_payload["upload_status"] == "uploaded"
+    finally:
+        rc, stderr_text = client.close_and_assert_pure_stdout()
+
+    assert rc == 0
+    assert "mock analyze log demo.mp4" in stderr_text
+    assert "mock render log clip-01" in stderr_text

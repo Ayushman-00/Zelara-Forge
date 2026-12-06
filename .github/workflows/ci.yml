@@ -17,7 +17,7 @@ jobs:
       - name: Install FFmpeg and Linux runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0 fontconfig fonts-dejavu-core
+          sudo apt-get install -y ffmpeg libgl1 libegl1 libgles2 libglx-mesa0 libglib2.0-0 fontconfig fonts-dejavu-core
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5

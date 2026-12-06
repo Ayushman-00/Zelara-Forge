@@ -2,7 +2,7 @@
 
 **Free, local-first vertical video studio & single-pass FFmpeg automation engine.**
 
-[![CI](https://github.com/Ayushman-00/Shorts-Automation-Pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/Ayushman-00/Shorts-Automation-Pipeline/actions/workflows/ci.yml)
+[![CI](https://github.com/Ayushman-00/Zelara-Forge/actions/workflows/ci.yml/badge.svg)](https://github.com/Ayushman-00/Zelara-Forge/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22c55e.svg)](LICENSE)
 [![Groq Free Tier](https://img.shields.io/badge/AI-100%25%20Free%20Groq%20Default-f59e0b)](config/config.yaml)
@@ -29,7 +29,7 @@ Every stage follows a single deterministic path with shared **source-clip timest
    - Classifies shots into `single_crop`, `active_speaker_cut`, `split_vertical_2speaker`, or `screenshare_pip` and emits FFmpeg `sendcmd` pan/cut keyframes.
 4. **Single-Pass FFmpeg Render (`src/renderer.py`, `src/ass_builder.py`, `src/hw_encoder.py`, `src/timeline.py`)**
    - `TimelineMapper` deterministically converts source-clip timestamps (captions, `sendcmd` coordinates, B-roll cues) into post-jump-cut output time.
-   - Collapses jump-cuts (`trim`/`atrim` + `concat`), dynamic framing, optional Pexels B-roll overlays, `.ass` 2–4 word scale-pop captions (`PlayRes 1080x1920`, `MarginV=420`) + 2.5s Hook Banner (`MarginV=220`), broadcast voice mastering, and `sidechaincompress` music ducking into **one `-filter_complex_script` pass**.
+   - Collapses jump-cuts (`trim`/`atrim` + `concat`), dynamic framing, optional Pixabay B-roll overlays, `.ass` 2–4 word scale-pop captions (`PlayRes 1080x1920`, `MarginV=420`) + 2.5s Hook Banner (`MarginV=220`), broadcast voice mastering, and `sidechaincompress` music ducking into **one `-filter_complex_script` pass**.
    - Auto-probes hardware H.264 encoders via 1-frame null-mux test (`h264_nvenc` -> `h264_qsv` -> `h264_amf` -> `h264_videotoolbox` -> `libx264 -preset veryfast -crf 21 -threads 4`) and caps software filter threads (`render.filter_threads: 2`) when GPU encoding is active.
 
 ---
@@ -56,11 +56,13 @@ Launch the FastAPI + SSE studio (`python cli.py serve`) for an obsidian 3-pane N
 - **Python `3.11+`**
 - **`ffmpeg` and `ffprobe`** installed and available on your `PATH`
 
-### 1. Create a Virtual Environment & Install
+### 1. Clone, Create a Virtual Environment & Install
 
 **Windows (PowerShell):**
 
 ```powershell
+git clone https://github.com/Ayushman-00/Zelara-Forge.git
+cd Zelara-Forge
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
@@ -69,6 +71,8 @@ python -m venv .venv
 **macOS / Linux:**
 
 ```bash
+git clone https://github.com/Ayushman-00/Zelara-Forge.git
+cd Zelara-Forge
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -109,15 +113,15 @@ python scripts/smoke_live_groq.py
 
 All add-ons below are strictly optional. Leaving them unconfigured will never block core pipeline execution.
 
-### 1. Optional Free Stock AI B-Roll (`PEXELS_API_KEY`)
+### 1. Optional Free Stock AI B-Roll (`PIXABAY_API_KEY`)
 
-Add a free [Pexels API](https://www.pexels.com/api/) key to `.env` to enable automatic portrait stock B-roll overlays for visual cues (cached under `downloads/broll/`):
+Add an instant, 100% free [Pixabay Video API](https://pixabay.com/api/docs/) key (`100 req/min`, commercial-safe, zero watermarks) to `.env` to enable automatic portrait stock B-roll overlays for visual cues, with 24-hour local caching of both API search responses and MP4 clips under `downloads/broll/`:
 
 ```env
-PEXELS_API_KEY="your_pexels_api_key_here"
+PIXABAY_API_KEY="your_pixabay_api_key_here"
 ```
 
-> This is an optional visual enhancement—**not** a backup or core requirement. When unset, B-roll cues are skipped cleanly.
+> This is an optional visual enhancement—**not** a backup or core requirement. When unset, B-roll cues are skipped cleanly with zero HTTP calls.
 
 ### 2. Optional BYOK Gemini Highlight LLM (`GEMINI_API_KEY`)
 
@@ -158,6 +162,7 @@ Run commands with `.venv\Scripts\python.exe cli.py ...` (Windows) or `python cli
 | Command | Purpose | Example |
 | --- | --- | --- |
 | `serve` | Launch Zelara Forge Web Studio (`127.0.0.1:8000`) | `python cli.py serve --host 127.0.0.1 --port 8000` |
+| `mcp` | Launch Zelara Forge stdio MCP server for AI agents | `python cli.py mcp` |
 | `analyze` | Audio-first ingest, Groq transcription & highlight JSON | `python cli.py analyze --source "URL_OR_FILE" --prompt "founder lessons" -o output/logs/analysis.json` |
 | `render` | Lazily download & render clips from `AnalyzeResult` JSON | `python cli.py render --analyze-file output/logs/analysis.json --clips clip-01 --preset spotlight --music track.mp3` |
 | `run` | End-to-end `analyze` + `render_selected` | `python cli.py run --source "video.mp4" --top-k 3 --preset pillbox --output-dir output/final` |
@@ -168,6 +173,47 @@ Run commands with `.venv\Scripts\python.exe cli.py ...` (Windows) or `python cli
 
 - **Shared `render` / `run` flags**: `--top-k`, `--preset` (`spotlight`, `pillbox`, `minimal`, `neon`, or JSON path), `--music`, `--no-jump-cuts`, `--no-captions`, `--output-dir`, `--config`.
 - **Headless Folder Watcher (`watch <jobs_dir> [--interval 5] [--once]`)**: Drop JSON specs modeled on [`config/job_template.json`](config/job_template.json) into `<jobs_dir>`. Completed specs archive to `<jobs_dir>/done/`; errors archive to `<jobs_dir>/failed/` alongside a `.error.log` traceback.
+
+---
+
+## Agentic MCP Server (`cli.py mcp`)
+
+Zelara Forge exposes a native stdio **Model Context Protocol (MCP)** server (`src/mcp_server.py`) so AI coding agents (Google Antigravity, Claude Desktop, Cursor) can drive the full audio-first pipeline programmatically. All Python logging routes strictly to `stderr` so `stdout` stays pure JSON-RPC 2.0.
+
+### Exposed MCP Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `zelara_analyze(source, custom_prompt=None, cookies_from_browser=None)` | Ingest 16 kHz audio, transcribe via Groq, and return `job_id` plus ranked clips (virality scores, hook rationales, durations, word indices). |
+| `zelara_list_jobs()` | List all persisted and active Zelara Forge jobs newest-first. |
+| `zelara_get_job(job_id)` | Return full clip states and `word_index`-annotated transcripts for a job. |
+| `zelara_update_clip(job_id, clip_id, start_word_idx=None, end_word_idx=None, preset=None, layout_mode=None, hook_banner=None, jump_cuts_enabled=None, broll_enabled=None, music_file=None, music_volume=None)` | Update word trim boundaries, Brand Kit preset, layout mode, hook banner, jump-cut/B-roll toggles, and background music via `JobManager`. |
+| `zelara_render_clips(job_id, clip_ids)` | Trigger single-pass FFmpeg rendering for selected clips and return `.mp4` paths, durations, encoder used, and file sizes. |
+| `zelara_export_subtitles(job_id, clip_id, fmt="srt")` | Export jump-cut-remapped `.srt` or `.ass` subtitles to `output/final/` and return the file path and content. |
+| `zelara_schedule_youtube(job_id, clip_id, publish_at=None, privacy="private")` | Upload a rendered clip to YouTube via OAuth 2.0 with optional ISO-8601 `publish_at` scheduling (requires `privacy="private"`). |
+
+### Client Configuration (`mcp_config.json`)
+
+Copy [`.agents/mcp_config.example.json`](.agents/mcp_config.example.json) into Google Antigravity (`~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json`), Claude Desktop, or Cursor, replacing `/path/to/Zelara-Forge` and placeholder API keys (on macOS/Linux use `.venv/bin/python`):
+
+```json
+{
+  "mcpServers": {
+    "zelara-forge": {
+      "command": "/path/to/Zelara-Forge/.venv/Scripts/python.exe",
+      "args": [
+        "/path/to/Zelara-Forge/cli.py",
+        "mcp"
+      ],
+      "env": {
+        "GROQ_API_KEY": "gsk_your_groq_api_key_here",
+        "PIXABAY_API_KEY": "",
+        "GEMINI_API_KEY": ""
+      }
+    }
+  }
+}
+```
 
 ---
 
@@ -192,7 +238,9 @@ Measured on Windows 11 (`AMD64`, 6 physical / 12 logical CPU cores, 15.31 GB RAM
 
 ```text
 ├── .github/workflows/ci.yml  # CI: architecture & brand hygiene guards, ruff, pytest
-├── cli.py                    # Headless CLI (serve, analyze, render, run, watch, upload)
+├── .agents/
+│   └── mcp_config.example.json  # Antigravity / Claude / Cursor MCP config template
+├── cli.py                    # Headless CLI (serve, mcp, analyze, render, run, watch, upload)
 ├── pyproject.toml            # Python 3.11+ package metadata (zelara-forge), Ruff & Pytest config
 ├── .env.example              # Environment template (GROQ_API_KEY + optional keys)
 ├── config/
@@ -222,12 +270,13 @@ Measured on Windows 11 (`AMD64`, 6 physical / 12 logical CPU cores, 15.31 GB RAM
 │   ├── jumpcut.py            # Silence & filler-word jump-cut detection
 │   ├── timeline.py           # Deterministic source -> post-jump-cut TimelineMapper
 │   ├── ass_builder.py        # 1080x1920 .ass word-pop subtitles, hook banner & SRT export
-│   ├── broll.py              # Optional Pexels stock B-roll search & cache
+│   ├── broll.py              # Optional Pixabay Video API B-roll search & 24h cache
 │   ├── hw_encoder.py         # 1-frame null-mux hardware H.264 encoder probe
 │   ├── ffmpeg_utils.py       # Path escaping & FFmpeg binary resolution
 │   ├── renderer.py           # Single-pass FFmpeg -filter_complex_script renderer
 │   ├── pipeline.py           # End-to-end analyze & render_selected orchestration
 │   ├── uploader.py           # YouTube Data API v3 OAuth 2.0 resumable uploader
+│   ├── mcp_server.py         # Stdio MCP server exposing 7 zelara_* agent tools
 │   └── web/                  # FastAPI + SSE backend & Zelara Forge Web Studio frontend
 └── tests/                    # Unit, E2E FFprobe, CLI watch, and Web Studio API tests
 ```

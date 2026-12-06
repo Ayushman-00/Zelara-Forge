@@ -221,6 +221,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument("--config", default=None, help="Optional path to config.yaml.")
 
+    # 7. mcp
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help="Start the Zelara Forge MCP server over stdio JSON-RPC transport.",
+    )
+    p_mcp.add_argument("--config", default=None, help="Optional path to config.yaml.")
+
     return parser
 
 
@@ -637,10 +644,22 @@ def _handle_watch(args: argparse.Namespace, cfg: AppSettings) -> int:
         return 0
 
 
+def _handle_mcp(args: argparse.Namespace, cfg: AppSettings) -> int:
+    del args  # Configuration has already been loaded via args.config.
+    from src.mcp_server import run_stdio_server
+
+    return run_stdio_server(settings=cfg)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse CLI arguments and dispatch the requested subcommand."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "mcp":
+        from src.mcp_server import configure_stderr_logging
+
+        configure_stderr_logging()
+
     cfg = load_settings(args.config)
 
     handlers = {
@@ -650,6 +669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "upload": _handle_upload,
         "serve": _handle_serve,
         "watch": _handle_watch,
+        "mcp": _handle_mcp,
     }
     handler = handlers[args.command]
     return handler(args, cfg)

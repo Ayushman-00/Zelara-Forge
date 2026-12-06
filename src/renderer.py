@@ -1,7 +1,7 @@
 """Single-pass FFmpeg filter_complex Short renderer.
 
 Collapses jump-cuts (``trim``/``atrim`` + ``concat``), dynamic ``sendcmd`` or
-split/PiP framing, Pexels B-roll overlays, ``.ass`` word-pop captions + hook
+split/PiP framing, Pixabay B-roll overlays, ``.ass`` word-pop captions + hook
 banner, Brand Kit watermarks, and broadcast voice mastering + music ducking
 into one FFmpeg invocation driven by ``-filter_complex_script``.
 """

@@ -49,7 +49,7 @@ def _make_settings(tmp_path: Path, *, presets_dir: Path | None = None) -> AppSet
     )
     return AppSettings(
         groq_api_key="test-groq-key",
-        pexels_api_key="test-pexels-key",
+        pixabay_api_key="test-pixabay-key",
         paths=paths,
     )
 
@@ -295,7 +295,10 @@ def test_compatibility_static_and_cli_serve(tmp_path: Path) -> None:
         cfg_json = r_cfg.json()
         assert cfg_json["transcription_model"] == "whisper-large-v3-turbo"
         assert cfg_json["llm_model"] == "openai/gpt-oss-120b"
+        assert cfg_json["has_groq_key"] is True
+        assert cfg_json["has_pixabay_key"] is True
         assert "test-groq-key" not in r_cfg.text
+        assert "test-pixabay-key" not in r_cfg.text
 
     # Static index + /static/* mount when static files exist
     static_dir.mkdir(parents=True, exist_ok=True)

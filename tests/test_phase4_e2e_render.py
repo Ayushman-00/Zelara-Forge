@@ -5,7 +5,7 @@ Covers:
      spaces via ``render_clip``:
      - Single FFmpeg render subprocess using ``-filter_complex_script`` and
        ``escape_ffmpeg_filter_path`` for ``sendcmd``, ``ass``, and ``fontsdir``.
-     - Dynamic ``sendcmd`` framing, Pexels mock B-roll overlay, ``spotlight`` preset,
+     - Dynamic ``sendcmd`` framing, Pixabay mock B-roll overlay, ``spotlight`` preset,
        background music ducking, jump-cuts (>0.55s silence + filler words), and
        ``WordPop`` + ``HookBanner`` ``.ass`` captions.
      - ``ffprobe`` verification: exact ``1080x1920``, H.264 video + AAC audio, both
@@ -16,7 +16,7 @@ Covers:
        ``\\t(0,80,\\fscx115\\fscy115)\\t(80,150,\\fscx100\\fscy100)``, filler exclusion,
        and all ``Dialogue:`` timestamps within ``[0.0, final_duration + 0.05]``.
   2. Real 12s end-to-end ``pipeline.analyze`` + ``pipeline.render_selected`` (with
-     mocked Groq transcription/LLM and Pexels HTTP) verifying audio-first ingest
+     mocked Groq transcription/LLM and Pixabay HTTP) verifying audio-first ingest
      creates no video clips and ``render_selected`` produces playable ``1080x1920``
      H.264/AAC MP4.
   3. Static architecture guardrail checks across ``src/`` and ``cli.py``, plus
@@ -504,7 +504,7 @@ class TestPhase4PipelineAnalyzeAndRenderSelected:
     def test_analyze_audio_first_and_render_selected_e2e(self, tmp_path: Path) -> None:
         spaced_root = tmp_path / "phase 4 pipeline dir"
         src_mp4 = _generate_12s_synthetic_av(spaced_root / "inputs" / "talk clip 12s.mp4")
-        broll_mp4 = _generate_mock_broll(spaced_root / "mock pexels" / "studio broll.mp4")
+        broll_mp4 = _generate_mock_broll(spaced_root / "mock pixabay" / "studio broll.mp4")
         broll_bytes = broll_mp4.read_bytes()
 
         words = _build_12s_word_tokens()
@@ -569,7 +569,7 @@ class TestPhase4PipelineAnalyzeAndRenderSelected:
         clips_dir = spaced_root / "clips dir"
         final_dir = spaced_root / "final dir"
         settings = AppSettings(
-            pexels_api_key="test-pexels-key",
+            pixabay_api_key="test-pixabay-key",
             paths={
                 "downloads": spaced_root / "downloads",
                 "clips": clips_dir,
@@ -622,33 +622,34 @@ class TestPhase4PipelineAnalyzeAndRenderSelected:
         assert len(analysis.vocal_peaks) >= 1
         assert len(analysis.candidates) == 1
 
-        def pexels_handler(request: httpx.Request) -> httpx.Response:
-            if "api.pexels.com" in str(request.url):
+        def pixabay_handler(request: httpx.Request) -> httpx.Response:
+            if "pixabay.com/api/videos" in str(request.url):
                 return httpx.Response(
                     200,
                     json={
-                        "videos": [
+                        "total": 1,
+                        "totalHits": 1,
+                        "hits": [
                             {
                                 "id": 888,
                                 "duration": 3,
-                                "video_files": [
-                                    {
-                                        "id": 1,
-                                        "quality": "hd",
-                                        "file_type": "video/mp4",
+                                "pageURL": "https://pixabay.com/videos/id-888/",
+                                "videos": {
+                                    "medium": {
+                                        "url": "https://cdn.pixabay.com/888.mp4",
                                         "width": 720,
                                         "height": 1280,
-                                        "link": "https://cdn.example.com/888.mp4",
+                                        "size": len(broll_bytes),
                                     }
-                                ],
+                                },
                             }
-                        ]
+                        ],
                     },
                 )
             return httpx.Response(200, content=broll_bytes)
 
         encoder = probe_h264_encoder(render_config=settings.render, settings=settings)
-        with httpx.Client(transport=httpx.MockTransport(pexels_handler)) as broll_http:
+        with httpx.Client(transport=httpx.MockTransport(pixabay_handler)) as broll_http:
             render_results = render_selected(
                 analysis,
                 brand_kit="spotlight",

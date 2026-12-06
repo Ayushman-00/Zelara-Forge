@@ -166,16 +166,18 @@ class CaptionsConfig(_FrozenConfig):
 
 
 class BRollConfig(_FrozenConfig):
-    """Stock B-roll search, caching, and cue defaults (Pexels API)."""
+    """Stock B-roll search, caching, and cue defaults (Pixabay Video API)."""
 
+    provider: Literal["pixabay"] = "pixabay"
     enabled: bool = True
     orientation: Literal["portrait", "landscape", "square"] = "portrait"
     cache_dir: Path = Path("downloads/broll")
+    cache_ttl_sec: int = Field(default=86400, ge=86400)
     max_cues_per_clip: int = Field(default=2, ge=0)
     min_duration_sec: float = Field(default=2.0, gt=0.0)
     max_duration_sec: float = Field(default=5.0, gt=0.0)
     default_opacity: float = Field(default=1.0, ge=0.0, le=1.0)
-    per_page: int = Field(default=5, ge=1, le=20)
+    per_page: int = Field(default=5, ge=1, le=200)
     timeout_sec: float = Field(default=15.0, gt=0.0)
 
 
@@ -211,9 +213,9 @@ class AppSettings(BaseSettings):
         default="",
         validation_alias=AliasChoices("groq_api_key", "GROQ_API_KEY"),
     )
-    pexels_api_key: str = Field(
+    pixabay_api_key: str = Field(
         default="",
-        validation_alias=AliasChoices("pexels_api_key", "PEXELS_API_KEY"),
+        validation_alias=AliasChoices("pixabay_api_key", "PIXABAY_API_KEY"),
     )
     gemini_api_key: str = Field(
         default="",
