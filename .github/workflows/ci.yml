@@ -8,16 +8,16 @@ on:
   pull_request:
 
 jobs:
-  ci:
+  fast-checks:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg and Linux runtime libraries
+      - name: Install Linux runtime libraries for package imports
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libgl1 libegl1 libgles2 libglx-mesa0 libglib2.0-0 fontconfig fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -212,5 +212,54 @@ jobs:
       - name: Lint with Ruff
         run: ruff check --no-cache src tests cli.py scripts
 
-      - name: Run test suite
-        run: pytest -p no:cacheprovider -q
+      - name: Run non-media unit, API, and MCP tests
+        run: |
+          pytest -p no:cacheprovider -q \
+            --ignore=tests/test_ingest.py \
+            --ignore=tests/test_transcribe.py \
+            --ignore=tests/test_phase1_verification.py \
+            --ignore=tests/test_vision_probe.py \
+            --ignore=tests/test_reframer.py \
+            --ignore=tests/test_phase3_verification.py \
+            --ignore=tests/test_broll_hw.py \
+            --ignore=tests/test_renderer.py \
+            --ignore=tests/test_phase4_e2e_render.py \
+            -k "not test_music_list_and_upload_endpoints and not test_ffmpeg_libass_live_smoke_render"
+
+  media-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and Linux runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libgl1 libegl1 libgles2 libglx-mesa0 libglib2.0-0 fontconfig fonts-dejavu-core
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run MediaPipe and FFmpeg E2E tests
+        run: |
+          pytest -p no:cacheprovider -q \
+            tests/test_ingest.py \
+            tests/test_transcribe.py \
+            tests/test_phase1_verification.py \
+            tests/test_vision_probe.py \
+            tests/test_reframer.py \
+            tests/test_phase3_verification.py \
+            tests/test_broll_hw.py \
+            tests/test_renderer.py \
+            tests/test_phase4_e2e_render.py \
+            tests/test_api.py::test_music_list_and_upload_endpoints \
+            tests/test_ass_builder.py::test_ffmpeg_libass_live_smoke_render

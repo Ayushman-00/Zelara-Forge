@@ -20,6 +20,8 @@ from src.broll import (
     PIXABAY_VIDEO_SEARCH_URL,
     BRollError,
     PixabayVideoAsset,
+    _ensure_pixabay_log_redaction,
+    _PixabayKeyRedactingFilter,
     download_broll_asset,
     resolve_broll_cues,
     search_pixabay_videos,
@@ -412,7 +414,7 @@ def test_pixabay_tier_selection_per_page_clamping_cache_keys_and_secret_redactio
             )
         assert "super-secret-pixabay-key" not in str(exc_info.value)
 
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.INFO), caplog.at_level(logging.INFO, logger="httpx"):
             assert (
                 resolve_broll_cues(
                     [BRollCue(start=0.0, end=2.0, query="secret error")],
@@ -423,6 +425,142 @@ def test_pixabay_tier_selection_per_page_clamping_cache_keys_and_secret_redactio
                 == []
             )
         assert "super-secret-pixabay-key" not in caplog.text
+        assert "key=***" in caplog.text
+
+
+def test_httpx_info_logs_redact_pixabay_api_key_and_filter_is_idempotent(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _ensure_pixabay_log_redaction()
+    _ensure_pixabay_log_redaction()
+
+    httpx_logger = logging.getLogger("httpx")
+    httpcore_logger = logging.getLogger("httpcore")
+    assert sum(isinstance(f, _PixabayKeyRedactingFilter) for f in httpx_logger.filters) == 1
+    assert sum(isinstance(f, _PixabayKeyRedactingFilter) for f in httpcore_logger.filters) == 1
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str.startswith(PIXABAY_VIDEO_SEARCH_URL):
+            return httpx.Response(
+                200,
+                json={
+                    "hits": [
+                        {
+                            "id": 5150,
+                            "duration": 6,
+                            "pageURL": "https://pixabay.com/videos/id-5150/",
+                            "videos": {
+                                "large": {
+                                    "url": "https://cdn.pixabay.com/video/2026/5150.mp4",
+                                    "width": 1080,
+                                    "height": 1920,
+                                    "size": 1500000,
+                                }
+                            },
+                        }
+                    ]
+                },
+            )
+        if url_str == "https://cdn.pixabay.com/video/2026/5150.mp4":
+            return httpx.Response(200, content=b"mp4-info-log-test")
+        if url_str.startswith("https://cdn.pixabay.com/empty.mp4"):
+            return httpx.Response(200, content=b"")
+        return httpx.Response(500, content=b"server error")
+
+    secret = "super-secret-pixabay-key"
+    with (
+        caplog.at_level(logging.INFO),
+        caplog.at_level(logging.INFO, logger="httpx"),
+        caplog.at_level(logging.DEBUG, logger="httpcore"),
+    ):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            assets = search_pixabay_videos(
+                "city skyline",
+                api_key=secret,
+                cache_dir=tmp_path / "search_only",
+                client=client,
+            )
+            assert len(assets) == 1
+
+            cues = resolve_broll_cues(
+                [BRollCue(start=0.0, end=2.5, query="city skyline")],
+                api_key=secret,
+                broll_config=BRollConfig(cache_dir=tmp_path / "cue_resolve"),
+                client=client,
+            )
+            assert len(cues) == 1
+
+            with pytest.raises(BRollError) as empty_exc:
+                download_broll_asset(
+                    f"https://cdn.pixabay.com/empty.mp4?key={secret}",
+                    cache_dir=tmp_path / "dl_empty",
+                    client=client,
+                )
+            assert secret not in str(empty_exc.value)
+            assert "key=***" in str(empty_exc.value)
+
+            with pytest.raises(BRollError) as err_exc:
+                download_broll_asset(
+                    f"https://cdn.pixabay.com/fail.mp4?key={secret}",
+                    cache_dir=tmp_path / "dl_err",
+                    client=client,
+                )
+            assert secret not in str(err_exc.value)
+            assert "key=***" in str(err_exc.value)
+
+        httpx_logger.info(
+            'HTTP Request: %s %s "%s %d %s"',
+            "GET",
+            httpx.URL(f"https://pixabay.com/api/videos/?key={secret}&q=city"),
+            "HTTP/1.1",
+            200,
+            "OK",
+        )
+        httpx_logger.info(
+            "Dict args %(url)s count=%(count)d ratio=%(ratio).1f",
+            {
+                "url": httpx.URL(f"https://pixabay.com/api/videos/?q=city&key={secret}"),
+                "count": 5,
+                "ratio": 1.5,
+            },
+        )
+        httpx_logger.info("Printf key=%s status=%d", secret, 200)
+        httpx_logger.info("Bare query key=%s&q=city", secret)
+        httpx_logger.info(f"Bare literal key={secret}&q=city")
+        httpx_logger.info(httpx.URL(f"https://pixabay.com/api/videos/?key={secret}"))
+        logging.getLogger("httpcore.http11").debug(
+            "send_request target=%s",
+            f"https://pixabay.com/api/videos/?key={secret}&q=city",
+        )
+
+        # Verify search_pixabay_videos re-attaches the filter if logger filters were cleared.
+        saved_httpx_filters = list(httpx_logger.filters)
+        try:
+            httpx_logger.filters.clear()
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                search_pixabay_videos(
+                    "reattach filter",
+                    api_key=secret,
+                    cache_dir=tmp_path / "reattach",
+                    client=client,
+                )
+            assert sum(isinstance(f, _PixabayKeyRedactingFilter) for f in httpx_logger.filters) == 1
+        finally:
+            httpx_logger.filters[:] = saved_httpx_filters
+            _ensure_pixabay_log_redaction()
+
+    assert sum(isinstance(f, _PixabayKeyRedactingFilter) for f in httpx_logger.filters) == 1
+    assert sum(isinstance(f, _PixabayKeyRedactingFilter) for f in httpcore_logger.filters) == 1
+    assert any(r.name == "httpx" and r.levelno == logging.INFO for r in caplog.records)
+    assert secret not in caplog.text
+    assert "key=***" in caplog.text
+    assert "count=5 ratio=1.5" in caplog.text
+    for rec in caplog.records:
+        assert secret not in rec.getMessage()
+        assert secret not in str(rec.msg)
+        assert secret not in repr(rec.args)
 
 
 def test_broll_skips_empty_results_and_http_errors_gracefully(tmp_path: Path) -> None:

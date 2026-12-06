@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -32,6 +32,20 @@ _TARGET_DIMENSIONS: dict[Literal["portrait", "landscape", "square"], tuple[int, 
     "landscape": (1920, 1080),
     "square": (1080, 1080),
 }
+_PIXABAY_KEY_QUERY_RE = re.compile(r"(?<![A-Za-z0-9_])key=[^&\s'\"]+")
+_PIXABAY_KEY_PRESERVE_PRINTF_RE = re.compile(r"(?<![A-Za-z0-9_])key=(?!%)[^&\s'\"]+")
+_PIXABAY_KEY_UNREDACTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])key=(?!\*\*\*(?:[&\s'\"]|$))[^&\s'\"]+"
+)
+_HTTPX_REDACTED_LOGGERS: tuple[str, ...] = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
 
 
 class BRollError(RuntimeError):
@@ -105,12 +119,84 @@ def _resolve_cache_ttl_sec(
     return max(float(DEFAULT_CACHE_TTL_SEC), raw)
 
 
+def _scrub_pixabay_key_text(text: str, *, preserve_printf: bool = False) -> str:
+    """Scrub Pixabay ``key=...`` query parameter secrets from log/error text."""
+    if "key=" not in text:
+        return text
+    pattern = _PIXABAY_KEY_PRESERVE_PRINTF_RE if preserve_printf else _PIXABAY_KEY_QUERY_RE
+    return pattern.sub("key=***", text)
+
+
 def _sanitize_error_text(text: str, secret: str = "") -> str:
     """Redact Pixabay API key parameters from error text before logging or raising."""
-    sanitized = re.sub(r"([?&]key=)[^&\s'\"]+", r"\1***", text)
+    sanitized = _scrub_pixabay_key_text(text)
     if secret:
         sanitized = sanitized.replace(secret, "***")
     return sanitized
+
+
+def _scrub_log_arg(arg: Any) -> Any:
+    """Redact ``key=`` secrets inside log args without stringifying numeric values."""
+    if isinstance(arg, str):
+        return _scrub_pixabay_key_text(arg)
+    if arg is None or isinstance(arg, (bool, int, float)):
+        return arg
+    if isinstance(arg, Mapping):
+        return {k: _scrub_log_arg(v) for k, v in arg.items()}
+    if isinstance(arg, tuple):
+        return tuple(_scrub_log_arg(item) for item in arg)
+    try:
+        text = str(arg)
+    except Exception:
+        return arg
+    if "key=" in text:
+        return _scrub_pixabay_key_text(text)
+    return arg
+
+
+class _PixabayKeyRedactingFilter(logging.Filter):
+    """Idempotent log filter that scrubs Pixabay ``key=...`` secrets from HTTP logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        has_args = bool(record.args)
+        if isinstance(record.msg, str):
+            record.msg = _scrub_pixabay_key_text(record.msg, preserve_printf=has_args)
+        elif record.msg is not None and not isinstance(record.msg, (bool, int, float)):
+            try:
+                msg_text = str(record.msg)
+            except Exception:
+                msg_text = ""
+            if "key=" in msg_text:
+                record.msg = _scrub_pixabay_key_text(msg_text, preserve_printf=has_args)
+
+        if isinstance(record.args, tuple):
+            record.args = tuple(_scrub_log_arg(arg) for arg in record.args)
+        elif isinstance(record.args, Mapping):
+            record.args = {k: _scrub_log_arg(v) for k, v in record.args.items()}
+
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            return True
+
+        if _PIXABAY_KEY_UNREDACTED_RE.search(formatted):
+            record.msg = _scrub_pixabay_key_text(formatted)
+            record.args = None
+        return True
+
+
+_PIXABAY_KEY_LOG_FILTER = _PixabayKeyRedactingFilter()
+
+
+def _ensure_pixabay_log_redaction() -> None:
+    """Attach ``_PixabayKeyRedactingFilter`` idempotently to httpx/httpcore loggers."""
+    for logger_name in _HTTPX_REDACTED_LOGGERS:
+        target_logger = logging.getLogger(logger_name)
+        if not any(isinstance(f, _PixabayKeyRedactingFilter) for f in target_logger.filters):
+            target_logger.addFilter(_PIXABAY_KEY_LOG_FILTER)
+
+
+_ensure_pixabay_log_redaction()
 
 
 def _parse_non_negative_int(value: Any) -> int:
@@ -398,6 +484,7 @@ def search_pixabay_videos(
         }
 
         def _query_with(http_client: httpx.Client) -> dict[str, Any]:
+            _ensure_pixabay_log_redaction()
             response = http_client.get(PIXABAY_VIDEO_SEARCH_URL, params=params)
             response.raise_for_status()
             data = response.json()
@@ -505,6 +592,7 @@ def download_broll_asset(
 
             def _download_with(http_client: httpx.Client) -> None:
                 nonlocal total_bytes
+                _ensure_pixabay_log_redaction()
                 with http_client.stream("GET", url) as response:
                     response.raise_for_status()
                     for chunk in response.iter_bytes():
@@ -519,7 +607,7 @@ def download_broll_asset(
                     _download_with(owned_client)
 
             if total_bytes <= 0:
-                raise BRollError(f"Downloaded empty B-roll file from {url}")
+                raise BRollError(f"Downloaded empty B-roll file from {_sanitize_error_text(url)}")
             tmp_file.flush()
 
         os.replace(tmp_path, target_path)
@@ -530,7 +618,9 @@ def download_broll_asset(
             tmp_path.unlink(missing_ok=True)
         if isinstance(exc, BRollError):
             raise
-        raise BRollError(f"Failed to download B-roll asset from {url}: {exc}") from exc
+        safe_url = _sanitize_error_text(url)
+        safe_err = _sanitize_error_text(str(exc))
+        raise BRollError(f"Failed to download B-roll asset from {safe_url}: {safe_err}") from None
 
 
 def resolve_broll_cues(
@@ -615,7 +705,7 @@ def resolve_broll_cues(
                         "Failed downloading Pixabay asset %s for %r: %s",
                         candidate.video_id,
                         query,
-                        exc,
+                        _sanitize_error_text(str(exc), resolved_key),
                     )
 
             if downloaded_path is None or selected_asset is None:
@@ -632,8 +722,10 @@ def resolve_broll_cues(
         return resolved_cues
 
     if client is not None:
+        _ensure_pixabay_log_redaction()
         return _resolve_with(client)
 
+    _ensure_pixabay_log_redaction()
     with httpx.Client(follow_redirects=True, timeout=cfg.timeout_sec) as owned_client:
         return _resolve_with(owned_client)
 
