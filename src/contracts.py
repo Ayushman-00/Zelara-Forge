@@ -103,6 +103,9 @@ class KeepInterval(_TimeInterval):
     """Non-silent interval to retain during jump-cut trimming (source-clip time)."""
 
 
+AspectRatio = Literal["9:16", "1:1", "4:5"]
+
+
 class ClipCandidate(_TimeInterval):
     """Proposed and scored Short clip candidate in source-clip time."""
 
@@ -123,6 +126,15 @@ class ClipCandidate(_TimeInterval):
     keep_intervals: list[KeepInterval] = Field(default_factory=list)
     transcript_text: str = ""
     words: list[WordToken] = Field(default_factory=list)
+    aspect_ratio: AspectRatio = "9:16"
+    retention_background: str | None = None
+    punch_zoom_enabled: bool = False
+    profanity_bleep_enabled: bool = False
+    translated_language: str | None = None
+    original_words: list[WordToken] = Field(default_factory=list)
+    original_title: str | None = None
+    original_hook_banner: str | None = None
+    cover_image_path: str | None = None
 
     @model_validator(mode="after")
     def _validate_word_indices(self) -> ClipCandidate:
@@ -143,6 +155,7 @@ LayoutClassifierMode = Literal[
     "active_speaker_cut",
     "split_vertical_2speaker",
     "screenshare_pip",
+    "retention_split",
 ]
 
 
@@ -203,7 +216,7 @@ class LayoutKeyframe(_FrozenContract):
     timestamp: float = Field(ge=0.0, description="Timestamp in source-clip seconds.")
     center_x: float = Field(default=0.5, ge=0.0, le=1.0)
     center_y: float = Field(default=0.5, ge=0.0, le=1.0)
-    mode: Literal["single", "split", "wide", "center"] = "single"
+    mode: Literal["single", "split", "wide", "center", "retention_split"] = "single"
     crop_x: int | None = Field(default=None, ge=0)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     shot_index: int | None = Field(default=None, ge=0)
@@ -219,9 +232,11 @@ class LayoutPlan(_FrozenContract):
     source_height: int = Field(default=1080, gt=0)
     target_width: int = Field(default=1080, gt=0)
     target_height: int = Field(default=1920, gt=0)
-    mode: Literal["single", "split", "wide", "center", "auto"] = "auto"
+    aspect_ratio: AspectRatio = "9:16"
+    mode: Literal["single", "split", "wide", "center", "auto", "retention_split"] = "auto"
     keyframes: list[LayoutKeyframe] = Field(default_factory=list)
     layout_mode: LayoutClassifierMode | None = None
+    retention_background: str | None = None
     scaled_width: int | None = Field(default=None, gt=0)
     crop_width: int | None = Field(default=None, gt=0)
     segments: list[ShotLayoutSegment] = Field(default_factory=list)
@@ -260,6 +275,8 @@ class BrandKit(_FrozenContract):
     watermark_text: str | None = None
     watermark_path: str | None = None
     watermark_opacity: float = Field(default=0.75, ge=0.0, le=1.0)
+    intro_clip: str | None = None
+    outro_clip: str | None = None
 
 
 class AnalyzeResult(_FrozenContract):
@@ -293,6 +310,10 @@ class RenderRequest(_FrozenContract):
     fps: int = Field(default=30, gt=0)
     jump_cuts_enabled: bool = True
     burn_captions: bool = True
+    aspect_ratio: AspectRatio = "9:16"
+    retention_background: str | None = None
+    punch_zoom_enabled: bool = False
+    profanity_bleep_enabled: bool = False
 
 
 class RenderResult(_FrozenContract):
@@ -304,12 +325,14 @@ class RenderResult(_FrozenContract):
     duration_sec: float = Field(ge=0.0)
     encoder_used: str
     captions_path: str | None = None
+    cover_image_path: str | None = None
     render_time_sec: float = Field(default=0.0, ge=0.0)
     file_size_bytes: int = Field(default=0, ge=0)
 
 
 __all__ = [
     "AnalyzeResult",
+    "AspectRatio",
     "BRollCue",
     "BrandKit",
     "ClipCandidate",

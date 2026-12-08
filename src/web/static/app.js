@@ -1,6 +1,11 @@
 const BUILTIN_PRESETS = ['spotlight', 'pillbox', 'minimal', 'neon'];
 const STAGE_ORDER = ['ingest', 'groq_whisper', 'virality_ai', 'ready'];
 const PLAYBACK_RATES = [1, 1.5, 2];
+const ASPECT_SPECS = {
+  '9:16': { width: 1080, height: 1920, marginV: 420, hookMarginV: 220 },
+  '1:1': { width: 1080, height: 1080, marginV: 120, hookMarginV: 80 },
+  '4:5': { width: 1080, height: 1350, marginV: 180, hookMarginV: 110 },
+};
 
 const DEFAULT_BRAND_KIT_MAP = {
   spotlight: {
@@ -103,11 +108,15 @@ const state = {
   selectedFile: null,
   brandKits: [],
   musicTracks: [],
+  backgrounds: [],
   eventSource: null,
   eventSourceJobId: null,
   videoCacheBusters: new Map(),
+  coverCacheBusters: new Map(),
   clipTrackBounds: new Map(),
   isAnalyzing: false,
+  isTranslating: false,
+  isExtractingCover: false,
   pollTimer: null,
   saveStateTimer: null,
   musicVolumeTimer: null,
@@ -183,16 +192,25 @@ function cacheElements() {
     'tabPanelStyle',
     'tabPanelPublish',
     'transcriptModeGroup',
+    'translateLangSelect',
+    'revertTranslationBtn',
     'toggleFullTranscriptBtn',
     'wordBoundsReadout',
     'transcriptWords',
     'brandKitGrid',
     'customizePresetLinkBtn',
+    'aspectRatioGroup',
     'layoutModeGroup',
+    'retentionBgPanel',
+    'retentionBgSelect',
+    'uploadBackgroundBtn',
+    'backgroundFileInput',
     'clipHookBannerInput',
     'toggleJumpCuts',
     'toggleBroll',
     'toggleCaptions',
+    'togglePunchZoom',
+    'toggleProfanityBleep',
     'uploadMusicBtn',
     'musicFileInput',
     'clipMusicSelect',
@@ -206,6 +224,12 @@ function cacheElements() {
     'copyCaptionTagsBtn',
     'downloadSrtBtn',
     'downloadAssBtn',
+    'exportFcpxmlBtn',
+    'extractCoverBtn',
+    'coverPreviewCard',
+    'coverPreviewImg',
+    'coverPreviewPath',
+    'downloadCoverBtn',
     'publishRenderGuard',
     'uploadForm',
     'uploadPrivacySelect',
@@ -285,6 +309,8 @@ function cacheElements() {
     'bkBorderStyle',
     'bkMusicVolume',
     'bkWatermarkText',
+    'bkIntroClip',
+    'bkOutroClip',
     'bkUppercase',
     'bkHookEnabled',
     'saveBrandKitBtn',
@@ -376,25 +402,39 @@ function assColorToCssRgba(ass, fallback = 'rgba(0, 0, 0, 0.5)') {
   return fallback;
 }
 
-function resolveCssFontSpec(fontName) {
+function containsDevanagari(text) {
+  return /[\u0900-\u097F]/.test(String(text || ''));
+}
+
+function getAspectSpec(aspectRatio) {
+  return ASPECT_SPECS[aspectRatio] || ASPECT_SPECS['9:16'];
+}
+
+function resolveCssFontSpec(fontName, sampleText = '') {
   const raw = String(fontName || 'Montserrat-Black').trim();
   const key = raw.toLowerCase();
+  const devanagariPrefix = containsDevanagari(sampleText)
+    ? "'Noto Sans Devanagari', 'Nirmala UI', "
+    : '';
   if (key.includes('anton')) {
-    return { family: "'Anton', 'Impact', 'Arial Black', sans-serif", weight: 400 };
+    return { family: `${devanagariPrefix}'Anton', 'Impact', 'Arial Black', sans-serif`, weight: 400 };
   }
   if (key.includes('extrabold')) {
-    return { family: "'Montserrat', 'Plus Jakarta Sans', sans-serif", weight: 800 };
+    return { family: `${devanagariPrefix}'Montserrat', 'Plus Jakarta Sans', sans-serif`, weight: 800 };
   }
   if (key.includes('arial')) {
-    return { family: "'Arial Black', 'Impact', sans-serif", weight: 900 };
+    return { family: `${devanagariPrefix}'Arial Black', 'Impact', sans-serif`, weight: 900 };
   }
-  return { family: "'Montserrat', 'Arial Black', 'Plus Jakarta Sans', sans-serif", weight: 900 };
+  return {
+    family: `${devanagariPrefix}'Montserrat', 'Arial Black', 'Plus Jakarta Sans', sans-serif`,
+    weight: 900,
+  };
 }
 
 function normalizeTokenKey(word) {
   return String(word || '')
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+    .replace(/[^\p{L}\p{N}]/gu, '');
 }
 
 function buildEmphasisSet(emphasisWords) {
@@ -515,6 +555,16 @@ async function fetchMusicTracks() {
     state.musicTracks = [];
   }
   renderMusicControls(getActiveClip());
+}
+
+async function fetchBackgrounds() {
+  try {
+    const data = await apiJson('/api/backgrounds');
+    state.backgrounds = Array.isArray(data?.backgrounds) ? data.backgrounds : [];
+  } catch {
+    state.backgrounds = [];
+  }
+  renderRetentionBackgroundControls(getActiveClip());
 }
 
 async function fetchJob(jobId) {
@@ -694,6 +744,9 @@ function resolveWordBounds(clip, transcriptWords) {
 }
 
 function getClipWordList(clip) {
+  if (clip?.translated_language && Array.isArray(clip?.words) && clip.words.length > 0) {
+    return clip.words;
+  }
   const transcriptWords = Array.isArray(state.job?.transcript?.words)
     ? state.job.transcript.words
     : [];
@@ -1638,11 +1691,56 @@ function renderMusicControls(clip) {
   }
 }
 
+function renderRetentionBackgroundControls(clip) {
+  const isRetentionSplit = (clip?.layout_mode || 'auto') === 'retention_split';
+  if (els.retentionBgPanel) {
+    els.retentionBgPanel.classList.toggle('hidden', !isRetentionSplit);
+  }
+  if (!els.retentionBgSelect) return;
+
+  const selectedBg = String(clip?.retention_background || '').trim();
+  els.retentionBgSelect.innerHTML = '';
+
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = 'None (choose from backgrounds/)';
+  els.retentionBgSelect.appendChild(noneOpt);
+
+  const seen = new Set();
+  for (const bg of state.backgrounds) {
+    const fname = String(bg?.filename || '').trim();
+    if (!fname || seen.has(fname)) continue;
+    seen.add(fname);
+    const opt = document.createElement('option');
+    opt.value = fname;
+    const details = [];
+    if (Number.isFinite(Number(bg.duration_sec)) && Number(bg.duration_sec) > 0) {
+      details.push(formatDuration(Number(bg.duration_sec)));
+    }
+    if (Number.isFinite(Number(bg.size_bytes)) && Number(bg.size_bytes) > 0) {
+      details.push(formatBytes(Number(bg.size_bytes)));
+    }
+    opt.textContent = details.length ? `${fname} (${details.join(' · ')})` : fname;
+    els.retentionBgSelect.appendChild(opt);
+  }
+
+  if (selectedBg && !seen.has(selectedBg)) {
+    const fallbackOpt = document.createElement('option');
+    fallbackOpt.value = selectedBg;
+    fallbackOpt.textContent = selectedBg;
+    els.retentionBgSelect.appendChild(fallbackOpt);
+  }
+
+  els.retentionBgSelect.value = selectedBg;
+  els.retentionBgSelect.disabled = !clip || !isRetentionSplit;
+}
+
 function renderSubtitleLinks(clip) {
   const hasTarget = Boolean(state.activeJobId && clip?.clip_id);
-  const baseUrl = hasTarget
-    ? `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}/subtitles`
+  const clipBaseUrl = hasTarget
+    ? `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}`
     : '';
+  const subBaseUrl = hasTarget ? `${clipBaseUrl}/subtitles` : '';
 
   const pairs = [
     [els.downloadSrtBtn, 'srt'],
@@ -1651,7 +1749,7 @@ function renderSubtitleLinks(clip) {
   for (const [el, fmt] of pairs) {
     if (!el) continue;
     if (hasTarget) {
-      el.href = `${baseUrl}?format=${fmt}`;
+      el.href = `${subBaseUrl}?format=${fmt}`;
       el.setAttribute('aria-disabled', 'false');
       el.classList.remove('is-disabled');
     } else {
@@ -1660,14 +1758,94 @@ function renderSubtitleLinks(clip) {
       el.classList.add('is-disabled');
     }
   }
+
+  if (els.exportFcpxmlBtn) {
+    if (hasTarget) {
+      els.exportFcpxmlBtn.href = `${clipBaseUrl}/fcpxml`;
+      els.exportFcpxmlBtn.setAttribute('aria-disabled', 'false');
+      els.exportFcpxmlBtn.classList.remove('is-disabled');
+    } else {
+      els.exportFcpxmlBtn.href = '#';
+      els.exportFcpxmlBtn.setAttribute('aria-disabled', 'true');
+      els.exportFcpxmlBtn.classList.add('is-disabled');
+    }
+  }
+
+  if (els.extractCoverBtn) {
+    els.extractCoverBtn.disabled = !hasTarget || state.isExtractingCover;
+  }
+
+  const hasCover = hasTarget && Boolean(clip?.cover_image_path);
+  if (els.coverPreviewCard) {
+    els.coverPreviewCard.classList.toggle('hidden', !hasCover);
+  }
+  if (hasCover) {
+    const coverBaseUrl = `${clipBaseUrl}/cover`;
+    const buster = state.coverCacheBusters.get(clip.clip_id);
+    if (els.coverPreviewImg) {
+      els.coverPreviewImg.src = buster ? `${coverBaseUrl}?v=${buster}` : coverBaseUrl;
+    }
+    if (els.downloadCoverBtn) {
+      els.downloadCoverBtn.href = `${coverBaseUrl}?download=1`;
+    }
+    if (els.coverPreviewPath) {
+      const name = String(clip.cover_image_path || '').split(/[\\/]/).pop() || 'cover.jpg';
+      els.coverPreviewPath.textContent = name;
+    }
+  } else if (els.coverPreviewImg) {
+    els.coverPreviewImg.removeAttribute('src');
+  }
+}
+
+function renderTranslationControls(clip) {
+  const translatedLang = String(clip?.translated_language || '').trim();
+  const isTranslated = Boolean(translatedLang);
+  if (els.translateLangSelect) {
+    if (translatedLang) {
+      const hasOpt = Array.from(els.translateLangSelect.options).some(
+        (opt) => opt.value === translatedLang
+      );
+      if (!hasOpt) {
+        const opt = document.createElement('option');
+        opt.value = translatedLang;
+        opt.textContent = translatedLang;
+        els.translateLangSelect.appendChild(opt);
+      }
+      els.translateLangSelect.value = translatedLang;
+    } else {
+      els.translateLangSelect.value = '';
+    }
+    els.translateLangSelect.disabled = !clip || state.isTranslating;
+  }
+  if (els.revertTranslationBtn) {
+    els.revertTranslationBtn.classList.toggle('hidden', !isTranslated);
+    els.revertTranslationBtn.disabled = !clip || state.isTranslating;
+  }
+  if (els.transcriptModeGroup) {
+    const trimBtns = els.transcriptModeGroup.querySelectorAll(
+      '[data-click-mode="start"], [data-click-mode="end"]'
+    );
+    for (const btn of trimBtns) {
+      btn.disabled = isTranslated;
+      btn.title = isTranslated
+        ? 'Revert translation before trimming source word boundaries'
+        : '';
+    }
+    if (isTranslated && (state.transcriptMode === 'start' || state.transcriptMode === 'end')) {
+      state.transcriptMode = 'seek';
+    }
+  }
 }
 
 function renderInspector(clip) {
   if (!clip) return;
   renderInspectorHeader(clip);
+  renderTranslationControls(clip);
   renderTranscript(clip);
   renderBrandKitGrid();
+  renderAspectRatioControls(clip);
   renderLayoutCards(clip);
+  renderRetentionBackgroundControls(clip);
   renderMusicControls(clip);
   renderSubtitleLinks(clip);
   renderPublishGuard(clip);
@@ -1700,6 +1878,10 @@ function renderInspector(clip) {
   if (els.toggleJumpCuts) els.toggleJumpCuts.checked = clip.jump_cuts_enabled !== false;
   if (els.toggleBroll) els.toggleBroll.checked = clip.broll_enabled !== false;
   if (els.toggleCaptions) els.toggleCaptions.checked = clip.captions_enabled !== false;
+  if (els.togglePunchZoom) els.togglePunchZoom.checked = Boolean(clip.punch_zoom_enabled);
+  if (els.toggleProfanityBleep) {
+    els.toggleProfanityBleep.checked = Boolean(clip.profanity_bleep_enabled);
+  }
 
   if (els.brollCuesSection && els.brollCuesList) {
     const cues = Array.isArray(clip.broll_cues) ? clip.broll_cues : [];
@@ -1851,6 +2033,17 @@ function renderBrandKitGrid() {
   }
 }
 
+function renderAspectRatioControls(clip) {
+  if (!els.aspectRatioGroup || !clip) return;
+  const activeRatio = clip.aspect_ratio || '9:16';
+  const buttons = els.aspectRatioGroup.querySelectorAll('[data-aspect-ratio]');
+  for (const btn of buttons) {
+    const active = btn.dataset.aspectRatio === activeRatio;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+}
+
 function renderLayoutCards(clip) {
   if (!els.layoutModeGroup || !clip) return;
   const activeLayout = clip.layout_mode || 'auto';
@@ -1874,6 +2067,7 @@ function updateTranscriptModeUI() {
 
 function renderTranscript(clip) {
   if (!els.transcriptWords || !clip) return;
+  const isTranslated = Boolean(clip.translated_language);
   const transcriptWords = Array.isArray(state.job?.transcript?.words)
     ? state.job.transcript.words
     : [];
@@ -1881,7 +2075,7 @@ function renderTranscript(clip) {
 
   els.transcriptWords.innerHTML = '';
 
-  if (transcriptWords.length === 0 && fallbackClipWords.length === 0) {
+  if ((isTranslated && fallbackClipWords.length === 0) || (!isTranslated && transcriptWords.length === 0 && fallbackClipWords.length === 0)) {
     const emptyMsg = document.createElement('p');
     emptyMsg.className = 'transcript-empty';
     emptyMsg.textContent = clip.transcript_text || 'No word-level timestamps available for this clip.';
@@ -1891,8 +2085,8 @@ function renderTranscript(clip) {
     return;
   }
 
-  const words = transcriptWords.length > 0 ? transcriptWords : fallbackClipWords;
-  const isGlobalWords = transcriptWords.length > 0;
+  const isGlobalWords = !isTranslated && transcriptWords.length > 0;
+  const words = isGlobalWords ? transcriptWords : fallbackClipWords;
   const { startIdx, endIdx } = isGlobalWords
     ? resolveWordBounds(clip, words)
     : { startIdx: 0, endIdx: words.length - 1 };
@@ -2072,8 +2266,9 @@ function openInlineWordEditor(wordSpan, clip, wordIdx, words) {
     if (finished) return;
     finished = true;
     const nextText = input.value.trim();
+    const isTranslated = Boolean(clip.translated_language);
     if (saveChanges && nextText && nextText !== originalText) {
-      if (state.job?.transcript?.words?.[wordIdx]) {
+      if (!isTranslated && state.job?.transcript?.words?.[wordIdx]) {
         state.job.transcript.words[wordIdx] = {
           ...state.job.transcript.words[wordIdx],
           word: nextText,
@@ -2083,7 +2278,7 @@ function openInlineWordEditor(wordSpan, clip, wordIdx, words) {
         word_index: wordIdx,
         word_text: nextText,
       });
-      if (!patched && state.job?.transcript?.words?.[wordIdx]) {
+      if (!patched && !isTranslated && state.job?.transcript?.words?.[wordIdx]) {
         state.job.transcript.words[wordIdx] = {
           ...state.job.transcript.words[wordIdx],
           word: originalText,
@@ -2322,7 +2517,13 @@ function renderLiveCaptionOverlay() {
 
   // Layout badge + active B-Roll / silence indicators
   if (els.liveLayoutBadge) {
-    const modeNames = { auto: 'AUTO', single: 'SINGLE', split: '2-UP SPLIT', screenshare: 'SCREEN + CAM' };
+    const modeNames = {
+      auto: 'AUTO',
+      single: 'SINGLE',
+      split: '2-UP SPLIT',
+      screenshare: 'SCREEN + CAM',
+      retention_split: 'RETENTION SPLIT',
+    };
     els.liveLayoutBadge.textContent = modeNames[clip.layout_mode || 'auto'] || 'AUTO';
   }
   if (els.liveBrollBadge) {
@@ -2344,6 +2545,9 @@ function renderLiveCaptionOverlay() {
     if (wm) els.liveWatermark.textContent = wm;
   }
 
+  const aspectRatio = clip.aspect_ratio || '9:16';
+  const aspectSpec = getAspectSpec(aspectRatio);
+
   // 2.5s Hook Banner
   const hookRaw =
     document.activeElement === els.clipHookBannerInput
@@ -2358,11 +2562,12 @@ function renderLiveCaptionOverlay() {
     if (showHook) {
       const displayHook = kit.uppercase !== false ? hookText.toUpperCase() : hookText;
       els.liveHookBanner.textContent = displayHook;
+      els.liveHookBanner.style.top = `${((aspectSpec.hookMarginV / aspectSpec.height) * 100).toFixed(2)}%`;
       els.liveHookBanner.style.backgroundColor = assColorToCssRgba(
         kit.hook_back_color || '&H80000000',
         'rgba(0,0,0,0.72)'
       );
-      const fontSpec = resolveCssFontSpec(kit.font_name);
+      const fontSpec = resolveCssFontSpec(kit.font_name, displayHook);
       els.liveHookBanner.style.fontFamily = fontSpec.family;
     }
   }
@@ -2412,7 +2617,7 @@ function renderLiveCaptionOverlay() {
     }
   }
 
-  const sig = `${clip.clip_id}:${kit.name}:${activeChunkIdx}:${activeWordIdx}:${activeChunk.words.map((w) => w.word).join('|')}:${(clip.emphasis_words || []).join(',')}`;
+  const sig = `${clip.clip_id}:${aspectRatio}:${clip.translated_language || ''}:${kit.name}:${activeChunkIdx}:${activeWordIdx}:${activeChunk.words.map((w) => w.word).join('|')}:${(clip.emphasis_words || []).join(',')}`;
   if (sig === state.lastOverlaySig) {
     els.liveCaptionBox.classList.remove('hidden');
     return;
@@ -2420,11 +2625,13 @@ function renderLiveCaptionOverlay() {
   state.lastOverlaySig = sig;
 
   const isPillbox = Number(kit.border_style) === 3;
-  const fontSpec = resolveCssFontSpec(kit.font_name);
+  const chunkSample = activeChunk.words.map((w) => w.word).join(' ');
+  const fontSpec = resolveCssFontSpec(kit.font_name, chunkSample);
   const primaryHex = assColorToHex(kit.primary_color || '&H00FFFFFF');
   const highlightHex = assColorToHex(kit.highlight_color || '&H0000FFFF');
   const outlineCss = assColorToCssRgba(kit.outline_color || '&H00000000', '#000000');
-  const marginVPct = clamp((Number(kit.margin_v ?? 420) / 1920) * 100, 5, 55);
+  const defaultMarginV = aspectRatio === '9:16' ? Number(kit.margin_v ?? 420) : aspectSpec.marginV;
+  const marginVPct = clamp((defaultMarginV / aspectSpec.height) * 100, 5, 55);
   const emphasisSet = buildEmphasisSet(clip.emphasis_words);
 
   els.liveCaptionBox.className = `live-caption-box ${isPillbox ? 'is-pillbox' : ''}`.trim();
@@ -2459,6 +2666,13 @@ function renderStage() {
   const working = isClipWorking(clip);
   const dirty = isClipDirty(clip);
   const renderStatus = String(clip.render_status || 'idle').toLowerCase();
+  const aspectRatio = clip.aspect_ratio || '9:16';
+  const aspectSpec = getAspectSpec(aspectRatio);
+  const dimText = `${aspectSpec.width}×${aspectSpec.height}`;
+
+  if (els.phoneStage) {
+    els.phoneStage.dataset.aspectRatio = aspectRatio;
+  }
 
   if (!playable) {
     state.stagePreviewMode = 'live';
@@ -2548,7 +2762,7 @@ function renderStage() {
         els.placeholderTitle.textContent = working
           ? renderStatus === 'queued'
             ? 'Queued for single-pass render'
-            : 'Rendering 9:16 Short'
+            : `Rendering ${aspectRatio} Short`
           : renderStatus === 'failed'
           ? 'Render failed'
           : clip.title || 'Live Stage Preview';
@@ -2579,14 +2793,14 @@ function renderStage() {
   // Spec readout
   if (els.stageRenderMeta) {
     if (playable && !dirty) {
-      const parts = ['1080×1920'];
+      const parts = [dimText];
       if (clip.render_result?.encoder_used) parts.push(clip.render_result.encoder_used);
       if (clip.render_result?.file_size_bytes) parts.push(formatBytes(clip.render_result.file_size_bytes));
       els.stageRenderMeta.textContent = parts.join(' · ');
     } else if (playable && dirty) {
-      els.stageRenderMeta.textContent = `1080×1920 · Modified`;
+      els.stageRenderMeta.textContent = `${dimText} · Modified`;
     } else {
-      els.stageRenderMeta.textContent = `1080×1920 · ${clip.preset || 'spotlight'} · Draft`;
+      els.stageRenderMeta.textContent = `${dimText} · ${clip.preset || 'spotlight'} · Draft`;
     }
   }
 
@@ -2938,6 +3152,158 @@ async function handleMusicUpload(file) {
   }
 }
 
+async function handleBackgroundUpload(file) {
+  if (!file) return;
+  const lowerName = String(file.name || '').toLowerCase();
+  if (!/\.(mp4|mov|mkv|webm|m4v)$/.test(lowerName)) {
+    showToast('Supported video formats: .mp4, .mov, .mkv, .webm, .m4v', 'error');
+    if (els.backgroundFileInput) els.backgroundFileInput.value = '';
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append('file', file);
+
+  if (els.uploadBackgroundBtn) {
+    els.uploadBackgroundBtn.disabled = true;
+    els.uploadBackgroundBtn.textContent = 'Uploading...';
+  }
+  try {
+    const res = await apiJson('/api/backgrounds', {
+      method: 'POST',
+      body: formData,
+    });
+    const uploadedName = res?.filename || res?.background?.filename || '';
+    await fetchBackgrounds();
+    const activeClip = getActiveClip();
+    if (uploadedName && activeClip) {
+      if (els.retentionBgSelect) els.retentionBgSelect.value = uploadedName;
+      await patchClip(activeClip.clip_id, { retention_background: uploadedName });
+    }
+    showToast(uploadedName ? `Uploaded "${uploadedName}"` : 'Background clip uploaded', 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed to upload background clip', 'error');
+  } finally {
+    if (els.uploadBackgroundBtn) {
+      els.uploadBackgroundBtn.disabled = false;
+      els.uploadBackgroundBtn.textContent = '+ Upload Clip';
+    }
+    if (els.backgroundFileInput) els.backgroundFileInput.value = '';
+  }
+}
+
+async function handleTranslateClip(targetLanguage) {
+  const clip = getActiveClip();
+  if (!clip || !state.activeJobId || !targetLanguage) return;
+  if (state.isTranslating) return;
+
+  state.isTranslating = true;
+  renderTranslationControls(clip);
+  setSaveState('Translating...', 'saving');
+  try {
+    const res = await apiJson(
+      `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}/translate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_language: targetLanguage }),
+      }
+    );
+    const updated = res?.clip || res;
+    if (updated && updated.clip_id) {
+      mergeClipIntoJob(updated);
+      state.lastOverlaySig = '';
+      renderClipList();
+      renderInspector(getActiveClip() || updated);
+      renderMiniTimeline(getActiveClip() || updated);
+      renderStage();
+    }
+    setSaveState('Translated', 'saved');
+    showToast(`Translated clip to ${targetLanguage}`, 'success');
+  } catch (err) {
+    setSaveState('Translate failed', 'error');
+    renderTranslationControls(getActiveClip());
+    showToast(err.message || 'Translation failed', 'error');
+  } finally {
+    state.isTranslating = false;
+    renderTranslationControls(getActiveClip());
+  }
+}
+
+async function handleRevertTranslation() {
+  const clip = getActiveClip();
+  if (!clip || !state.activeJobId || state.isTranslating) return;
+
+  state.isTranslating = true;
+  renderTranslationControls(clip);
+  setSaveState('Reverting...', 'saving');
+  try {
+    const res = await apiJson(
+      `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}/translate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revert: true }),
+      }
+    );
+    const updated = res?.clip || res;
+    if (updated && updated.clip_id) {
+      mergeClipIntoJob(updated);
+      state.lastOverlaySig = '';
+      renderClipList();
+      renderInspector(getActiveClip() || updated);
+      renderMiniTimeline(getActiveClip() || updated);
+      renderStage();
+    }
+    setSaveState('Reverted', 'saved');
+    showToast('Restored original clip text', 'success');
+  } catch (err) {
+    setSaveState('Revert failed', 'error');
+    showToast(err.message || 'Failed to revert translation', 'error');
+  } finally {
+    state.isTranslating = false;
+    renderTranslationControls(getActiveClip());
+  }
+}
+
+async function handleExtractCover() {
+  const clip = getActiveClip();
+  if (!clip || !state.activeJobId || state.isExtractingCover) return;
+
+  state.isExtractingCover = true;
+  if (els.extractCoverBtn) {
+    els.extractCoverBtn.disabled = true;
+    els.extractCoverBtn.textContent = 'Extracting...';
+  }
+  try {
+    const res = await apiJson(
+      `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}/cover`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }
+    );
+    const updated = res?.clip;
+    if (updated && updated.clip_id) {
+      mergeClipIntoJob(updated);
+    } else if (res?.cover_image_path) {
+      clip.cover_image_path = res.cover_image_path;
+    }
+    state.coverCacheBusters.set(clip.clip_id, Date.now());
+    renderSubtitleLinks(getActiveClip() || clip);
+    showToast('Extracted viral cover JPG', 'success');
+  } catch (err) {
+    showToast(err.message || 'Cover extraction failed', 'error');
+  } finally {
+    state.isExtractingCover = false;
+    if (els.extractCoverBtn) {
+      els.extractCoverBtn.textContent = 'Extract Cover JPG';
+    }
+    renderSubtitleLinks(getActiveClip());
+  }
+}
+
 async function handleAnalyzeSubmit(e) {
   e.preventDefault();
   const sourceUrl = (els.sourceUrlInput?.value || '').trim();
@@ -3043,6 +3409,8 @@ function openBrandKitModal() {
   if (els.bkBorderStyle) els.bkBorderStyle.value = String(existing.border_style ?? 1);
   if (els.bkMusicVolume) els.bkMusicVolume.value = String(existing.music_volume ?? 0.22);
   if (els.bkWatermarkText) els.bkWatermarkText.value = existing.watermark_text || '';
+  if (els.bkIntroClip) els.bkIntroClip.value = existing.intro_clip || '';
+  if (els.bkOutroClip) els.bkOutroClip.value = existing.outro_clip || '';
   if (els.bkUppercase) els.bkUppercase.checked = existing.uppercase !== false;
   if (els.bkHookEnabled) els.bkHookEnabled.checked = existing.hook_banner_enabled !== false;
 
@@ -3089,6 +3457,8 @@ async function handleBrandKitSubmit(e) {
     hook_back_color: '&H80000000',
     music_volume: clamp(Number(els.bkMusicVolume?.value ?? 0.22), 0, 1),
     watermark_text: (els.bkWatermarkText?.value || '').trim() || null,
+    intro_clip: (els.bkIntroClip?.value || '').trim() || null,
+    outro_clip: (els.bkOutroClip?.value || '').trim() || null,
   };
 
   if (els.saveBrandKitBtn) els.saveBrandKitBtn.disabled = true;
@@ -3349,13 +3719,21 @@ function bindEvents() {
     setActiveTab(tabBtn.dataset.tab);
   });
 
-  // Transcript mode & focus toggle
+  // Transcript mode, translation, & focus toggle
   els.transcriptModeGroup?.addEventListener('click', (e) => {
     const modeBtn = e.target.closest('[data-click-mode]');
-    if (!modeBtn) return;
+    if (!modeBtn || modeBtn.disabled) return;
     state.transcriptMode = modeBtn.dataset.clickMode || 'seek';
     updateTranscriptModeUI();
   });
+
+  els.translateLangSelect?.addEventListener('change', async () => {
+    const targetLanguage = (els.translateLangSelect.value || '').trim();
+    if (!targetLanguage) return;
+    await handleTranslateClip(targetLanguage);
+  });
+
+  els.revertTranslationBtn?.addEventListener('click', handleRevertTranslation);
 
   els.toggleFullTranscriptBtn?.addEventListener('click', () => {
     state.showFullTranscript = !state.showFullTranscript;
@@ -3452,7 +3830,20 @@ function bindEvents() {
     }
   });
 
-  // Reframe layout cards
+  els.extractCoverBtn?.addEventListener('click', handleExtractCover);
+
+  // Aspect ratio pills
+  els.aspectRatioGroup?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-aspect-ratio]');
+    if (!btn) return;
+    const clip = getActiveClip();
+    if (!clip) return;
+    const ratio = btn.dataset.aspectRatio;
+    if (!ratio || (clip.aspect_ratio || '9:16') === ratio) return;
+    await patchClip(clip.clip_id, { aspect_ratio: ratio });
+  });
+
+  // Reframe layout cards & retention background controls
   els.layoutModeGroup?.addEventListener('click', async (e) => {
     const card = e.target.closest('.layout-card');
     if (!card) return;
@@ -3461,6 +3852,21 @@ function bindEvents() {
     const mode = card.dataset.layout;
     if (!mode || clip.layout_mode === mode) return;
     await patchClip(clip.clip_id, { layout_mode: mode });
+  });
+
+  els.uploadBackgroundBtn?.addEventListener('click', () => {
+    els.backgroundFileInput?.click();
+  });
+  els.backgroundFileInput?.addEventListener('change', () => {
+    const file = els.backgroundFileInput.files?.[0] || null;
+    if (file) handleBackgroundUpload(file);
+  });
+  els.retentionBgSelect?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    const nextBg = (els.retentionBgSelect.value || '').trim() || null;
+    if ((clip.retention_background || null) === nextBg) return;
+    await patchClip(clip.clip_id, { retention_background: nextBg });
   });
 
   // Pipeline switches
@@ -3478,6 +3884,16 @@ function bindEvents() {
     const clip = getActiveClip();
     if (!clip) return;
     await patchClip(clip.clip_id, { captions_enabled: els.toggleCaptions.checked });
+  });
+  els.togglePunchZoom?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    await patchClip(clip.clip_id, { punch_zoom_enabled: els.togglePunchZoom.checked });
+  });
+  els.toggleProfanityBleep?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    await patchClip(clip.clip_id, { profanity_bleep_enabled: els.toggleProfanityBleep.checked });
   });
 
   // Background Music controls
@@ -3710,6 +4126,7 @@ function bindEvents() {
       state.safeZoneVisible = !state.safeZoneVisible;
       renderStage();
     } else if (e.key === '[' || e.key === ']') {
+      if (clip.translated_language) return;
       const words = Array.isArray(state.job?.transcript?.words) ? state.job.transcript.words : [];
       if (!words.length) return;
       e.preventDefault();
@@ -3746,7 +4163,7 @@ async function bootstrap() {
   cacheElements();
   bindEvents();
 
-  await Promise.all([fetchBrandKits(), fetchMusicTracks()]);
+  await Promise.all([fetchBrandKits(), fetchMusicTracks(), fetchBackgrounds()]);
 
   try {
     const jobs = await fetchJobs();

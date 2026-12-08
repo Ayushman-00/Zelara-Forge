@@ -317,6 +317,31 @@
                 </div>
 
                 <div class="transcript-tools-right">
+                  <div class="translate-controls">
+                    <label for="translateLangSelect" class="sr-only">Translate clip captions</label>
+                    <select
+                      id="translateLangSelect"
+                      class="studio-select translate-select"
+                      aria-label="Translate clip captions"
+                    >
+                      <option value="">Translate &#9662;</option>
+                      <option value="Hinglish">Hinglish</option>
+                      <option value="English">English</option>
+                      <option value="Hindi">Hindi</option>
+                      <option value="Spanish">Spanish</option>
+                      <option value="French">French</option>
+                      <option value="German">German</option>
+                      <option value="Portuguese">Portuguese</option>
+                    </select>
+                    <button
+                      id="revertTranslationBtn"
+                      type="button"
+                      class="btn btn-secondary btn-xs revert-pill hidden"
+                      title="Restore original clip words, title, and hook banner"
+                    >
+                      Revert Original
+                    </button>
+                  </div>
                   <button id="toggleFullTranscriptBtn" type="button" class="btn btn-secondary btn-xs hidden">
                     Show all words
                   </button>
@@ -351,10 +376,23 @@
               </div>
 
               <div class="editor-section">
-                <div class="section-head">
+                <div class="section-head section-head-wrap">
                   <div>
                     <h3 class="section-title">Reframe Layout</h3>
-                    <p class="section-sub">9:16 active speaker crop or split composition</p>
+                    <p class="section-sub">Aspect ratio, active speaker crop, or split composition</p>
+                  </div>
+                  <div class="aspect-ratio-control">
+                    <span class="aspect-label">Aspect Ratio</span>
+                    <div
+                      id="aspectRatioGroup"
+                      class="segmented-control segmented-xs"
+                      role="radiogroup"
+                      aria-label="Output Aspect Ratio"
+                    >
+                      <button type="button" data-aspect-ratio="9:16" class="seg-btn is-active" role="radio" aria-checked="true">9:16</button>
+                      <button type="button" data-aspect-ratio="1:1" class="seg-btn" role="radio" aria-checked="false">1:1</button>
+                      <button type="button" data-aspect-ratio="4:5" class="seg-btn" role="radio" aria-checked="false">4:5</button>
+                    </div>
                   </div>
                 </div>
                 <div id="layoutModeGroup" class="layout-grid" role="radiogroup" aria-label="Reframe Layout Mode">
@@ -394,6 +432,42 @@
                     </svg>
                     <span class="layout-label">Screen + Cam</span>
                   </button>
+
+                  <button type="button" data-layout="retention_split" class="layout-card" role="radio" aria-checked="false">
+                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
+                      <line x1="2" y1="30" x2="34" y2="30" stroke="currentColor" stroke-width="1.3" />
+                      <circle cx="18" cy="14" r="4" stroke="currentColor" stroke-width="1.2" />
+                      <path d="M11 25c1.3-3.5 12.7-3.5 14 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                      <path d="M7 44c3-5 6-5 9 0s6 5 9 0 3-3 4-1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                      <path d="M9 50h18" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 2" stroke-linecap="round" />
+                    </svg>
+                    <span class="layout-label">Retention Split</span>
+                  </button>
+                </div>
+
+                <div id="retentionBgPanel" class="retention-bg-panel hidden">
+                  <div class="retention-bg-row">
+                    <label for="retentionBgSelect" class="music-row-label">Background Clip</label>
+                    <div class="retention-bg-controls">
+                      <select
+                        id="retentionBgSelect"
+                        class="studio-select"
+                        aria-label="Retention split looping background clip"
+                      >
+                        <option value="">None (choose from backgrounds/)</option>
+                      </select>
+                      <button id="uploadBackgroundBtn" type="button" class="btn btn-secondary btn-xs">
+                        + Upload Clip
+                      </button>
+                      <input
+                        id="backgroundFileInput"
+                        type="file"
+                        accept=".mp4,.mov,.mkv,.webm,.m4v"
+                        class="hidden"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -411,11 +485,11 @@
                 <div class="section-head">
                   <h3 class="section-title">Pipeline Effects</h3>
                 </div>
-                <div class="switch-list">
+                <div class="switch-grid">
                   <label class="switch-row">
                     <div>
                       <span class="switch-title">Jump-Cuts</span>
-                      <span class="switch-sub">Automatically remove dead-air silences and fillers</span>
+                      <span class="switch-sub">Remove dead-air silences</span>
                     </div>
                     <input id="toggleJumpCuts" type="checkbox" class="studio-switch" />
                   </label>
@@ -423,7 +497,7 @@
                   <label class="switch-row">
                     <div>
                       <span class="switch-title">Pixabay B-Roll</span>
-                      <span class="switch-sub">Overlay matched B-roll clips on visual cues</span>
+                      <span class="switch-sub">Overlay matched stock cues</span>
                     </div>
                     <input id="toggleBroll" type="checkbox" class="studio-switch" />
                   </label>
@@ -431,9 +505,25 @@
                   <label class="switch-row">
                     <div>
                       <span class="switch-title">Burn Captions</span>
-                      <span class="switch-sub">Burn ASS word-pop captions into final MP4</span>
+                      <span class="switch-sub">Burn ASS word-pop text</span>
                     </div>
                     <input id="toggleCaptions" type="checkbox" class="studio-switch" />
+                  </label>
+
+                  <label class="switch-row">
+                    <div>
+                      <span class="switch-title">Punch-In Zooms</span>
+                      <span class="switch-sub">1.07x emphasis interrupts</span>
+                    </div>
+                    <input id="togglePunchZoom" type="checkbox" class="studio-switch" />
+                  </label>
+
+                  <label class="switch-row switch-row-span">
+                    <div>
+                      <span class="switch-title">Profanity Bleep</span>
+                      <span class="switch-sub">Mute flagged words and mix 1kHz tone</span>
+                    </div>
+                    <input id="toggleProfanityBleep" type="checkbox" class="studio-switch" />
                   </label>
                 </div>
               </div>
@@ -540,7 +630,7 @@
                 <div class="section-head">
                   <div>
                     <h3 class="section-title">Multi-Platform Export</h3>
-                    <p class="section-sub">Copy Reels / TikTok / Shorts caption or download synced subtitles</p>
+                    <p class="section-sub">Copy caption, export NLE timeline, extract viral cover JPG, or download synced subtitles</p>
                   </div>
                 </div>
                 <div class="multi-export-actions">
@@ -565,6 +655,36 @@
                   >
                     Download .ASS
                   </a>
+                  <a
+                    id="exportFcpxmlBtn"
+                    href="#"
+                    download
+                    aria-disabled="true"
+                    class="btn btn-secondary btn-sm is-disabled"
+                  >
+                    Export .FCPXML
+                  </a>
+                  <button id="extractCoverBtn" type="button" class="btn btn-secondary btn-sm">
+                    Extract Cover JPG
+                  </button>
+                </div>
+
+                <div id="coverPreviewCard" class="cover-preview-card hidden">
+                  <img id="coverPreviewImg" class="cover-preview-thumb" alt="Extracted clip cover thumbnail" />
+                  <div class="cover-preview-meta">
+                    <span class="cover-preview-title">Viral Cover Thumbnail (.jpg)</span>
+                    <span id="coverPreviewPath" class="mono muted-readout"></span>
+                    <div class="cover-preview-actions">
+                      <a
+                        id="downloadCoverBtn"
+                        href="#"
+                        download
+                        class="btn btn-secondary btn-xs"
+                      >
+                        Download JPG
+                      </a>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -666,10 +786,10 @@
             </div>
           </div>
 
-          <!-- 9:16 Darkroom Frame Container -->
+          <!-- Darkroom Video Frame Container -->
           <div class="stage-viewport-wrap">
             <div class="stage-frame-box">
-              <div id="phoneStage" class="phone-stage">
+              <div id="phoneStage" class="phone-stage" data-aspect-ratio="9:16">
                 <video
                   id="clipVideo"
                   class="stage-video hidden"
@@ -964,6 +1084,16 @@
           <div class="field-group">
             <label for="bkWatermarkText" class="field-label">Watermark Handle (optional)</label>
             <input id="bkWatermarkText" type="text" placeholder="@mychannel" class="studio-input" />
+          </div>
+
+          <div class="field-group">
+            <label for="bkIntroClip" class="field-label">Intro Clip Path (optional)</label>
+            <input id="bkIntroClip" type="text" placeholder="assets/intro.mp4" class="studio-input" />
+          </div>
+
+          <div class="field-group">
+            <label for="bkOutroClip" class="field-label">Outro Clip Path (optional)</label>
+            <input id="bkOutroClip" type="text" placeholder="assets/outro.mp4" class="studio-input" />
           </div>
         </div>
 

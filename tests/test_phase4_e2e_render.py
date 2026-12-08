@@ -39,8 +39,10 @@ import src.renderer as renderer_module
 from src.ass_builder import load_brand_preset, resolve_font_config
 from src.config import AppSettings, BRollConfig, HighlightConfig, load_settings
 from src.contracts import (
+    BrandKit,
     BRollCue,
     ClipCandidate,
+    KeepInterval,
     LayoutKeyframe,
     LayoutPlan,
     RenderRequest,
@@ -738,3 +740,252 @@ class TestArchitectureGuardrailStaticChecks:
             "h264_videotoolbox",
         )
         assert SOFTWARE_ENCODER == "libx264"
+
+
+def _measure_mean_volume_db(media_path: Path, start_sec: float, end_sec: float) -> float:
+    ffmpeg = resolve_ffmpeg_binary()
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-i",
+            str(media_path),
+            "-af",
+            f"atrim=start={start_sec:.3f}:end={end_sec:.3f},asetpts=PTS-STARTPTS,volumedetect",
+            "-f",
+            "null",
+            "-",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=True,
+    )
+    match = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", proc.stderr)
+    assert match is not None, f"volumedetect output missing mean_volume: {proc.stderr}"
+    return float(match.group(1))
+
+
+class TestV22CreatorSuperSuiteE2E:
+    """Real FFmpeg E2E tests for multi-aspect, Devanagari, retention_split, punch-zoom, bleep."""
+
+    def test_retention_split_4_5_short_loop_hindi_punch_zoom_and_intro_outro(
+        self, tmp_path: Path
+    ) -> None:
+        ffmpeg = resolve_ffmpeg_binary()
+        bg_dir = tmp_path / "backgrounds"
+        bg_dir.mkdir()
+
+        src_mp4 = tmp_path / "main_src.mp4"
+        bg_mp4 = bg_dir / "gameplay.mp4"
+        intro_mp4 = tmp_path / "intro_silent.mp4"
+        outro_mp4 = tmp_path / "outro_mono.mp4"
+        out_mp4 = tmp_path / "out_4_5.mp4"
+
+        # Main 3.2s 1280x720 30fps A/V source
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=1280x720:rate=30:duration=3.2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3.2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "96k", str(src_mp4),
+            ],
+            stdin=subprocess.DEVNULL, check=True, timeout=30,
+        )
+        # Shorter 0.7s @ 24fps background clip WITH audio (must loop cleanly and strip audio)
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=720x1280:rate=24:duration=0.7",
+                "-f", "lavfi", "-i", "sine=frequency=180:sample_rate=44100:duration=0.7",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k", str(bg_mp4),
+            ],
+            stdin=subprocess.DEVNULL, check=True, timeout=30,
+        )
+        # Silent 1.0s 1920x1080 24fps intro (no audio stream)
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=1920x1080:rate=24:duration=1.0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                str(intro_mp4),
+            ],
+            stdin=subprocess.DEVNULL, check=True, timeout=30,
+        )
+        # 0.8s 640x480 60fps 22050Hz mono outro
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=navy:s=640x480:rate=60:duration=0.8",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=22050:duration=0.8",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k", str(outro_mp4),
+            ],
+            stdin=subprocess.DEVNULL, check=True, timeout=30,
+        )
+
+        words = [
+            WordToken(word="यह", start=0.2, end=0.6),
+            WordToken(word="वीडियो", start=0.65, end=1.2),
+            WordToken(word="कमाल", start=1.25, end=1.8),
+            WordToken(word="है।", start=1.85, end=2.3),
+        ]
+        clip = ClipCandidate(
+            clip_id="v22-ret-4-5",
+            start=0.0,
+            end=2.5,
+            hook_banner="WATCH NOW",
+            emphasis_words=["कमाल"],
+            words=words,
+            aspect_ratio="4:5",
+            retention_background="gameplay.mp4",
+            punch_zoom_enabled=True,
+        )
+        plan = LayoutPlan(
+            clip_id="v22-ret-4-5",
+            source_width=1280,
+            source_height=720,
+            target_width=1080,
+            target_height=1350,
+            aspect_ratio="4:5",
+            mode="retention_split",
+            layout_mode="retention_split",
+            retention_background="gameplay.mp4",
+            keyframes=[
+                LayoutKeyframe(timestamp=0.2, center_x=0.30, mode="retention_split"),
+                LayoutKeyframe(timestamp=1.5, center_x=0.70, mode="retention_split"),
+            ],
+        )
+        kit = load_brand_preset("spotlight").model_copy(
+            update={"intro_clip": str(intro_mp4), "outro_clip": str(outro_mp4)}
+        )
+        settings = AppSettings(paths={"backgrounds": bg_dir})
+        encoder = probe_h264_encoder(render_config=settings.render, settings=settings)
+
+        req = RenderRequest(
+            job_id="job-v22-ret",
+            source_path=str(src_mp4),
+            clip=clip,
+            words=words,
+            keep_intervals=[KeepInterval(start=0.0, end=2.5)],
+            layout_plan=plan,
+            brand_kit=kit,
+            output_path=str(out_mp4),
+            fps=30,
+            aspect_ratio="4:5",
+            retention_background="gameplay.mp4",
+            punch_zoom_enabled=True,
+        )
+
+        res = render_clip(req, settings=settings, encoder=encoder, work_dir=tmp_path / "work")
+        assert out_mp4.is_file() and res.file_size_bytes > 5000
+
+        probe = _ffprobe_streams(out_mp4)
+        v_streams = [s for s in probe["streams"] if s["codec_type"] == "video"]
+        a_streams = [s for s in probe["streams"] if s["codec_type"] == "audio"]
+        assert len(v_streams) == 1 and len(a_streams) == 1
+        assert int(v_streams[0]["width"]) == 1080
+        assert int(v_streams[0]["height"]) == 1350
+        assert v_streams[0]["codec_name"] == "h264"
+        assert a_streams[0]["codec_name"] == "aac"
+        assert int(a_streams[0]["sample_rate"]) == 48000
+        assert int(a_streams[0]["channels"]) == 2
+
+        v_dur = float(v_streams[0]["duration"])
+        a_dur = float(a_streams[0]["duration"])
+        fmt_dur = float(probe["format"]["duration"])
+        assert abs(v_dur - a_dur) < 0.050
+        # 1.0s intro + 2.5s main + 0.8s outro = 4.3s
+        assert abs(fmt_dur - 4.3) < 0.30
+
+        # ASS stayed anchored to main clip duration (2.5s), 4:5 safe zone, Devanagari font
+        assert res.captions_path is not None
+        ass_text = Path(res.captions_path).read_text(encoding="utf-8")
+        assert "PlayResX: 1080" in ass_text
+        assert "PlayResY: 1350" in ass_text
+        wordpop_style = _parse_style_map(ass_text, "WordPop")
+        hook_style = _parse_style_map(ass_text, "HookBanner")
+        assert wordpop_style["MarginV"] == "180"
+        assert hook_style["MarginV"] == "110"
+        assert wordpop_style["Fontname"] != "Montserrat-Black"
+        for line in ass_text.splitlines():
+            if line.startswith("Dialogue:"):
+                fields = line.split(",", 9)
+                start_sec = _parse_ass_timestamp(fields[1])
+                end_sec = _parse_ass_timestamp(fields[2])
+                assert 0.0 <= start_sec <= end_sec <= 2.55
+
+    def test_aspect_1_1_and_profanity_bleep_audio_levels_e2e(self, tmp_path: Path) -> None:
+        ffmpeg = resolve_ffmpeg_binary()
+        src_mp4 = tmp_path / "profanity_src.mp4"
+        out_mp4 = tmp_path / "out_1_1_bleep.mp4"
+
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=1280x720:rate=30:duration=3.5",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3.5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", str(src_mp4),
+            ],
+            stdin=subprocess.DEVNULL, check=True, timeout=30,
+        )
+
+        words = [
+            WordToken(word="Classic", start=0.2, end=0.9),
+            WordToken(word="fuck!", start=1.1, end=1.8),
+            WordToken(word="class", start=2.1, end=3.0),
+        ]
+        clip = ClipCandidate(
+            clip_id="v22-1-1-bleep",
+            start=0.0,
+            end=3.2,
+            hook_banner="CLEAN AUDIO TEST",
+            words=words,
+            aspect_ratio="1:1",
+            profanity_bleep_enabled=True,
+            punch_zoom_enabled=True,
+        )
+        settings = load_settings()
+        encoder = probe_h264_encoder(render_config=settings.render, settings=settings)
+        req = RenderRequest(
+            job_id="job-v22-bleep",
+            source_path=str(src_mp4),
+            clip=clip,
+            words=words,
+            keep_intervals=[KeepInterval(start=0.0, end=3.2)],
+            brand_kit=BrandKit(),
+            output_path=str(out_mp4),
+            fps=30,
+            aspect_ratio="1:1",
+            profanity_bleep_enabled=True,
+            punch_zoom_enabled=True,
+        )
+
+        res = render_clip(req, settings=settings, encoder=encoder)
+        probe = _ffprobe_streams(out_mp4)
+        v_streams = [s for s in probe["streams"] if s["codec_type"] == "video"]
+        a_streams = [s for s in probe["streams"] if s["codec_type"] == "audio"]
+        assert int(v_streams[0]["width"]) == 1080
+        assert int(v_streams[0]["height"]) == 1080
+        v_dur = float(v_streams[0]["duration"])
+        a_dur = float(a_streams[0]["duration"])
+        assert abs(v_dur - a_dur) < 0.050
+
+        ass_text = Path(res.captions_path or "").read_text(encoding="utf-8")
+        assert "PlayResX: 1080" in ass_text
+        assert "PlayResY: 1080" in ass_text
+        assert _parse_style_map(ass_text, "WordPop")["MarginV"] == "120"
+
+        # Benign words ("Classic", "class") keep full loudness; profanity ("fuck!") is bleeped
+        db_classic = _measure_mean_volume_db(out_mp4, 0.30, 0.80)
+        db_bleep = _measure_mean_volume_db(out_mp4, 1.25, 1.65)
+        db_class = _measure_mean_volume_db(out_mp4, 2.25, 2.85)
+        assert db_classic > -26.0
+        assert db_class > -26.0
+        assert -46.0 < db_bleep < db_classic - 6.0

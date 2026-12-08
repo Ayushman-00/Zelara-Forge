@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.config import AppSettings, RenderConfig, TrackingConfig
 from src.contracts import (
+    AspectRatio,
     LayoutClassifierMode,
     LayoutKeyframe,
     LayoutPlan,
@@ -28,6 +29,7 @@ from src.contracts import (
 from src.ffmpeg_utils import (
     center_x_to_crop_x,
     clamp_crop_x,
+    compute_scaled_height,
     compute_scaled_width,
     compute_vertical_crop_width,
     ensure_even,
@@ -51,6 +53,18 @@ DEFAULT_PIP_MAX_AREA = 0.06
 DEFAULT_PIP_MAX_WIDTH = 0.25
 DEFAULT_PIP_CORNER_X_MARGIN = 0.28
 DEFAULT_PIP_CORNER_Y_MARGIN = 0.32
+DEFAULT_MOTION_ENERGY_THRESHOLD = 0.003
+
+ASPECT_RATIO_DIMENSIONS: dict[AspectRatio, tuple[int, int]] = {
+    "9:16": (1080, 1920),
+    "1:1": (1080, 1080),
+    "4:5": (1080, 1350),
+}
+ASPECT_RATIO_FACTORS: dict[AspectRatio, tuple[int, int]] = {
+    "9:16": (9, 16),
+    "1:1": (1, 1),
+    "4:5": (4, 5),
+}
 
 _HYSTERESIS_EPS_SEC = 1e-6
 _SWITCH_VARIANCE_RATIO = 1.15
@@ -755,19 +769,93 @@ def build_screenshare_pip_metadata(
     )
 
 
+def resolve_aspect_dimensions(
+    aspect_ratio: AspectRatio = "9:16",
+    *,
+    render_config: RenderConfig | None = None,
+) -> tuple[int, int]:
+    """Resolve target ``(width, height)`` for ``aspect_ratio`` (or custom 9:16 RenderConfig)."""
+    if aspect_ratio not in ASPECT_RATIO_DIMENSIONS:
+        supported = ", ".join(sorted(ASPECT_RATIO_DIMENSIONS))
+        raise ValueError(f"Unsupported aspect_ratio {aspect_ratio!r}; expected one of: {supported}")
+    if aspect_ratio == "9:16" and render_config is not None:
+        return (
+            ensure_even(render_config.target_width, minimum=2),
+            ensure_even(render_config.target_height, minimum=2),
+        )
+    return ASPECT_RATIO_DIMENSIONS[aspect_ratio]
+
+
+def compute_retention_split_dimensions(
+    target_width: int,
+    target_height: int,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return strictly even ``((W, top_h), (W, bot_h))`` dimensions for ``retention_split``."""
+    w = ensure_even(target_width, minimum=2)
+    h = ensure_even(target_height, minimum=4)
+    top_h = max(2, (h // 2) & ~1)
+    bot_h = max(2, h - top_h)
+    return (w, top_h), (w, bot_h)
+
+
+def _compute_frame_crop_geometry(
+    source_width: int,
+    source_height: int,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[int, int, int, int, bool]:
+    """Compute ``(scaled_w, scaled_h, crop_w, crop_h, scale_by_height)`` for a framing box."""
+    candidate_scaled_w = compute_scaled_width(source_width, source_height, frame_height)
+    if candidate_scaled_w >= frame_width:
+        return candidate_scaled_w, frame_height, frame_width, frame_height, True
+
+    candidate_scaled_h = max(
+        frame_height,
+        compute_scaled_height(source_width, source_height, frame_width),
+    )
+    return frame_width, candidate_scaled_h, frame_width, frame_height, False
+
+
 def _legacy_mode_for_classifier(
     layout_mode: LayoutClassifierMode,
     *,
     has_faces: bool,
-) -> Literal["single", "split", "wide", "center"]:
-    """Map 4-mode classifier labels onto legacy LayoutKeyframe/LayoutPlan mode literals."""
-    if not has_faces:
+    has_motion: bool = False,
+) -> Literal["single", "split", "wide", "center", "retention_split"]:
+    """Map classifier labels onto LayoutKeyframe/LayoutPlan mode literals."""
+    if layout_mode == "retention_split":
+        return "retention_split"
+    if not has_faces and not has_motion:
         return "center"
     if layout_mode == "split_vertical_2speaker":
         return "split"
     if layout_mode == "screenshare_pip":
         return "wide"
     return "single"
+
+
+def _normalize_forced_layout_mode(
+    layout_mode: str | None,
+) -> LayoutClassifierMode | None:
+    """Normalize optional user/UI layout_mode string to a classifier mode or None for auto."""
+    if layout_mode is None:
+        return None
+    cleaned = str(layout_mode).strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    mapping: dict[str, LayoutClassifierMode] = {
+        "single": "single_crop",
+        "single_crop": "single_crop",
+        "active_speaker_cut": "active_speaker_cut",
+        "split": "split_vertical_2speaker",
+        "split_vertical_2speaker": "split_vertical_2speaker",
+        "screenshare": "screenshare_pip",
+        "screenshare_pip": "screenshare_pip",
+        "retention_split": "retention_split",
+    }
+    if cleaned not in mapping:
+        raise ValueError(f"Unsupported layout_mode {layout_mode!r}")
+    return mapping[cleaned]
 
 
 def _resolve_shots_and_frames(
@@ -823,6 +911,10 @@ def build_layout_plan(
     tracking_config: TrackingConfig | None = None,
     render_config: RenderConfig | None = None,
     settings: AppSettings | None = None,
+    aspect_ratio: AspectRatio = "9:16",
+    layout_mode: str | None = None,
+    retention_background: str | None = None,
+    motion_energy_threshold: float = DEFAULT_MOTION_ENERGY_THRESHOLD,
     hysteresis_sec: float = DEFAULT_HYSTERESIS_SEC,
     deadzone: float = DEFAULT_DEADZONE_NORM,
     jaw_window_sec: float = DEFAULT_JAW_WINDOW_SEC,
@@ -833,12 +925,23 @@ def build_layout_plan(
     t_cfg = tracking_config or (settings.tracking if settings is not None else TrackingConfig())
     r_cfg = render_config or (settings.render if settings is not None else RenderConfig())
 
-    scaled_width = compute_scaled_width(
+    target_width, target_height = resolve_aspect_dimensions(
+        aspect_ratio,
+        render_config=r_cfg,
+    )
+    forced_layout = _normalize_forced_layout_mode(layout_mode)
+
+    if forced_layout == "retention_split":
+        (frame_w, frame_h), _ = compute_retention_split_dimensions(target_width, target_height)
+    else:
+        frame_w, frame_h = target_width, target_height
+
+    scaled_width, _, crop_width, _, _ = _compute_frame_crop_geometry(
         vision_result.source_width,
         vision_result.source_height,
-        r_cfg.target_height,
+        frame_w,
+        frame_h,
     )
-    crop_width = compute_vertical_crop_width(r_cfg.target_height)
 
     shot_pairs = _resolve_shots_and_frames(
         vision_result,
@@ -849,7 +952,7 @@ def build_layout_plan(
     all_keyframes: list[LayoutKeyframe] = []
     segments: list[ShotLayoutSegment] = []
     mode_durations: dict[LayoutClassifierMode, float] = {}
-    legacy_modes_seen: set[Literal["single", "split", "wide", "center"]] = set()
+    legacy_modes_seen: set[Literal["single", "split", "wide", "center", "retention_split"]] = set()
     first_split_meta: SplitScreenMetadata | None = None
     first_pip_meta: ScreensharePiPMetadata | None = None
 
@@ -860,59 +963,94 @@ def build_layout_plan(
             hysteresis_sec=hysteresis_sec,
             jaw_window_sec=jaw_window_sec,
         )
-        layout_mode = classify_shot_layout(
-            analysis,
-            split_screen_threshold=t_cfg.split_screen_threshold,
-        )
+        if forced_layout is not None:
+            shot_layout_mode = forced_layout
+        else:
+            shot_layout_mode = classify_shot_layout(
+                analysis,
+                split_screen_threshold=t_cfg.split_screen_threshold,
+            )
 
         split_meta: SplitScreenMetadata | None = None
         pip_meta: ScreensharePiPMetadata | None = None
         regions: list[LayoutRegion] = []
         filter_complex = ""
 
-        if layout_mode == "split_vertical_2speaker":
+        if shot_layout_mode == "split_vertical_2speaker" and analysis.speaker_count >= 2:
             split_meta = build_split_screen_metadata(
                 analysis,
                 source_width=vision_result.source_width,
                 source_height=vision_result.source_height,
-                target_width=r_cfg.target_width,
-                target_height=r_cfg.target_height,
+                target_width=target_width,
+                target_height=target_height,
             )
             regions = [split_meta.top_region, split_meta.bottom_region]
             filter_complex = split_meta.filter_complex
             if first_split_meta is None:
                 first_split_meta = split_meta
-        elif layout_mode == "screenshare_pip":
+        elif shot_layout_mode == "screenshare_pip" and analysis.speaker_count >= 1:
             pip_meta = build_screenshare_pip_metadata(
                 analysis,
                 source_width=vision_result.source_width,
                 source_height=vision_result.source_height,
-                target_width=r_cfg.target_width,
-                target_height=r_cfg.target_height,
+                target_width=target_width,
+                target_height=target_height,
             )
             regions = [pip_meta.background_region, pip_meta.face_region]
             filter_complex = pip_meta.filter_complex
             if first_pip_meta is None:
                 first_pip_meta = pip_meta
+        elif shot_layout_mode == "retention_split":
+            (top_w, top_h), _ = compute_retention_split_dimensions(target_width, target_height)
+            med_cx = (
+                analysis.speaker_median_x[analysis.speaker_ids[0]]
+                if analysis.speaker_ids
+                else 0.5
+            )
+            med_cy = (
+                analysis.speaker_median_y[analysis.speaker_ids[0]]
+                if analysis.speaker_ids
+                else 0.5
+            )
+            regions = [
+                _build_centered_source_crop(
+                    role="primary",
+                    speaker_id=analysis.speaker_ids[0] if analysis.speaker_ids else None,
+                    center_x=med_cx,
+                    center_y=med_cy,
+                    source_width=vision_result.source_width,
+                    source_height=vision_result.source_height,
+                    dst_x=0,
+                    dst_y=0,
+                    dst_w=top_w,
+                    dst_h=top_h,
+                )
+            ]
 
+        has_motion = analysis.speaker_count <= 0 and any(
+            frame.motion_energy > motion_energy_threshold for frame in shot_frames
+        )
         legacy_mode = _legacy_mode_for_classifier(
-            layout_mode,
+            shot_layout_mode,
             has_faces=analysis.speaker_count > 0,
+            has_motion=has_motion,
         )
         legacy_modes_seen.add(legacy_mode)
-        mode_durations[layout_mode] = mode_durations.get(layout_mode, 0.0) + max(
+        mode_durations[shot_layout_mode] = mode_durations.get(shot_layout_mode, 0.0) + max(
             shot.duration, 1e-3
         )
 
         shot_keyframes = _build_shot_keyframes(
             shot=shot,
             analysis=analysis,
-            layout_mode=layout_mode,
+            shot_frames=shot_frames,
+            layout_mode=shot_layout_mode,
             legacy_mode=legacy_mode,
             alpha=t_cfg.smoothing_alpha,
             deadzone=deadzone,
             scaled_width=scaled_width,
             crop_width=crop_width,
+            motion_energy_threshold=motion_energy_threshold,
         )
         all_keyframes.extend(shot_keyframes)
 
@@ -921,7 +1059,7 @@ def build_layout_plan(
                 start=shot.start,
                 end=shot.end,
                 shot_index=shot.shot_index,
-                layout_mode=layout_mode,
+                layout_mode=shot_layout_mode,
                 speaker_count=analysis.speaker_count,
                 active_speaker_ids=analysis.speaker_ids,
                 regions=regions,
@@ -933,28 +1071,40 @@ def build_layout_plan(
 
     if not all_keyframes:
         fallback_ts = 0.0 if start_sec is None else max(0.0, float(start_sec))
+        fallback_layout: LayoutClassifierMode = (
+            "retention_split" if forced_layout == "retention_split" else "single_crop"
+        )
+        fallback_kf_mode: Literal["center", "retention_split"] = (
+            "retention_split" if forced_layout == "retention_split" else "center"
+        )
         all_keyframes.append(
             LayoutKeyframe(
                 timestamp=fallback_ts,
                 center_x=0.5,
                 center_y=0.5,
-                mode="center",
+                mode=fallback_kf_mode,
                 crop_x=center_x_to_crop_x(0.5, scaled_width, crop_width),
                 confidence=0.0,
                 shot_index=0,
-                layout_mode="single_crop",
+                layout_mode=fallback_layout,
             )
         )
 
     all_keyframes.sort(key=lambda kf: kf.timestamp)
 
     dominant_layout_mode: LayoutClassifierMode = (
-        max(mode_durations.items(), key=lambda item: item[1])[0]
-        if mode_durations
-        else "single_crop"
+        forced_layout
+        if forced_layout is not None
+        else (
+            max(mode_durations.items(), key=lambda item: item[1])[0]
+            if mode_durations
+            else "single_crop"
+        )
     )
-    overall_mode: Literal["single", "split", "wide", "center", "auto"]
-    if len(legacy_modes_seen) == 1:
+    overall_mode: Literal["single", "split", "wide", "center", "auto", "retention_split"]
+    if forced_layout == "retention_split":
+        overall_mode = "retention_split"
+    elif len(legacy_modes_seen) == 1:
         overall_mode = next(iter(legacy_modes_seen))
     else:
         overall_mode = "auto"
@@ -963,11 +1113,13 @@ def build_layout_plan(
         clip_id=clip_id,
         source_width=vision_result.source_width,
         source_height=vision_result.source_height,
-        target_width=r_cfg.target_width,
-        target_height=r_cfg.target_height,
+        target_width=target_width,
+        target_height=target_height,
+        aspect_ratio=aspect_ratio,
         mode=overall_mode,
         keyframes=all_keyframes,
         layout_mode=dominant_layout_mode,
+        retention_background=retention_background,
         scaled_width=scaled_width,
         crop_width=crop_width,
         segments=segments,
@@ -980,22 +1132,59 @@ def _build_shot_keyframes(
     *,
     shot: ShotInterval,
     analysis: ShotSpeakerAnalysis,
+    shot_frames: Sequence[FrameObservation] = (),
     layout_mode: LayoutClassifierMode,
-    legacy_mode: Literal["single", "split", "wide", "center"],
+    legacy_mode: Literal["single", "split", "wide", "center", "retention_split"],
     alpha: float,
     deadzone: float,
     scaled_width: int,
     crop_width: int,
+    motion_energy_threshold: float = DEFAULT_MOTION_ENERGY_THRESHOLD,
 ) -> list[LayoutKeyframe]:
-    """Convert shot speaker decisions into smoothed ``LayoutKeyframe`` items."""
-    if analysis.speaker_count <= 0 or not analysis.decisions:
+    """Convert shot speaker decisions or non-face motion into smoothed ``LayoutKeyframe`` items."""
+    if analysis.speaker_count <= 0:
+        sorted_frames = sorted(shot_frames, key=lambda f: (f.timestamp, f.frame_index))
+        has_motion = any(f.motion_energy > motion_energy_threshold for f in sorted_frames)
+        if has_motion and sorted_frames:
+            keyframes: list[LayoutKeyframe] = []
+            ema_x: float | None = None
+            motion_mode: Literal["single", "retention_split"] = (
+                "retention_split" if layout_mode == "retention_split" else "single"
+            )
+            for frame in sorted_frames:
+                if frame.motion_energy > motion_energy_threshold:
+                    raw_x = frame.motion_x
+                elif ema_x is None:
+                    raw_x = 0.5
+                else:
+                    raw_x = ema_x
+                ema_x = apply_deadzone_ema(raw_x, ema_x, alpha=alpha, deadzone=deadzone)
+                crop_x = center_x_to_crop_x(ema_x, scaled_width, crop_width)
+                keyframes.append(
+                    LayoutKeyframe(
+                        timestamp=frame.timestamp,
+                        center_x=ema_x,
+                        center_y=0.5,
+                        mode=motion_mode,
+                        crop_x=crop_x,
+                        confidence=_clamp01(frame.motion_energy),
+                        shot_index=shot.shot_index,
+                        speaker_id=None,
+                        layout_mode=layout_mode,
+                    )
+                )
+            return keyframes
+
         centered_x = center_x_to_crop_x(0.5, scaled_width, crop_width)
+        fallback_mode: Literal["center", "retention_split"] = (
+            "retention_split" if layout_mode == "retention_split" else "center"
+        )
         return [
             LayoutKeyframe(
                 timestamp=shot.start,
                 center_x=0.5,
                 center_y=0.5,
-                mode="center",
+                mode=fallback_mode,
                 crop_x=centered_x,
                 confidence=0.0,
                 shot_index=shot.shot_index,
@@ -1004,8 +1193,24 @@ def _build_shot_keyframes(
             )
         ]
 
-    keyframes: list[LayoutKeyframe] = []
-    ema_x: float | None = None
+    if not analysis.decisions:
+        centered_x = center_x_to_crop_x(0.5, scaled_width, crop_width)
+        return [
+            LayoutKeyframe(
+                timestamp=shot.start,
+                center_x=0.5,
+                center_y=0.5,
+                mode=legacy_mode,
+                crop_x=centered_x,
+                confidence=0.0,
+                shot_index=shot.shot_index,
+                speaker_id=None,
+                layout_mode=layout_mode,
+            )
+        ]
+
+    keyframes = []
+    ema_x = None
     ema_y: float | None = None
     prev_speaker_id: int | None = None
 
@@ -1064,6 +1269,27 @@ def _resolve_mapped_timestamp(
     )
 
 
+def _resolve_plan_crop_bounds(layout_plan: LayoutPlan) -> tuple[int, int]:
+    """Return ``(scaled_width, crop_width)`` matching ``layout_plan`` aspect & layout mode."""
+    if layout_plan.layout_mode == "retention_split" or layout_plan.mode == "retention_split":
+        (frame_w, frame_h), _ = compute_retention_split_dimensions(
+            layout_plan.target_width,
+            layout_plan.target_height,
+        )
+    else:
+        frame_w, frame_h = layout_plan.target_width, layout_plan.target_height
+
+    computed_scaled_w, _, computed_crop_w, _, _ = _compute_frame_crop_geometry(
+        layout_plan.source_width,
+        layout_plan.source_height,
+        frame_w,
+        frame_h,
+    )
+    scaled_width = layout_plan.scaled_width or computed_scaled_w
+    crop_width = layout_plan.crop_width or computed_crop_w
+    return scaled_width, crop_width
+
+
 def serialize_sendcmd(
     layout_plan: LayoutPlan,
     *,
@@ -1073,15 +1299,10 @@ def serialize_sendcmd(
 ) -> str:
     """Serialize ``LayoutPlan`` into an FFmpeg ``sendcmd`` script updating only ``x``.
 
-    Keeps crop dimensions constant at ``w=ih*9/16:h=ih`` and clamps ``x`` to
-    ``[0, scaled_width - crop_width]`` matching ``scale=-2:<target_height>``.
+    Keeps crop dimensions constant and clamps ``x`` to
+    ``[0, scaled_width - crop_width]`` across ``9:16``, ``1:1``, ``4:5``, and ``retention_split``.
     """
-    scaled_width = layout_plan.scaled_width or compute_scaled_width(
-        layout_plan.source_width,
-        layout_plan.source_height,
-        layout_plan.target_height,
-    )
-    crop_width = layout_plan.crop_width or compute_vertical_crop_width(layout_plan.target_height)
+    scaled_width, crop_width = _resolve_plan_crop_bounds(layout_plan)
 
     sorted_kfs = sorted(layout_plan.keyframes, key=lambda kf: kf.timestamp)
     lines: list[str] = []
@@ -1139,17 +1360,81 @@ def write_sendcmd_script(
 def build_crop_filter_chain(
     sendcmd_path: Path | str,
     *,
-    target_height: int = 1920,
+    target_height: int | None = None,
+    target_width: int | None = None,
+    aspect_ratio: AspectRatio = "9:16",
+    source_width: int | None = None,
+    source_height: int | None = None,
     input_label: str = "0:v",
     output_label: str = "vcrop",
     filter_name: str = "crop@cam",
 ) -> str:
-    """Build single-pass ``scale=-2:<target_height>,sendcmd=f=...,crop@cam=w=ih*9/16:h=ih``."""
+    """Build single-pass constant-dimension crop filter chain driven by ``sendcmd``."""
     escaped_path = escape_ffmpeg_filter_path(sendcmd_path)
+
+    if target_width is None and target_height is None:
+        target_width, target_height = resolve_aspect_dimensions(aspect_ratio)
+
+    if target_width is None:
+        assert target_height is not None
+        if aspect_ratio == "9:16":
+            return (
+                f"[{input_label}]scale=-2:{target_height}:flags=lanczos,"
+                f"sendcmd=f={escaped_path},"
+                f"{filter_name}=w=ih*9/16:h=ih:x=0:y=0[{output_label}]"
+            )
+        num, den = ASPECT_RATIO_FACTORS[aspect_ratio]
+        crop_w = compute_vertical_crop_width(target_height, aspect_num=num, aspect_den=den)
+        crop_w = ensure_even(crop_w, minimum=2)
+        if source_width is not None and source_height is not None:
+            _, _, _, _, scale_by_height = _compute_frame_crop_geometry(
+                source_width, source_height, crop_w, target_height
+            )
+            if not scale_by_height:
+                return (
+                    f"[{input_label}]scale={crop_w}:-2:flags=lanczos,"
+                    f"sendcmd=f={escaped_path},"
+                    f"{filter_name}=w={crop_w}:h={target_height}:x=0:"
+                    f"y=(ih-{target_height})/2[{output_label}]"
+                )
+        w_expr = "ih" if num == den else f"ih*{num}/{den}"
+        return (
+            f"[{input_label}]scale=-2:{target_height}:flags=lanczos,"
+            f"sendcmd=f={escaped_path},"
+            f"{filter_name}=w={w_expr}:h=ih:x=0:y=0[{output_label}]"
+        )
+
+    resolved_h = (
+        target_height
+        if target_height is not None
+        else resolve_aspect_dimensions(aspect_ratio)[1]
+    )
+    frame_w = ensure_even(target_width, minimum=2)
+    frame_h = ensure_even(resolved_h, minimum=2)
+
+    if source_width is not None and source_height is not None:
+        _, _, _, _, scale_by_height = _compute_frame_crop_geometry(
+            source_width, source_height, frame_w, frame_h
+        )
+        if not scale_by_height:
+            return (
+                f"[{input_label}]scale={frame_w}:-2:flags=lanczos,"
+                f"sendcmd=f={escaped_path},"
+                f"{filter_name}=w={frame_w}:h={frame_h}:x=0:"
+                f"y=(ih-{frame_h})/2[{output_label}]"
+            )
+
+    if aspect_ratio == "9:16" and frame_w == 1080 and frame_h == 1920:
+        return (
+            f"[{input_label}]scale=-2:{frame_h}:flags=lanczos,"
+            f"sendcmd=f={escaped_path},"
+            f"{filter_name}=w=ih*9/16:h=ih:x=0:y=0[{output_label}]"
+        )
+
     return (
-        f"[{input_label}]scale=-2:{target_height}:flags=lanczos,"
+        f"[{input_label}]scale=-2:{frame_h}:flags=lanczos,"
         f"sendcmd=f={escaped_path},"
-        f"{filter_name}=w=ih*9/16:h=ih:x=0:y=0[{output_label}]"
+        f"{filter_name}=w={frame_w}:h={frame_h}:x=0:y=0[{output_label}]"
     )
 
 
@@ -1159,8 +1444,42 @@ def build_layout_filter_complex(
     sendcmd_path: Path | str | None = None,
     input_label: str = "0:v",
     output_label: str = "vout",
+    bg_input_label: str | None = None,
+    duration_sec: float | None = None,
 ) -> str:
     """Return an FFmpeg ``filter_complex`` snippet honoring ``layout_plan`` mode & metadata."""
+    if layout_plan.layout_mode == "retention_split" or layout_plan.mode == "retention_split":
+        if sendcmd_path is None:
+            raise ValueError("sendcmd_path is required for retention_split plans.")
+        (top_w, top_h), (bot_w, bot_h) = compute_retention_split_dimensions(
+            layout_plan.target_width,
+            layout_plan.target_height,
+        )
+        top_out = "vtop" if bg_input_label else output_label
+        top_chain = build_crop_filter_chain(
+            sendcmd_path,
+            target_width=top_w,
+            target_height=top_h,
+            aspect_ratio=layout_plan.aspect_ratio,
+            source_width=layout_plan.source_width,
+            source_height=layout_plan.source_height,
+            input_label=input_label,
+            output_label=top_out,
+        )
+        if not bg_input_label:
+            return top_chain
+        trim_prefix = (
+            f"trim=duration={duration_sec:.6f},setpts=PTS-STARTPTS,"
+            if duration_sec is not None and duration_sec > 0.0
+            else ""
+        )
+        bot_chain = (
+            f"[{bg_input_label}]{trim_prefix}"
+            f"scale={bot_w}:{bot_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={bot_w}:{bot_h},setsar=1[vbot]"
+        )
+        return f"{top_chain};{bot_chain};[vtop][vbot]vstack=inputs=2:shortest=1[{output_label}]"
+
     if layout_plan.layout_mode == "split_vertical_2speaker" and layout_plan.split_metadata:
         meta = layout_plan.split_metadata
         top = meta.top_region
@@ -1194,18 +1513,25 @@ def build_layout_filter_complex(
         raise ValueError("sendcmd_path is required for single_crop/active_speaker_cut plans.")
     return build_crop_filter_chain(
         sendcmd_path,
+        target_width=layout_plan.target_width,
         target_height=layout_plan.target_height,
+        aspect_ratio=layout_plan.aspect_ratio,
+        source_width=layout_plan.source_width,
+        source_height=layout_plan.source_height,
         input_label=input_label,
         output_label=output_label,
     )
 
 
 __all__ = [
+    "ASPECT_RATIO_DIMENSIONS",
+    "ASPECT_RATIO_FACTORS",
     "ActiveSpeakerDecision",
     "DEFAULT_ACTIVITY_VAR_THRESHOLD",
     "DEFAULT_DEADZONE_NORM",
     "DEFAULT_HYSTERESIS_SEC",
     "DEFAULT_JAW_WINDOW_SEC",
+    "DEFAULT_MOTION_ENERGY_THRESHOLD",
     "DEFAULT_PIP_CORNER_X_MARGIN",
     "DEFAULT_PIP_CORNER_Y_MARGIN",
     "DEFAULT_PIP_MAX_AREA",
@@ -1223,8 +1549,10 @@ __all__ = [
     "build_screenshare_pip_metadata",
     "build_split_screen_metadata",
     "classify_shot_layout",
+    "compute_retention_split_dimensions",
     "compute_rolling_jaw_variance",
     "detect_active_speakers_in_shot",
+    "resolve_aspect_dimensions",
     "serialize_sendcmd",
     "write_sendcmd_script",
 ]

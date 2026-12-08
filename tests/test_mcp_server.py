@@ -39,6 +39,9 @@ _EXPECTED_TOOLS = {
     "zelara_update_clip",
     "zelara_render_clips",
     "zelara_export_subtitles",
+    "zelara_export_fcpxml",
+    "zelara_translate_clip",
+    "zelara_extract_cover",
     "zelara_schedule_youtube",
 }
 
@@ -69,6 +72,7 @@ def _make_settings(tmp_path: Path) -> AppSettings:
         final=tmp_path / "output" / "final",
         logs=tmp_path / "output" / "logs",
         music=tmp_path / "music",
+        backgrounds=tmp_path / "backgrounds",
         credentials=tmp_path / "credentials",
         fonts=PROJECT_ROOT / "assets" / "fonts",
     )
@@ -90,6 +94,7 @@ def _write_test_config_yaml(tmp_path: Path) -> Path:
                 f"  final: {json.dumps(str(tmp_path / 'output' / 'final'))}",
                 f"  logs: {json.dumps(str(tmp_path / 'output' / 'logs'))}",
                 f"  music: {json.dumps(str(tmp_path / 'music'))}",
+                f"  backgrounds: {json.dumps(str(tmp_path / 'backgrounds'))}",
                 f"  credentials: {json.dumps(str(tmp_path / 'credentials'))}",
                 f"  fonts: {json.dumps(str(PROJECT_ROOT / 'assets' / 'fonts'))}",
                 "broll:",
@@ -424,10 +429,17 @@ def test_logging_routed_strictly_to_stderr(capsys: pytest.CaptureFixture[str]) -
 
 
 def test_mcp_tools_unit_end_to_end_and_error_paths(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from src.cover_extractor import CoverExtractionResult
+
     cfg = _make_settings(tmp_path)
     music_dir = cfg.resolve_path(cfg.paths.music)
     music_dir.mkdir(parents=True, exist_ok=True)
     (music_dir / "lofi.mp3").write_bytes(b"fake-mp3-bytes")
+    bg_dir = cfg.resolve_path(cfg.paths.backgrounds)
+    bg_dir.mkdir(parents=True, exist_ok=True)
+    (bg_dir / "parkour.mp4").write_bytes(b"fake-bg-bytes")
 
     manager = JobManager(cfg)
     try:
@@ -492,10 +504,14 @@ def test_mcp_tools_unit_end_to_end_and_error_paths(tmp_path: Path) -> None:
                         "start_word_idx": 1,
                         "end_word_idx": 3,
                         "preset": "neon",
-                        "layout_mode": "split",
+                        "aspect_ratio": "4:5",
+                        "layout_mode": "retention_split",
+                        "retention_background": "parkour.mp4",
                         "hook_banner": "TRIMMED HOOK",
                         "jump_cuts_enabled": False,
                         "broll_enabled": False,
+                        "punch_zoom_enabled": True,
+                        "profanity_bleep_enabled": True,
                         "music_file": "lofi.mp3",
                         "music_volume": 0.35,
                     },
@@ -506,21 +522,32 @@ def test_mcp_tools_unit_end_to_end_and_error_paths(tmp_path: Path) -> None:
             assert updated_clip["end_word_idx"] == 3
             assert updated_clip["transcript_text"] == "changes everything right"
             assert updated_clip["preset"] == "neon"
-            assert updated_clip["layout_mode"] == "split"
+            assert updated_clip["aspect_ratio"] == "4:5"
+            assert updated_clip["layout_mode"] == "retention_split"
+            assert updated_clip["retention_background"] == "parkour.mp4"
             assert updated_clip["hook_banner"] == "TRIMMED HOOK"
             assert updated_clip["jump_cuts_enabled"] is False
             assert updated_clip["broll_enabled"] is False
+            assert updated_clip["punch_zoom_enabled"] is True
+            assert updated_clip["profanity_bleep_enabled"] is True
             assert updated_clip["music_file"] == "lofi.mp3"
             assert updated_clip["music_volume"] == pytest.approx(0.35)
 
-            # Clearing music_file with "" works without touching music_volume
+            # Clearing music_file / retention_background with "" works cleanly
             cleared = _decode_call_tool_result(
                 await server.call_tool(
                     "zelara_update_clip",
-                    {"job_id": job_id, "clip_id": "clip-01", "music_file": ""},
+                    {
+                        "job_id": job_id,
+                        "clip_id": "clip-01",
+                        "music_file": "",
+                        "retention_background": "",
+                        "layout_mode": "split",
+                    },
                 )
             )
             assert cleared["clip"]["music_file"] is None
+            assert cleared["clip"]["retention_background"] is None
 
             # Render selected clip via JobManager + pipeline.render_selected
             captured_render: dict[str, Any] = {}
@@ -594,6 +621,96 @@ def test_mcp_tools_unit_end_to_end_and_error_paths(tmp_path: Path) -> None:
             assert Path(ass_data["subtitle_path"]).is_file()
             assert "[V4+ Styles]" in ass_data["content"]
             assert "TRIMMED HOOK" in ass_data["content"]
+
+            # Export .fcpxml timeline matching 4:5 (1080x1350)
+            fcpxml_data = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_export_fcpxml",
+                    {"job_id": job_id, "clip_id": "clip-01"},
+                )
+            )
+            assert Path(fcpxml_data["fcpxml_path"]).is_file()
+            xml_root = ET.fromstring(fcpxml_data["content"])
+            assert xml_root.tag == "fcpxml"
+            fmt_node = xml_root.find("./resources/format")
+            assert fmt_node is not None
+            assert fmt_node.attrib["width"] == "1080"
+            assert fmt_node.attrib["height"] == "1350"
+
+            # Translate clip via mocked LLM provider and revert cleanly
+            class _FakeMcpTranslator:
+                provider_name = "groq"
+                model_name = "openai/gpt-oss-120b"
+
+                def generate_structured(
+                    self,
+                    *,
+                    system_prompt: str,
+                    user_prompt: str,
+                    response_model: type[Any],
+                    **_: Any,
+                ) -> Any:
+                    payload = {
+                        "title": "Hinglish Short Title",
+                        "hook_banner": "HINGLISH HOOK",
+                        "phrases": [
+                            {"phrase_index": 0, "translated_text": "abhi sab kuch badal raha"}
+                        ],
+                    }
+                    return response_model.model_validate(payload)
+
+            with patch("src.translator.get_llm_provider", return_value=_FakeMcpTranslator()):
+                trans_data = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_translate_clip",
+                        {
+                            "job_id": job_id,
+                            "clip_id": "clip-01",
+                            "target_language": "Hinglish",
+                        },
+                    )
+                )
+            assert trans_data["translated_language"] == "Hinglish"
+            assert trans_data["clip"]["title"] == "Hinglish Short Title"
+            assert trans_data["clip"]["needs_rerender"] is True
+
+            rev_data = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_translate_clip",
+                    {"job_id": job_id, "clip_id": "clip-01", "revert": True},
+                )
+            )
+            assert rev_data["translated_language"] is None
+            assert rev_data["clip"]["title"] == "Top Viral Clip"
+
+            # Extract cover .jpg via mocked extractor and persist cover_image_path
+            mock_cover_path = Path(rendered_item["output_path"]).with_suffix(".cover.jpg")
+            mock_cover_path.write_bytes(b"\xff\xd8\xffmock-cover-jpg")
+            fake_cover_res = CoverExtractionResult(
+                output_path=str(mock_cover_path),
+                timestamp=1.2,
+                width=1080,
+                height=1350,
+                file_size_bytes=mock_cover_path.stat().st_size,
+                score=0.92,
+                has_face=True,
+                hook_text_applied="TRIMMED HOOK",
+            )
+            with patch("src.web.jobs.extract_cover_frame", return_value=fake_cover_res):
+                cover_data = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_extract_cover",
+                        {
+                            "job_id": job_id,
+                            "clip_id": "clip-01",
+                            "include_hook_banner": True,
+                        },
+                    )
+                )
+            assert cover_data["cover_image_path"] == str(mock_cover_path)
+            assert cover_data["score"] == pytest.approx(0.92)
+            assert cover_data["has_face"] is True
+            assert cover_data["clip"]["cover_url"] == f"/api/jobs/{job_id}/clips/clip-01/cover"
 
             # Schedule YouTube upload rejects non-private privacy with publish_at
             with pytest.raises(Exception, match="privacy='private'"):
@@ -727,8 +844,20 @@ def test_real_cli_mcp_subprocess_initialize_list_and_seeded_calls(tmp_path: Path
         assert "changes everything" in sub_payload["content"]
         assert "right" in sub_payload["content"]
 
-        err_resp = client.request(
+        fcpxml_resp = client.request(
             7,
+            "tools/call",
+            {
+                "name": "zelara_export_fcpxml",
+                "arguments": {"job_id": "job-subproc", "clip_id": "clip-01"},
+            },
+        )
+        fcpxml_payload = _decode_jsonrpc_tool_payload(fcpxml_resp)
+        assert Path(fcpxml_payload["fcpxml_path"]).is_file()
+        assert "<fcpxml version=\"1.10\">" in fcpxml_payload["content"]
+
+        err_resp = client.request(
+            8,
             "tools/call",
             {"name": "zelara_get_job", "arguments": {"job_id": "missing-job-404"}},
         )
@@ -851,12 +980,57 @@ def _fake_render_selected(
     ]
 
 
+from src.cover_extractor import CoverExtractionResult
+
 mock_uploader = MagicMock()
 mock_uploader.upload.return_value = {{"id": "yt_subproc_123"}}
+
+
+class _SubprocTranslator:
+    provider_name = "groq"
+    model_name = "openai/gpt-oss-120b"
+
+    def generate_structured(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[Any],
+        **_: Any,
+    ) -> Any:
+        payload = {{
+            "title": "Spanish Short",
+            "hook_banner": "HOLA ZELARA FORGE",
+            "phrases": [{{"phrase_index": 0, "translated_text": "Hola mundo Zelara Forge."}}],
+        }}
+        return response_model.model_validate(payload)
+
+
+def _fake_extract_cover(video_path: Path, output_path: Path | None = None, **_: Any) -> Any:
+    cov = (
+        Path(output_path)
+        if output_path is not None
+        else Path(video_path).with_suffix(".cover.jpg")
+    )
+    cov.parent.mkdir(parents=True, exist_ok=True)
+    cov.write_bytes(b"\\xff\\xd8\\xffsubproc-cover")
+    return CoverExtractionResult(
+        output_path=str(cov),
+        timestamp=0.5,
+        width=1080,
+        height=1080,
+        file_size_bytes=cov.stat().st_size,
+        score=0.95,
+        has_face=True,
+        hook_text_applied="HOLA ZELARA FORGE",
+    )
+
 
 with (
     patch.object(pipeline_mod, "analyze", side_effect=_fake_analyze),
     patch.object(pipeline_mod, "render_selected", side_effect=_fake_render_selected),
+    patch("src.translator.get_llm_provider", return_value=_SubprocTranslator()),
+    patch("src.web.jobs.extract_cover_frame", side_effect=_fake_extract_cover),
     patch("src.uploader.get_uploader", return_value=mock_uploader),
 ):
     raise SystemExit(cli.main(["mcp", "--config", {json.dumps(str(cfg_path))}]))
@@ -915,8 +1089,40 @@ with (
         assert Path(render_payload["rendered_clips"][0]["output_path"]).is_file()
         assert render_payload["rendered_clips"][0]["encoder_used"] == "h264_nvenc"
 
-        yt_resp = client.request(
+        trans_resp = client.request(
             4,
+            "tools/call",
+            {
+                "name": "zelara_translate_clip",
+                "arguments": {
+                    "job_id": job_id,
+                    "clip_id": "clip-01",
+                    "target_language": "Spanish",
+                },
+            },
+        )
+        trans_payload = _decode_jsonrpc_tool_payload(trans_resp)
+        assert trans_payload["translated_language"] == "Spanish"
+        assert trans_payload["clip"]["title"] == "Spanish Short"
+
+        cover_resp = client.request(
+            5,
+            "tools/call",
+            {
+                "name": "zelara_extract_cover",
+                "arguments": {
+                    "job_id": job_id,
+                    "clip_id": "clip-01",
+                    "include_hook_banner": True,
+                },
+            },
+        )
+        cover_payload = _decode_jsonrpc_tool_payload(cover_resp)
+        assert Path(cover_payload["cover_image_path"]).is_file()
+        assert cover_payload["score"] == pytest.approx(0.95)
+
+        yt_resp = client.request(
+            6,
             "tools/call",
             {
                 "name": "zelara_schedule_youtube",

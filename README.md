@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-22c55e.svg)](LICENSE)
 [![Groq Free Tier](https://img.shields.io/badge/AI-100%25%20Free%20Groq%20Default-f59e0b)](config/config.yaml)
 
-Zelara Forge is an independent open-source project by [Ayushman-00](LICENSE) that turns long-form YouTube videos or local recordings into vertical `1080×1920` clips via an **audio-first, zero-fallback** AI pipeline and **single-pass hardware-accelerated FFmpeg**—paired with the **Zelara Forge Web Studio** NLE and a headless batch CLI.
+Zelara Forge is an independent open-source project by [Ayushman-00](LICENSE) that turns long-form YouTube videos or local recordings into multi-aspect (`9:16`, `1:1`, `4:5`) clips via an **audio-first, zero-fallback** AI pipeline and **single-pass hardware-accelerated FFmpeg**—paired with the **Zelara Forge Web Studio** NLE, headless batch CLI, and a 10-tool stdio MCP server.
 
 ![Zelara Forge Studio — 3-Pane NLE Workspace](docs/images/studio-workspace.png)
 
@@ -24,12 +24,12 @@ Every stage follows a single deterministic path with shared **source-clip timest
    - **Transcription**: Groq `whisper-large-v3-turbo` (`verbose_json`, `word` + `segment` timestamps).
    - **Highlight Scoring**: Free Groq `openai/gpt-oss-120b` (`reasoning_effort="low"`, strict `json_schema` with `additionalProperties: false`, 8,000 TPM sliding-window rate limiter). Curates 20–75s self-contained story arcs across 4 dimensions (`Hook`, `Flow`, `Emotion`, `Shareability`, 0–25 each) blended with YouTube Most-Replayed heatmaps and 16 kHz vocal energy peaks.
    - **Zero Fallback Chains**: Errors fail loudly rather than silently switching models or providers.
-3. **Low-CPU Face & Active-Speaker Tracking (`src/vision_probe.py`, `src/reframer.py`)**
-   - Decodes a `320px @ 2.5 FPS` FFmpeg raw RGB pipe into MediaPipe Face Landmarker (`assets/models/face_landmarker.task`)—zero 1080p Python frame decoding.
-   - Classifies shots into `single_crop`, `active_speaker_cut`, `split_vertical_2speaker`, or `screenshare_pip` and emits FFmpeg `sendcmd` pan/cut keyframes.
-4. **Single-Pass FFmpeg Render (`src/renderer.py`, `src/ass_builder.py`, `src/hw_encoder.py`, `src/timeline.py`)**
-   - `TimelineMapper` deterministically converts source-clip timestamps (captions, `sendcmd` coordinates, B-roll cues) into post-jump-cut output time.
-   - Collapses jump-cuts (`trim`/`atrim` + `concat`), dynamic framing, optional Pixabay B-roll overlays, `.ass` 2–4 word scale-pop captions (`PlayRes 1080x1920`, `MarginV=420`) + 2.5s Hook Banner (`MarginV=220`), broadcast voice mastering, and `sidechaincompress` music ducking into **one `-filter_complex_script` pass**.
+3. **Low-CPU Face, Speaker & Motion Tracking (`src/vision_probe.py`, `src/reframer.py`)**
+   - Decodes a `320px @ 2.5 FPS` FFmpeg raw RGB pipe into MediaPipe Face Landmarker (`assets/models/face_landmarker.task`) plus pure-NumPy RGB frame-diff motion-centroid telemetry for non-face footage—zero 1080p Python frame decoding.
+   - Classifies shots into `single_crop`, `active_speaker_cut`, `split_vertical_2speaker`, `screenshare_pip`, or `retention_split` across `9:16` (`1080×1920`), `1:1` (`1080×1080`), and `4:5` (`1080×1350`), emitting clamped FFmpeg `sendcmd` pan/cut keyframes.
+4. **Single-Pass FFmpeg Render & NLE Exports (`src/renderer.py`, `src/ass_builder.py`, `src/hw_encoder.py`, `src/timeline.py`, `src/fcpxml_export.py`, `src/cover_extractor.py`)**
+   - `TimelineMapper` deterministically converts source-clip timestamps (captions, `sendcmd` coordinates, punch zooms, profanity bleeps, B-roll cues, `.fcpxml` markers) into post-jump-cut output time.
+   - Collapses jump-cuts (`trim`/`atrim` + `concat`), dynamic framing or looping `retention_split` background stacking, `1.07x` emphasis punch-in zooms, optional Pixabay B-roll overlays, multi-aspect `.ass` word-pop captions + 2.5s Hook Banner (with Devanagari/non-Latin font fallback), broadcast voice mastering, exact-token `1 kHz` profanity bleeping, `sidechaincompress` music ducking, and optional Brand Kit intro/outro stitching into **one `-filter_complex_script` pass**.
    - Auto-probes hardware H.264 encoders via 1-frame null-mux test (`h264_nvenc` -> `h264_qsv` -> `h264_amf` -> `h264_videotoolbox` -> `libx264 -preset veryfast -crf 21 -threads 4`) and caps software filter threads (`render.filter_threads: 2`) when GPU encoding is active.
 
 ---
@@ -38,10 +38,10 @@ Every stage follows a single deterministic path with shared **source-clip timest
 
 Launch the FastAPI + SSE studio (`python cli.py serve`) for an obsidian 3-pane NLE workspace (`src/web/`):
 
-- **Word-Level Transcript Editor**: Flow-prose word timing, double-click inline typo corrections, `[`/`]` playhead trim shortcuts, and `Seek` / `Set Start` / `Set End` / `Highlight Word` modes.
-- **Visual Style & Layout**: Live Brand Kit swatches (`spotlight`, `pillbox`, `minimal`, `neon`, plus custom Brand Kit CRUD), visual 9:16 reframe cards (`Auto`, `Single`, `2-Up Split`, `Screen + Cam`), 2.5s Hook Banner editor, jump-cut/B-roll/caption toggles, and per-clip Background Music selector, track upload, and `0%–50%` volume control.
-- **Live 9:16 Darkroom Stage**: Synchronized video playback with live HTML Hook Banner + word-pop caption preview, platform safe-zone overlay, and **Live Draft** mode keeping the existing video visible underneath live caption edits whenever a re-render is pending.
-- **Publish & Multi-Platform Export**: One-click **Copy Caption + Hashtags**, jump-cut-remapped **Download .SRT** and **Download .ASS** subtitle exports, plus YouTube Data API v3 upload and scheduled publishing.
+- **Word-Level Transcript & 1-Click Translation**: Flow-prose word timing, double-click inline typo corrections, `[`/`]` playhead trim shortcuts, `Seek` / `Set Start` / `Set End` / `Highlight Word` modes, and 1-click **Translate ▾** (`English`, `Hinglish`, `Hindi`, `Spanish`, `French`, `German`, `Portuguese`) with instant **Revert Original**.
+- **Visual Style, Multi-Aspect & Pipeline Controls**: Live Brand Kit swatches (`spotlight`, `pillbox`, `minimal`, `neon`, plus custom Brand Kit CRUD with optional `intro_clip` / `outro_clip`), **Aspect Ratio** pills (`9:16`, `1:1`, `4:5`), 5 wireframe reframe cards (`Auto`, `Single`, `2-Up Split`, `Screen + Cam`, `Retention Split` with `backgrounds/` clip uploader), 2.5s Hook Banner editor, 5 pipeline switches (**Jump-Cuts**, **Pixabay B-Roll**, **Burn Captions**, **Punch-In Zooms**, **Profanity Bleep**), and per-clip Background Music selector & volume control.
+- **Live Darkroom Stage**: Dynamic `9:16 | 1:1 | 4:5` stage with synchronized video playback, live HTML Hook Banner + word-pop caption preview, platform safe-zone overlay, and **Live Draft** mode keeping the existing video visible underneath live edits whenever a re-render is pending.
+- **Publish, NLE Export & Cover Extractor**: One-click **Copy Caption + Hashtags**, jump-cut-remapped **Download .SRT** and **Download .ASS** subtitles, pure-Python **Export .FCPXML** (`v1.10` rational timelines for DaVinci Resolve / Final Cut Pro), MediaPipe + Laplacian sharpness **Extract Cover JPG**, and YouTube Data API v3 upload/scheduling.
 
 | Style, Brand Kits & Music Controls | Live Draft 9:16 Stage & Safe-Zone Preview |
 | :---: | :---: |
@@ -149,9 +149,10 @@ Highlight curation defaults to 100% free Groq `openai/gpt-oss-120b`. To bring yo
 - **Browser Cookies (Age-Gated / Member Videos)**: Set `ingest.cookies_from_browser` (`chrome`, `edge`, `firefox`, `brave`) or `ingest.cookies_file` (`credentials/cookies.txt`) in `config/config.yaml`, or select a browser in the Web Studio **YouTube Cookies** dropdown when submitting a URL.
 - **YouTube Data API v3 Upload & Scheduling**: Place your Google Cloud OAuth 2.0 Desktop Client JSON at `credentials/client_secret.json`. First upload completes local OAuth consent and caches `credentials/token.json`. Scheduled publishing (`--publish-at` / Studio Publish & SEO) requires `privacy_status: "private"`.
 
-### 4. Optional Background Music (`music/`)
+### 4. Optional Background Music (`music/`) & Retention Backgrounds (`backgrounds/`)
 
-Drop `.mp3`, `.wav`, `.m4a`, or `.ogg` tracks into `music/` (or upload tracks directly in Studio `Style & Layout`). Select a track per clip or via `--music` and tune volume (`0%–50%`, default `22%`); FFmpeg automatically ducks music under speech via `sidechaincompress`.
+- **Background Music (`music/`)**: Drop `.mp3`, `.wav`, `.m4a`, or `.ogg` tracks into `music/` (or upload tracks directly in Studio `Style & Layout`). Select a track per clip or via `--music` and tune volume (`0%–50%`, default `22%`); FFmpeg automatically ducks music under speech via `sidechaincompress`.
+- **Retention Split Backgrounds (`backgrounds/`)**: Drop `.mp4`, `.mov`, `.mkv`, `.webm`, or `.m4v` looping gameplay/B-roll clips into `backgrounds/` (or upload in Studio) for `retention_split` vertical stacking.
 
 ---
 
@@ -180,16 +181,19 @@ Run commands with `.venv\Scripts\python.exe cli.py ...` (Windows) or `python cli
 
 Zelara Forge exposes a native stdio **Model Context Protocol (MCP)** server (`src/mcp_server.py`) so AI coding agents (Google Antigravity, Claude Desktop, Cursor) can drive the full audio-first pipeline programmatically. All Python logging routes strictly to `stderr` so `stdout` stays pure JSON-RPC 2.0.
 
-### Exposed MCP Tools
+### Exposed MCP Tools (10)
 
 | Tool | Purpose |
 | --- | --- |
 | `zelara_analyze(source, custom_prompt=None, cookies_from_browser=None)` | Ingest 16 kHz audio, transcribe via Groq, and return `job_id` plus ranked clips (virality scores, hook rationales, durations, word indices). |
 | `zelara_list_jobs()` | List all persisted and active Zelara Forge jobs newest-first. |
 | `zelara_get_job(job_id)` | Return full clip states and `word_index`-annotated transcripts for a job. |
-| `zelara_update_clip(job_id, clip_id, start_word_idx=None, end_word_idx=None, preset=None, layout_mode=None, hook_banner=None, jump_cuts_enabled=None, broll_enabled=None, music_file=None, music_volume=None)` | Update word trim boundaries, Brand Kit preset, layout mode, hook banner, jump-cut/B-roll toggles, and background music via `JobManager`. |
-| `zelara_render_clips(job_id, clip_ids)` | Trigger single-pass FFmpeg rendering for selected clips and return `.mp4` paths, durations, encoder used, and file sizes. |
+| `zelara_update_clip(job_id, clip_id, start_word_idx=None, end_word_idx=None, preset=None, aspect_ratio=None, layout_mode=None, retention_background=None, hook_banner=None, jump_cuts_enabled=None, broll_enabled=None, punch_zoom_enabled=None, profanity_bleep_enabled=None, music_file=None, music_volume=None)` | Update word trim boundaries, Brand Kit preset, aspect ratio (`9:16`, `1:1`, `4:5`), layout mode, retention background, hook banner, jump-cut/B-roll/punch-zoom/profanity-bleep toggles, and background music via `JobManager`. |
+| `zelara_render_clips(job_id, clip_ids)` | Trigger single-pass FFmpeg rendering for selected clips and return `.mp4` paths, durations, encoder used, file sizes, and auto-extracted cover paths. |
 | `zelara_export_subtitles(job_id, clip_id, fmt="srt")` | Export jump-cut-remapped `.srt` or `.ass` subtitles to `output/final/` and return the file path and content. |
+| `zelara_export_fcpxml(job_id, clip_id)` | Export an NLE-ready `.fcpxml` (`v1.10`) timeline with rational frame-quantized timestamps and markers for DaVinci Resolve / Final Cut Pro. |
+| `zelara_translate_clip(job_id, clip_id, target_language=None, revert=False)` | Translate clip transcript, title, and hook banner into any of the 7 supported languages (or set `revert=True` to restore preserved originals). |
+| `zelara_extract_cover(job_id, clip_id, include_hook_banner=True, hook_text=None)` | Score clip frames via MediaPipe expressiveness + NumPy Laplacian sharpness and extract a crisp `.jpg` cover image with optional Hook Banner text. |
 | `zelara_schedule_youtube(job_id, clip_id, publish_at=None, privacy="private")` | Upload a rendered clip to YouTube via OAuth 2.0 with optional ISO-8601 `publish_at` scheduling (requires `privacy="private"`). |
 
 ### Client Configuration (`mcp_config.json`)
@@ -251,6 +255,7 @@ Measured on Windows 11 (`AMD64`, 6 physical / 12 logical CPU cores, 15.31 GB RAM
 │   ├── fonts/                # SIL-OFL caption fonts (with system font fallback)
 │   └── models/               # MediaPipe face_landmarker.task
 ├── music/                    # Local background music tracks (.mp3/.wav/.m4a/.ogg)
+├── backgrounds/              # Looping retention-split background videos (.mp4/.mov/.mkv/.webm)
 ├── credentials/              # Local YouTube OAuth client_secret.json / token.json / cookies
 ├── scripts/
 │   ├── benchmark_30s.py      # 30s 1080p single-pass CPU/RSS/encoder benchmark
@@ -265,18 +270,21 @@ Measured on Windows 11 (`AMD64`, 6 physical / 12 logical CPU cores, 15.31 GB RAM
 │   ├── transcribe.py         # Groq whisper-large-v3-turbo transcription
 │   ├── llm/                  # Groq openai/gpt-oss-120b (default) + optional Gemini BYOK
 │   ├── curator.py            # Story-arc highlight extraction & virality scoring
-│   ├── vision_probe.py       # 320px @ 2.5 FPS FFmpeg pipe + MediaPipe Face Landmarker
-│   ├── reframer.py           # 4-mode auto-framing & FFmpeg sendcmd generator
+│   ├── vision_probe.py       # 320px @ 2.5 FPS FFmpeg pipe + MediaPipe + NumPy motion centroid
+│   ├── reframer.py           # 5-mode multi-aspect framing, motion tracking & sendcmd generator
 │   ├── jumpcut.py            # Silence & filler-word jump-cut detection
 │   ├── timeline.py           # Deterministic source -> post-jump-cut TimelineMapper
-│   ├── ass_builder.py        # 1080x1920 .ass word-pop subtitles, hook banner & SRT export
+│   ├── ass_builder.py        # Multi-aspect .ass word-pop subtitles, Devanagari fallback & SRT export
 │   ├── broll.py              # Optional Pixabay Video API B-roll search & 24h cache
+│   ├── fcpxml_export.py      # Pure-Python FCPXML v1.10 rational timeline exporter
+│   ├── translator.py         # 7-language clip caption translation & revert via strict LLM schema
+│   ├── cover_extractor.py    # MediaPipe + Laplacian sharpness cover .jpg scoring & extraction
 │   ├── hw_encoder.py         # 1-frame null-mux hardware H.264 encoder probe
 │   ├── ffmpeg_utils.py       # Path escaping & FFmpeg binary resolution
 │   ├── renderer.py           # Single-pass FFmpeg -filter_complex_script renderer
 │   ├── pipeline.py           # End-to-end analyze & render_selected orchestration
 │   ├── uploader.py           # YouTube Data API v3 OAuth 2.0 resumable uploader
-│   ├── mcp_server.py         # Stdio MCP server exposing 7 zelara_* agent tools
+│   ├── mcp_server.py         # Stdio MCP server exposing 10 zelara_* agent tools
 │   └── web/                  # FastAPI + SSE backend & Zelara Forge Web Studio frontend
 └── tests/                    # Unit, E2E FFprobe, CLI watch, and Web Studio API tests
 ```

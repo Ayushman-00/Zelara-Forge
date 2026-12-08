@@ -9,6 +9,7 @@ paths:
   music: music
   credentials: credentials
   fonts: assets/fonts
+  backgrounds: backgrounds
 
 ingest:
   audio_sample_rate: 16000

@@ -44,6 +44,7 @@ def _make_settings(tmp_path: Path, *, presets_dir: Path | None = None) -> AppSet
         final=tmp_path / "output" / "final",
         logs=tmp_path / "output" / "logs",
         music=tmp_path / "music",
+        backgrounds=tmp_path / "backgrounds",
         credentials=tmp_path / "credentials",
         fonts=tmp_path / "assets" / "fonts",
     )
@@ -1813,4 +1814,620 @@ def test_analyze_cookies_from_browser_json_multipart_and_persistence(tmp_path: P
         assert client2.get(f"/api/jobs/{jid_json}").json()["cookies_from_browser"] == "chrome"
         assert client2.get(f"/api/jobs/{jid_form}").json()["cookies_from_browser"] == "firefox"
         assert client2.get(f"/api/jobs/{jid_none}").json()["cookies_from_browser"] is None
+
+
+def _generate_test_mp4_bytes(tmp_path: Path, duration_sec: float = 0.8) -> bytes:
+    ffmpeg_bin = resolve_ffmpeg_binary()
+    out_mp4 = tmp_path / "_gen_test_video.mp4"
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size=320x240:rate=15:duration={duration_sec:.2f}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={duration_sec:.2f}",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ffmpeg failed: {proc.stderr}"
+    return out_mp4.read_bytes()
+
+
+def test_v22_clip_fields_aspect_retention_split_persistence_and_render_wiring(
+    tmp_path: Path,
+) -> None:
+    from src.web.jobs import JobRecord
+
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    bg_dir = cfg.resolve_path(cfg.paths.backgrounds)
+    bg_dir.mkdir(parents=True, exist_ok=True)
+    bg_name = "subway_runner (1).mp4"
+    (bg_dir / bg_name).write_bytes(b"fake-bg-mp4-data")
+
+    sample = _sample_analyze_result(tmp_path, job_id="job-v22")
+    rec = JobRecord(
+        job_id=sample.job_id,
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_url=sample.source_url,
+        source_path=sample.source_path,
+        audio_path=sample.audio_path,
+        title=sample.title,
+        duration_sec=sample.duration_sec,
+        transcript=sample.transcript,
+        candidates=sample.candidates,
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / "job-v22.json").write_text(
+        json.dumps(rec.to_disk_dict()), encoding="utf-8"
+    )
+
+    plan = LayoutPlan(
+        clip_id="clip-01",
+        source_width=1920,
+        source_height=1080,
+        target_width=1080,
+        target_height=1350,
+        aspect_ratio="4:5",
+    )
+    req_45 = RenderRequest(
+        job_id="job-v22",
+        clip=sample.candidates[1],
+        layout_plan=plan,
+        brand_kit=BrandKit(),
+        aspect_ratio="4:5",
+    )
+    forced_split = apply_forced_layout_mode(req_45, "retention_split")
+    assert forced_split.layout_plan.mode == "retention_split"
+    assert forced_split.layout_plan.layout_mode == "retention_split"
+    assert forced_split.layout_plan.crop_width == 1080
+    assert forced_split.layout_plan.scaled_width == 1198
+
+    captured_renders: list[dict[str, Any]] = []
+
+    def fake_render_selected(
+        analyze_result: AnalyzeResult,
+        clip_ids: list[str] | None = None,
+        *,
+        settings: AppSettings | None = None,
+        **_: Any,
+    ) -> list[RenderResult]:
+        cid = (clip_ids or ["clip-01"])[0]
+        cand = next(c for c in analyze_result.candidates if c.clip_id == cid)
+        captured_renders.append({"candidate": cand, "settings": settings})
+        out_dir = cfg.resolve_path(cfg.paths.final)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"{analyze_result.job_id}_{cid}.mp4"
+        out_file.write_bytes(b"mp4-v22")
+        cover_file = out_file.with_suffix(".cover.jpg")
+        cover_file.write_bytes(b"\xff\xd8\xffmock-cover")
+        return [
+            RenderResult(
+                job_id=analyze_result.job_id,
+                clip_id=cid,
+                output_path=str(out_file),
+                cover_image_path=str(cover_file),
+                duration_sec=3.0,
+                encoder_used="libx264",
+                file_size_bytes=7,
+            )
+        ]
+
+    def _wait_clip(client: TestClient, status_set: set[str]) -> dict[str, Any]:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            job_json = client.get("/api/jobs/job-v22").json()
+            c = next(x for x in job_json["clips"] if x["clip_id"] == "clip-01")
+            if c["render_status"] in status_set:
+                return c
+            time.sleep(0.02)
+        raise AssertionError(f"Clip did not reach {status_set}")
+
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    with TestClient(app) as client:
+        c1 = next(
+            c
+            for c in client.get("/api/jobs/job-v22").json()["clips"]
+            if c["clip_id"] == "clip-01"
+        )
+        assert c1["aspect_ratio"] == "9:16"
+        assert c1["retention_background"] is None
+        assert c1["punch_zoom_enabled"] is False
+        assert c1["profanity_bleep_enabled"] is False
+        assert c1["translated_language"] is None
+        assert c1["cover_image_path"] is None
+        assert c1["cover_url"] is None
+
+        # Reject invalid aspect ratio, missing/traversal retention backgrounds
+        assert (
+            client.patch(
+                "/api/jobs/job-v22/clips/clip-01", json={"aspect_ratio": "16:9"}
+            ).status_code
+            in (400, 422)
+        )
+        for bad_bg in ("../evil.mp4", "bad\x00.mp4", "bad.exe", "sub/bg.mp4", "sub\\bg.mp4"):
+            assert (
+                client.patch(
+                    "/api/jobs/job-v22/clips/clip-01",
+                    json={"retention_background": bad_bg},
+                ).status_code
+                == 400
+            )
+
+        # Missing retention background on disk fails render loudly without silent fallback
+        assert (
+            client.patch(
+                "/api/jobs/job-v22/clips/clip-01",
+                json={"layout_mode": "retention_split", "retention_background": "missing.mp4"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post("/api/jobs/job-v22/render", json={"clip_ids": ["clip-01"]}).status_code
+            == 202
+        )
+        failed_bg = _wait_clip(client, {"failed"})
+        assert "not found" in (failed_bg["render_error"] or "").lower()
+
+        # Patch all v2.2 settings cleanly
+        r_patch = client.patch(
+            "/api/jobs/job-v22/clips/clip-01",
+            json={
+                "aspect_ratio": "4:5",
+                "layout_mode": "retention_split",
+                "retention_background": bg_name,
+                "punch_zoom_enabled": True,
+                "profanity_bleep_enabled": True,
+            },
+        )
+        assert r_patch.status_code == 200
+        patched = r_patch.json()
+        assert patched["aspect_ratio"] == "4:5"
+        assert patched["layout_mode"] == "retention_split"
+        assert patched["retention_background"] == bg_name
+        assert patched["punch_zoom_enabled"] is True
+        assert patched["profanity_bleep_enabled"] is True
+
+        with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+            assert (
+                client.post("/api/jobs/job-v22/render", json={"clip_ids": ["clip-01"]}).status_code
+                == 202
+            )
+            rendered = _wait_clip(client, {"rendered"})
+
+        assert rendered["needs_rerender"] is False
+        assert rendered["cover_url"] == "/api/jobs/job-v22/clips/clip-01/cover"
+        assert Path(rendered["cover_image_path"]).is_file()
+        assert rendered["render_result"]["cover_image_path"] == rendered["cover_image_path"]
+        assert captured_renders[-1]["settings"].render.target_width == 1080
+        assert captured_renders[-1]["settings"].render.target_height == 1350
+        cand = captured_renders[-1]["candidate"]
+        assert cand.aspect_ratio == "4:5"
+        assert cand.retention_background == str((bg_dir / bg_name).resolve())
+        assert cand.punch_zoom_enabled is True
+        assert cand.profanity_bleep_enabled is True
+
+        # Mutating v2.2 render settings after render marks needs_rerender=True & dirty=True
+        for key, value in (
+            ("aspect_ratio", "1:1"),
+            ("punch_zoom_enabled", False),
+            ("profanity_bleep_enabled", False),
+            ("retention_background", ""),
+        ):
+            r_dirty = client.patch("/api/jobs/job-v22/clips/clip-01", json={key: value})
+            assert r_dirty.status_code == 200
+            assert r_dirty.json()["needs_rerender"] is True
+            assert r_dirty.json()["dirty"] is True
+
+        # BrandKit intro_clip & outro_clip normalization & traversal guard
+        r_bk = client.post(
+            "/api/brand-kits",
+            json={
+                "name": "brand_intro_outro",
+                "intro_clip": "  assets/intro.mp4  ",
+                "outro_clip": "  ",
+            },
+        )
+        assert r_bk.status_code == 200
+        assert r_bk.json()["brand_kit"]["intro_clip"] == "assets/intro.mp4"
+        assert r_bk.json()["brand_kit"]["outro_clip"] is None
+        assert (
+            client.post(
+                "/api/brand-kits",
+                json={"name": "bad_intro", "intro_clip": "../../secret.mp4"},
+            ).status_code
+            == 400
+        )
+
+    # Reload from disk and verify persisted v2.2 clip fields
+    app_reloaded = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    with TestClient(app_reloaded) as client2:
+        c_reloaded = next(
+            c
+            for c in client2.get("/api/jobs/job-v22").json()["clips"]
+            if c["clip_id"] == "clip-01"
+        )
+        assert c_reloaded["aspect_ratio"] == "1:1"
+        assert c_reloaded["retention_background"] is None
+        assert c_reloaded["punch_zoom_enabled"] is False
+        assert c_reloaded["profanity_bleep_enabled"] is False
+        assert c_reloaded["needs_rerender"] is True
+        assert c_reloaded["cover_url"] == "/api/jobs/job-v22/clips/clip-01/cover"
+
+
+def test_backgrounds_list_and_upload_endpoints(tmp_path: Path) -> None:
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+
+    with TestClient(app) as client:
+        assert client.get("/api/backgrounds").json() == {"backgrounds": []}
+
+        mp4_bytes = _generate_test_mp4_bytes(tmp_path, duration_sec=0.8)
+        r_up = client.post(
+            "/api/backgrounds",
+            files={"file": ("../../Parkour Loop (1).mp4", mp4_bytes, "video/mp4")},
+        )
+        assert r_up.status_code == 201
+        bg_info = r_up.json()["background"]
+        assert bg_info["filename"] == "Parkour_Loop_1.mp4"
+        assert bg_info["size_bytes"] == len(mp4_bytes)
+        assert bg_info["duration_sec"] == pytest.approx(0.8, abs=0.3)
+
+        r_up2 = client.post(
+            "/api/backgrounds",
+            files={"file": ("Alpha_Slime.mov", b"fake-mov-data", "video/quicktime")},
+        )
+        assert r_up2.status_code == 201
+
+        listed = client.get("/api/backgrounds").json()["backgrounds"]
+        assert [b["filename"] for b in listed] == ["Alpha_Slime.mov", "Parkour_Loop_1.mp4"]
+
+        for bad_name, content in (
+            ("bad.exe", b"mz"),
+            ("bad.mp3", b"audio"),
+            ("empty.mp4", b""),
+            (".mp4", b"data"),
+            ("..", b"data"),
+            ("evil\x00.mp4", b"data"),
+        ):
+            assert (
+                client.post(
+                    "/api/backgrounds",
+                    files={"file": (bad_name, content, "application/octet-stream")},
+                ).status_code
+                == 400
+            )
+        assert client.post("/api/backgrounds").status_code == 400
+
+
+def test_fcpxml_export_and_translate_clip_endpoints(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from src.web.jobs import ClipRenderResultInfo, ClipUIState, JobRecord
+
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    sample = _sample_analyze_result(tmp_path, job_id="job-v22-exp")
+
+    out_mp4 = cfg.resolve_path(cfg.paths.final) / "job-v22-exp_clip-01.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_mp4.write_bytes(b"rendered-mp4")
+
+    rec = JobRecord(
+        job_id=sample.job_id,
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_url=sample.source_url,
+        source_path=sample.source_path,
+        audio_path=sample.audio_path,
+        title=sample.title,
+        duration_sec=sample.duration_sec,
+        transcript=sample.transcript,
+        candidates=sample.candidates,
+        clip_states={
+            "clip-01": ClipUIState(
+                aspect_ratio="1:1",
+                render_status="rendered",
+                render_progress=100,
+                render_result=ClipRenderResultInfo(
+                    output_path=str(out_mp4),
+                    duration_sec=3.2,
+                    encoder_used="libx264",
+                    file_size_bytes=out_mp4.stat().st_size,
+                    video_url="/api/jobs/job-v22-exp/clips/clip-01/video",
+                ),
+            )
+        },
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / "job-v22-exp.json").write_text(
+        json.dumps(rec.to_disk_dict()), encoding="utf-8"
+    )
+
+    class _FakeTranslateProvider:
+        provider_name = "groq"
+        model_name = "openai/gpt-oss-120b"
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def generate_structured(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            **_: Any,
+        ) -> Any:
+            self.calls.append(user_prompt)
+            is_spanish = "Spanish" in system_prompt or "Spanish" in user_prompt
+            if is_spanish:
+                payload = {
+                    "title": "La IA cambia todo",
+                    "hook_banner": "LA IA CAMBIA TODO",
+                    "phrases": [
+                        {"phrase_index": 0, "translated_text": "La IA cambia todo ahora mismo."},
+                    ],
+                }
+            else:
+                payload = {
+                    "title": "AI Sab Badal Raha Hai",
+                    "hook_banner": "AI SAB BADAL DEGA",
+                    "phrases": [
+                        {
+                            "phrase_index": 0,
+                            "translated_text": "AI abhi sab kuch badal raha hai.",
+                        },
+                    ],
+                }
+            return response_model.model_validate(payload)
+
+    fake_provider = _FakeTranslateProvider()
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+
+    with TestClient(app) as client:
+        assert "Hinglish" in client.get("/config").json()["supported_languages"]
+
+        # Export .fcpxml and verify valid XML + 1:1 format dimensions + spine + markers
+        r_xml = client.get("/api/jobs/job-v22-exp/clips/clip-01/fcpxml")
+        assert r_xml.status_code == 200
+        assert "application/xml" in r_xml.headers["content-type"]
+        assert ".fcpxml" in r_xml.headers["content-disposition"]
+        root = ET.fromstring(r_xml.text)
+        assert root.tag == "fcpxml"
+        assert root.attrib["version"] == "1.10"
+        fmt_el = root.find("./resources/format")
+        assert fmt_el is not None
+        assert fmt_el.attrib["width"] == "1080"
+        assert fmt_el.attrib["height"] == "1080"
+        assert len(root.findall(".//spine/asset-clip")) >= 1
+        assert len(root.findall(".//marker")) >= 1
+
+        # Reject invalid language / missing language
+        assert (
+            client.post(
+                "/api/jobs/job-v22-exp/clips/clip-01/translate",
+                json={"target_language": "Klingon"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/jobs/job-v22-exp/clips/clip-01/translate",
+                json={},
+            ).status_code
+            == 400
+        )
+
+        with patch("src.translator.get_llm_provider", return_value=fake_provider):
+            r_hi = client.post(
+                "/api/jobs/job-v22-exp/clips/clip-01/translate",
+                json={"target_language": "Hinglish"},
+            )
+            assert r_hi.status_code == 200
+            c_hi = r_hi.json()["clip"]
+            assert c_hi["translated_language"] == "Hinglish"
+            assert c_hi["title"] == "AI Sab Badal Raha Hai"
+            assert c_hi["hook_banner"] == "AI SAB BADAL DEGA"
+            assert c_hi["needs_rerender"] is True
+            assert c_hi["original_title"] == "Top Viral Clip"
+            assert c_hi["original_hook_banner"] == "AI CHANGES EVERYTHING"
+            assert [w["word"] for w in c_hi["original_words"]] == [
+                "AI",
+                "changes",
+                "everything",
+                "right",
+                "now.",
+            ]
+
+            # Re-translating directly to Spanish translates from original English & keeps originals
+            r_es = client.post(
+                "/api/jobs/job-v22-exp/clips/clip-01/translate",
+                json={"target_language": "Spanish"},
+            )
+            assert r_es.status_code == 200
+            c_es = r_es.json()["clip"]
+            assert c_es["translated_language"] == "Spanish"
+            assert c_es["title"] == "La IA cambia todo"
+            assert c_es["original_title"] == "Top Viral Clip"
+            assert [w["word"] for w in c_es["original_words"]] == [
+                "AI",
+                "changes",
+                "everything",
+                "right",
+                "now.",
+            ]
+            assert "AI changes everything right now." in fake_provider.calls[-1]
+
+        # Word typo edit on translated clip modifies clip words without mutating source transcript
+        r_typo = client.patch(
+            "/api/jobs/job-v22-exp/clips/clip-01",
+            json={"word_index": 0, "word_text": "La!"},
+        )
+        assert r_typo.status_code == 200
+        assert r_typo.json()["words"][0]["word"] == "La!"
+        assert client.get("/api/jobs/job-v22-exp").json()["transcript"]["words"][0]["word"] == "AI"
+
+        # Revert restores original words, title, and hook banner cleanly
+        r_rev = client.post(
+            "/api/jobs/job-v22-exp/clips/clip-01/translate",
+            json={"revert": True},
+        )
+        assert r_rev.status_code == 200
+        c_rev = r_rev.json()["clip"]
+        assert c_rev["translated_language"] is None
+        assert c_rev["title"] == "Top Viral Clip"
+        assert c_rev["hook_banner"] == "AI CHANGES EVERYTHING"
+        assert c_rev["original_words"] == []
+        assert [w["word"] for w in c_rev["words"]] == [
+            "AI",
+            "changes",
+            "everything",
+            "right",
+            "now.",
+        ]
+
+
+def test_cover_extract_and_serve_endpoints(tmp_path: Path) -> None:
+    from src.web.jobs import ClipRenderResultInfo, ClipUIState, JobRecord
+
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    sample = _sample_analyze_result(tmp_path, job_id="job-cover")
+
+    out_mp4 = cfg.resolve_path(cfg.paths.final) / "job-cover_clip-01.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_mp4.write_bytes(_generate_test_mp4_bytes(tmp_path, duration_sec=1.0))
+
+    rec = JobRecord(
+        job_id=sample.job_id,
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_url=sample.source_url,
+        source_path=sample.source_path,
+        audio_path=sample.audio_path,
+        title=sample.title,
+        duration_sec=sample.duration_sec,
+        transcript=sample.transcript,
+        candidates=sample.candidates,
+        clip_states={
+            "clip-01": ClipUIState(
+                render_status="rendered",
+                render_progress=100,
+                render_result=ClipRenderResultInfo(
+                    output_path=str(out_mp4),
+                    duration_sec=1.0,
+                    encoder_used="libx264",
+                    file_size_bytes=out_mp4.stat().st_size,
+                    video_url="/api/jobs/job-cover/clips/clip-01/video",
+                ),
+            )
+        },
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / "job-cover.json").write_text(
+        json.dumps(rec.to_disk_dict()), encoding="utf-8"
+    )
+
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    with TestClient(app) as client:
+        assert client.get("/api/jobs/job-cover/clips/clip-01/cover").status_code == 404
+
+        r_ext = client.post(
+            "/api/jobs/job-cover/clips/clip-01/cover",
+            json={"include_hook_banner": True},
+        )
+        assert r_ext.status_code == 200
+        ext_json = r_ext.json()
+        assert ext_json["width"] == 320
+        assert ext_json["height"] == 240
+        assert ext_json["file_size_bytes"] > 0
+        assert Path(ext_json["cover_image_path"]).is_file()
+        assert ext_json["clip"]["cover_url"] == "/api/jobs/job-cover/clips/clip-01/cover"
+
+        r_get = client.get("/api/jobs/job-cover/clips/clip-01/cover")
+        assert r_get.status_code == 200
+        assert r_get.headers["content-type"] == "image/jpeg"
+        assert r_get.content.startswith(b"\xff\xd8")
+        assert "attachment" not in r_get.headers.get("content-disposition", "")
+
+        r_dl = client.get("/api/jobs/job-cover/clips/clip-01/cover?download=1")
+        assert r_dl.status_code == 200
+        assert "attachment" in r_dl.headers.get("content-disposition", "")
+
+
+def test_studio_ui_v22_obsidian_and_anti_slop_guardrails() -> None:
+    import re
+
+    from src.config import PROJECT_ROOT
+
+    static_dir = PROJECT_ROOT / "src" / "web" / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
+    bundle = "\n".join((html, css, js))
+    lowered = bundle.lower()
+
+    for required_id in (
+        "aspectRatioGroup",
+        "retentionBgPanel",
+        "retentionBgSelect",
+        "uploadBackgroundBtn",
+        "togglePunchZoom",
+        "toggleProfanityBleep",
+        "translateLangSelect",
+        "revertTranslationBtn",
+        "exportFcpxmlBtn",
+        "extractCoverBtn",
+        "coverPreviewCard",
+        "bkIntroClip",
+        "bkOutroClip",
+        "retention_split",
+    ):
+        assert required_id in html, f"Missing Studio UI v2.2 ID/value: {required_id}"
+
+    assert "backdrop-filter" not in lowered
+    assert "cdn.tailwindcss" not in lowered
+    assert re.search(r"<video\b[^>]*\bcontrols\b", bundle, re.IGNORECASE) is None
+    assert re.search(r"indigo|violet|purple|fuchsia", bundle, re.IGNORECASE) is None
+    for pattern in (
+        re.escape("op" + "us" + " clip"),
+        re.escape("op" + "us" + "clip"),
+        re.escape("clip" + "forge"),
+        re.escape("horm" + "ozi"),
+        r"\b" + "de" + r"script\b",
+    ):
+        assert re.search(pattern, bundle, re.IGNORECASE) is None
+
 

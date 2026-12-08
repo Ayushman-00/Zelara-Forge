@@ -224,7 +224,8 @@ jobs:
             --ignore=tests/test_broll_hw.py \
             --ignore=tests/test_renderer.py \
             --ignore=tests/test_phase4_e2e_render.py \
-            -k "not test_music_list_and_upload_endpoints and not test_ffmpeg_libass_live_smoke_render"
+            --ignore=tests/test_v22_modules.py \
+            -k "not test_music_list_and_upload_endpoints and not test_backgrounds_list_and_upload_endpoints and not test_cover_extract_and_serve_endpoints and not test_ffmpeg_libass_live_smoke_render"
 
   media-e2e:
     runs-on: ubuntu-latest
@@ -261,5 +262,8 @@ jobs:
             tests/test_broll_hw.py \
             tests/test_renderer.py \
             tests/test_phase4_e2e_render.py \
+            tests/test_v22_modules.py \
             tests/test_api.py::test_music_list_and_upload_endpoints \
+            tests/test_api.py::test_backgrounds_list_and_upload_endpoints \
+            tests/test_api.py::test_cover_extract_and_serve_endpoints \
             tests/test_ass_builder.py::test_ffmpeg_libass_live_smoke_render

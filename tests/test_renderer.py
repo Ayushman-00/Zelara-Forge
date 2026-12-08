@@ -52,8 +52,13 @@ from src.reframer import (
 )
 from src.renderer import (
     MediaProbeInfo,
+    RenderError,
     build_single_pass_filtergraph,
+    compute_punch_zoom_intervals,
+    extract_profanity_intervals,
     render_clip,
+    resolve_background_path,
+    resolve_brand_clip_path,
     resolve_music_path,
 )
 from src.timeline import TimelineMapper
@@ -457,6 +462,138 @@ class TestBuildSinglePassFiltergraph:
         )
         assert resolve_music_path(BrandKit(music_track="missing.mp3"), settings=settings) is None
 
+    def test_v22_retention_split_punch_zoom_profanity_and_intro_outro_filtergraph(
+        self, tmp_path: Path
+    ) -> None:
+        bg_dir = tmp_path / "backgrounds"
+        bg_dir.mkdir()
+        bg_file = bg_dir / "subway.mp4"
+        bg_file.write_bytes(b"bg-mp4")
+
+        intro_file = tmp_path / "intro.mp4"
+        intro_file.write_bytes(b"intro-mp4")
+        outro_file = tmp_path / "outro.mp4"
+        outro_file.write_bytes(b"outro-mp4")
+        music_file = tmp_path / "beat.mp3"
+        music_file.write_bytes(b"beat-mp3")
+
+        settings = AppSettings(paths={"backgrounds": bg_dir})
+        assert resolve_background_path("subway.mp4", settings=settings) == bg_file.resolve()
+        with pytest.raises(ValueError, match="Invalid retention background"):
+            resolve_background_path("../escape.mp4", settings=settings)
+        with pytest.raises(FileNotFoundError):
+            resolve_background_path("nonexistent.mp4", settings=settings)
+        assert resolve_brand_clip_path("missing_intro.mp4", settings=settings) is None
+
+        keeps = [KeepInterval(start=0.0, end=2.0), KeepInterval(start=3.0, end=12.0)]
+        mapper = TimelineMapper(keeps)
+        assert mapper.output_duration == pytest.approx(11.0)
+
+        words = [
+            _word("Classic", 0.2, 0.5),  # benign 'ass' substring -> MUST NOT bleep
+            _word("Shit!", 0.6, 1.0),  # profane -> remapped [0.6, 1.0]
+            _word("cut_fuck", 2.2, 2.7),  # inside cut gap -> ignored
+            _word("fuck", 2.2, 2.7),  # inside cut gap -> ignored
+            _word("class", 3.5, 4.0),  # benign 'ass' -> MUST NOT bleep
+            _word("assistant", 4.1, 4.5),  # benign -> MUST NOT bleep
+            _word("cocktail", 4.6, 5.0),  # benign -> MUST NOT bleep
+            _word("dickens", 5.1, 5.5),  # benign -> MUST NOT bleep
+            _word("secret", 6.0, 6.4),  # emphasis -> remapped [5.0, 5.85]
+            _word("asshole,", 8.0, 8.6),  # profane -> remapped [7.0, 7.6]
+        ]
+
+        bleep_spans = extract_profanity_intervals(words, mapper)
+        assert bleep_spans == [
+            (pytest.approx(0.6), pytest.approx(1.0)),
+            (pytest.approx(7.0), pytest.approx(7.6)),
+        ]
+
+        punch_spans = compute_punch_zoom_intervals(words, ["secret"], mapper)
+        assert punch_spans == [(pytest.approx(5.0), pytest.approx(5.85))]
+
+        # Empty emphasis words fall back to periodic 1.0s holds every 7.0s
+        periodic_spans = compute_punch_zoom_intervals(words, [], mapper)
+        assert periodic_spans == [(pytest.approx(7.0), pytest.approx(8.0))]
+
+        plan_4_5 = LayoutPlan(
+            clip_id="ret-4-5",
+            source_width=1280,
+            source_height=720,
+            target_width=1080,
+            target_height=1350,
+            aspect_ratio="4:5",
+            mode="retention_split",
+            layout_mode="retention_split",
+            retention_background="subway.mp4",
+        )
+        fg = build_single_pass_filtergraph(
+            keep_intervals=keeps,
+            timeline_mapper=mapper,
+            aspect_ratio="4:5",
+            fps=30,
+            layout_plan=plan_4_5,
+            brand_kit=BrandKit(intro_clip=str(intro_file), outro_clip=str(outro_file)),
+            music_path=music_file,
+            music_volume=0.20,
+            punch_zoom_enabled=True,
+            profanity_bleep_enabled=True,
+            words=words,
+            emphasis_words=["secret"],
+            intro_path=intro_file,
+            intro_info=MediaProbeInfo(
+                width=1920, height=1080, duration_sec=1.2, has_video=True, has_audio=False
+            ),
+            outro_path=outro_file,
+            outro_info=MediaProbeInfo(
+                width=720, height=1280, duration_sec=0.8, has_video=True, has_audio=True
+            ),
+            settings=settings,
+        )
+        fc = fg.filter_complex
+
+        # 4:5 even split heights: 674 + 676 = 1350
+        assert "crop=1080:674" in fc
+        assert "crop=1080:676" in fc
+        assert "trim=duration=11.000000,setpts=PTS-STARTPTS,fps=30" in fc
+        assert "vstack=inputs=2:shortest=1[vframed]" in fc
+        assert "-stream_loop" in fg.extra_input_args
+        assert "[1:a]" not in fc  # background clip audio never referenced
+
+        # Safe punch-in zoom via split + scale + crop + overlay (never zoompan)
+        assert "zoompan" not in fc
+        assert "scale=trunc(iw*1.07/2)*2:trunc(ih*1.07/2)*2" in fc
+        assert "crop=1080:1350:(iw-1080)/2:(ih-1350)/2" in fc
+        assert "overlay=0:0:enable='between(t,5.000000,5.850000)'" in fc
+
+        # Profanity mute + 1000Hz sine bleep + normalize=0
+        assert (
+            "volume=0:enable='between(t,0.600000,1.000000)+between(t,7.000000,7.600000)':"
+            "eval=frame"
+        ) in fc
+        assert "asetnsamples=n=1024:p=0" in fc
+        assert "sine=frequency=1000:sample_rate=48000:duration=11.000000" in fc
+        assert (
+            "volume='if(between(t,0.600000,1.000000)+between(t,7.000000,7.600000),0.20,0)':"
+            "eval=frame"
+        ) in fc
+        assert "amix=inputs=2:duration=first:normalize=0" in fc
+
+        # Silent intro gets anullsrc 48kHz stereo, normalized & concatenated AFTER main chain
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=1.200000" in fc
+        assert (
+            "[vintro_norm][aintro_norm][vmain_norm][amain_norm]"
+            "[voutro_norm][aoutro_norm]concat=n=3:v=1:a=1[vout][aout]"
+        ) in fc
+        assert fg.output_duration == pytest.approx(13.0)
+
+        # retention_split without background fails loudly
+        with pytest.raises(RenderError, match="retention_background"):
+            build_single_pass_filtergraph(
+                keep_intervals=keeps,
+                layout_plan=LayoutPlan(mode="retention_split", layout_mode="retention_split"),
+                settings=settings,
+            )
+
 
 class TestRenderClipMockedAndLive:
     """Test single-pass render_clip subprocess guarantees and live FFmpeg execution."""
@@ -699,6 +836,74 @@ class TestRenderClipMockedAndLive:
         assert (w, h) == (1080, 1920)
         assert has_v is True and has_a is True
         assert dur == pytest.approx(1.5, abs=0.25)
+
+    def test_clip_fields_drive_render_when_request_keeps_defaults(self, tmp_path: Path) -> None:
+        src_mp4 = tmp_path / "src.mp4"
+        src_mp4.write_bytes(b"src")
+        bg_dir = tmp_path / "backgrounds"
+        bg_dir.mkdir()
+        bg_mp4 = bg_dir / "loop.mp4"
+        bg_mp4.write_bytes(b"bg")
+
+        settings = AppSettings(paths={"backgrounds": bg_dir})
+        words = [_word("Hello", 0.0, 0.5), _word("shit", 0.6, 1.0), _word("world", 1.1, 1.8)]
+        clip = ClipCandidate(
+            clip_id="c-clip-driven",
+            start=0.0,
+            end=2.0,
+            aspect_ratio="1:1",
+            retention_background="loop.mp4",
+            punch_zoom_enabled=True,
+            profanity_bleep_enabled=True,
+            words=words,
+        )
+        req = RenderRequest(
+            job_id="job-clip-driven",
+            source_path=str(src_mp4),
+            clip=clip,
+            words=words,
+            brand_kit=BrandKit(captions_enabled=True, hook_banner_enabled=False),
+            output_path=str(tmp_path / "out.mp4"),
+        )
+        captured_scripts: list[str] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            script_path = Path(cmd[cmd.index("-filter_complex_script") + 1])
+            captured_scripts.append(script_path.read_text(encoding="utf-8"))
+            out_file = Path(cmd[-1])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(b"mp4")
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+        encoder = EncoderSelection(
+            codec="libx264",
+            is_hardware=False,
+            output_args=["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"],
+        )
+        with (
+            patch(
+                "src.renderer.probe_media_streams",
+                side_effect=[
+                    MediaProbeInfo(
+                        width=1280, height=720, duration_sec=2.0, has_video=True, has_audio=True
+                    ),
+                    MediaProbeInfo(
+                        width=1080, height=1080, duration_sec=2.0, has_video=True, has_audio=True
+                    ),
+                ],
+            ),
+            patch("src.renderer.subprocess.run", side_effect=fake_run),
+        ):
+            res = render_clip(req, settings=settings, encoder=encoder, ffmpeg_bin="ffmpeg")
+
+        fc = captured_scripts[0]
+        assert "crop=1080:540" in fc
+        assert "vstack=inputs=2:shortest=1[vframed]" in fc
+        assert "crop=1080:1080:(iw-1080)/2:(ih-1080)/2" in fc
+        assert "sine=frequency=1000" in fc
+        ass_text = Path(res.captions_path or "").read_text(encoding="utf-8")
+        assert "PlayResX: 1080" in ass_text
+        assert "PlayResY: 1080" in ass_text
 
 
 class TestPipelineAnalyzeAndRenderSelected:

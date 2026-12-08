@@ -44,13 +44,16 @@ _FnT = TypeVar("_FnT", bound=Callable[..., Any])
 
 _VALID_PRIVACY_STATUSES = frozenset({"private", "public", "unlisted"})
 _MCP_INSTRUCTIONS = (
-    "Zelara Forge turns long-form YouTube URLs or local videos into vertical "
-    "1080x1920 clips. Typical workflow: call zelara_analyze -> inspect "
+    "Zelara Forge turns long-form YouTube URLs or local videos into social "
+    "9:16, 1:1, or 4:5 clips. Typical workflow: call zelara_analyze -> inspect "
     "word-indexed transcripts via zelara_get_job -> optionally refine clip "
-    "boundaries, brand kit preset, layout mode, hook banner, jump cuts, B-roll, "
-    "or background music via zelara_update_clip -> render via "
-    "zelara_render_clips -> export subtitles via zelara_export_subtitles or "
-    "upload/schedule via zelara_schedule_youtube."
+    "boundaries, brand kit preset, aspect ratio, layout mode, retention "
+    "background, hook banner, jump cuts, B-roll, punch zooms, profanity bleep, "
+    "or background music via zelara_update_clip -> optionally translate via "
+    "zelara_translate_clip -> render via zelara_render_clips -> extract cover "
+    "via zelara_extract_cover, export subtitles/FCPXML via "
+    "zelara_export_subtitles or zelara_export_fcpxml, or upload/schedule via "
+    "zelara_schedule_youtube."
 )
 
 
@@ -288,26 +291,35 @@ def create_mcp_server(
         start_word_idx: int | None = None,
         end_word_idx: int | None = None,
         preset: str | None = None,
+        aspect_ratio: str | None = None,
         layout_mode: str | None = None,
+        retention_background: str | None = None,
         hook_banner: str | None = None,
         jump_cuts_enabled: bool | None = None,
         broll_enabled: bool | None = None,
+        punch_zoom_enabled: bool | None = None,
+        profanity_bleep_enabled: bool | None = None,
         music_file: str | None = None,
         music_volume: float | None = None,
     ) -> dict[str, Any]:
         """Update frozen clip contracts and UI/render settings via ``JobManager``.
 
-        Pass an empty string ``""`` for ``music_file`` to clear background music.
+        Pass an empty string ``""`` for ``music_file`` or ``retention_background``
+        to clear those configured library files.
         """
         updates: dict[str, Any] = {}
         raw_fields: dict[str, Any] = {
             "start_word_idx": start_word_idx,
             "end_word_idx": end_word_idx,
             "preset": preset,
+            "aspect_ratio": aspect_ratio,
             "layout_mode": layout_mode,
+            "retention_background": retention_background,
             "hook_banner": hook_banner,
             "jump_cuts_enabled": jump_cuts_enabled,
             "broll_enabled": broll_enabled,
+            "punch_zoom_enabled": punch_zoom_enabled,
+            "profanity_bleep_enabled": profanity_bleep_enabled,
             "music_file": music_file,
             "music_volume": music_volume,
         }
@@ -374,6 +386,7 @@ def create_mcp_server(
                     "duration_sec": rr.duration_sec,
                     "encoder_used": rr.encoder_used,
                     "file_size_bytes": rr.file_size_bytes,
+                    "cover_image_path": rr.cover_image_path,
                     "render_status": clip_state.render_status,
                 }
             )
@@ -383,6 +396,13 @@ def create_mcp_server(
             "rendered_count": len(rendered_clips),
             "rendered_clips": rendered_clips,
         }
+
+    def _write_export_artifact(manager: JobManager, filename: str, content: str) -> Path:
+        out_dir = manager.settings.resolve_path(manager.settings.paths.final)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / filename
+        out_path.write_text(content, encoding="utf-8", newline="\n")
+        return out_path
 
     @server.tool()
     @_surface_tool_errors
@@ -394,18 +414,91 @@ def create_mcp_server(
         """Export jump-cut-remapped ``.srt`` or ``.ass`` subtitles to file and return content."""
         manager = state.get_manager()
         content, filename = manager.export_clip_subtitles(job_id, clip_id, fmt=fmt)
-        normalized_fmt = fmt.strip().lower()
-        out_dir = manager.settings.resolve_path(manager.settings.paths.final)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / filename
-        out_path.write_text(content, encoding="utf-8", newline="\n")
+        out_path = _write_export_artifact(manager, filename, content)
         return {
             "job_id": job_id,
             "clip_id": clip_id,
-            "format": normalized_fmt,
+            "format": fmt.strip().lower(),
             "filename": filename,
             "subtitle_path": str(out_path),
             "content": content,
+        }
+
+    @server.tool()
+    @_surface_tool_errors
+    def zelara_export_fcpxml(
+        job_id: str,
+        clip_id: str,
+    ) -> dict[str, Any]:
+        """Export an NLE-ready ``.fcpxml`` timeline (DaVinci Resolve / Final Cut Pro)."""
+        manager = state.get_manager()
+        content, filename = manager.export_clip_fcpxml(job_id, clip_id)
+        out_path = _write_export_artifact(manager, filename, content)
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "filename": filename,
+            "fcpxml_path": str(out_path),
+            "content": content,
+        }
+
+    @server.tool()
+    @_surface_tool_errors
+    async def zelara_translate_clip(
+        job_id: str,
+        clip_id: str,
+        target_language: str | None = None,
+        revert: bool = False,
+    ) -> dict[str, Any]:
+        """Translate a clip's transcript/title/hook or revert back to preserved originals."""
+        manager = state.get_manager()
+        clip_dict = await anyio.to_thread.run_sync(
+            functools.partial(
+                manager.translate_clip_words,
+                job_id,
+                clip_id,
+                target_language=target_language,
+                revert=revert,
+            )
+        )
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "translated_language": clip_dict.get("translated_language"),
+            "clip": clip_dict,
+        }
+
+    @server.tool()
+    @_surface_tool_errors
+    async def zelara_extract_cover(
+        job_id: str,
+        clip_id: str,
+        include_hook_banner: bool = True,
+        hook_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Score clip frames via MediaPipe/sharpness and extract a crisp cover ``.jpg``."""
+        manager = state.get_manager()
+        extraction, clip_dict = await anyio.to_thread.run_sync(
+            functools.partial(
+                manager.extract_clip_cover,
+                job_id,
+                clip_id,
+                include_hook_banner=include_hook_banner,
+                hook_text=hook_text,
+            )
+        )
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "cover_image_path": extraction.output_path,
+            "timestamp": extraction.timestamp,
+            "width": extraction.width,
+            "height": extraction.height,
+            "file_size_bytes": extraction.file_size_bytes,
+            "score": extraction.score,
+            "has_face": extraction.has_face,
+            "hook_text_applied": extraction.hook_text_applied,
+            "clip": clip_dict,
         }
 
     @server.tool()

@@ -1,11 +1,15 @@
 """ASS (Advanced SubStation Alpha) word-pop subtitle & hook banner generator.
 
-Builds 1080x1920 vertical Shorts subtitle scripts with:
-- Platform safe zones (``MarginV=420`` bottom-center ``WordPop`` captions,
-  ``MarginV=220`` top-center ``HookBanner`` title card).
+Builds multi-aspect (``9:16`` 1080x1920, ``1:1`` 1080x1080, ``4:5`` 1080x1350)
+Shorts subtitle scripts with:
+- Platform safe zones (``MarginV=420`` for 9:16, ``120`` for 1:1, ``180`` for 4:5
+  bottom-center ``WordPop`` captions; non-overlapping top-center ``HookBanner``).
 - 2-4 word chunked per-word scale-pop animations (``\\t(0,80,...)``) without
   basic ``\\k`` karaoke tags, preserving emphasis highlights and closing
   micro-gaps ``< 0.12s`` between adjacent words in a chunk.
+- Devanagari / non-Latin Unicode script detection selecting capable fallback
+  fonts (``Noto Sans Devanagari`` / ``Nirmala UI`` / ``DejaVu Sans``) while
+  preserving ``Montserrat`` / ``Anton`` for Latin and Hinglish captions.
 - Optional source-to-output ``TimelineMapper`` integration (duck-typed
   ``.map_words``, ``.map_interval``, or ``.map_time``).
 - Offline-safe font discovery with optional SIL-OFL download via ``ensure_fonts``.
@@ -20,6 +24,7 @@ import os
 import re
 import string
 import tempfile
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -28,7 +33,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.config import PROJECT_ROOT
-from src.contracts import BrandKit, ClipCandidate, WordToken
+from src.contracts import AspectRatio, BrandKit, ClipCandidate, WordToken
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +52,12 @@ DEFAULT_HOOK_MARGIN_L = 70
 DEFAULT_HOOK_MARGIN_R = 70
 DEFAULT_HOOK_OUTLINE = 6
 
+ASPECT_RATIO_SPECS: dict[AspectRatio, tuple[int, int, int, int]] = {
+    "9:16": (1080, 1920, 420, 220),
+    "1:1": (1080, 1080, 120, 80),
+    "4:5": (1080, 1350, 180, 110),
+}
+
 FONT_DOWNLOAD_URLS: dict[str, str] = {
     "Montserrat-Black.ttf": (
         "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/"
@@ -58,6 +69,10 @@ FONT_DOWNLOAD_URLS: dict[str, str] = {
     ),
     "Anton-Regular.ttf": (
         "https://raw.githubusercontent.com/google/fonts/main/ofl/anton/Anton-Regular.ttf"
+    ),
+    "NotoSansDevanagari-Bold.ttf": (
+        "https://raw.githubusercontent.com/notofonts/devanagari/main/fonts/NotoSansDevanagari/"
+        "unhinted/ttf/NotoSansDevanagari-Bold.ttf"
     ),
 }
 DEFAULT_REQUIRED_FONTS: tuple[str, ...] = ("Montserrat-Black.ttf", "Anton-Regular.ttf")
@@ -71,9 +86,67 @@ _SYSTEM_FONT_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Arial", ("arialbd.ttf", "arial.ttf")),
 )
 
+_DEVANAGARI_FONT_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Noto Sans Devanagari",
+        (
+            "NotoSansDevanagari-Bold.ttf",
+            "NotoSansDevanagari-SemiBold.ttf",
+            "NotoSansDevanagari-Regular.ttf",
+            "NotoSansDevanagari.ttf",
+        ),
+    ),
+    ("Nirmala UI", ("Nirmala.ttc", "NirmalaB.ttf", "Nirmala.ttf")),
+    ("Mangal", ("mangalb.ttf", "mangal.ttf")),
+    ("Kohinoor Devanagari", ("KohinoorDevanagari-Bold.otf", "KohinoorDevanagari-Regular.otf")),
+    ("Lohit Devanagari", ("Lohit-Devanagari.ttf",)),
+    ("FreeSans", ("FreeSansBold.ttf", "FreeSans.ttf")),
+    ("DejaVu Sans", ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf")),
+)
+
+_NON_LATIN_FONT_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Nirmala UI", ("Nirmala.ttc", "NirmalaB.ttf", "Nirmala.ttf")),
+    ("Noto Sans", ("NotoSans-Bold.ttf", "NotoSans-Regular.ttf")),
+    ("DejaVu Sans", ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf")),
+    (
+        "Noto Sans Devanagari",
+        (
+            "NotoSansDevanagari-Bold.ttf",
+            "NotoSansDevanagari-Regular.ttf",
+            "NotoSansDevanagari.ttf",
+        ),
+    ),
+    ("Arial", ("arialbd.ttf", "arial.ttf")),
+)
+
+_DEVANAGARI_CAPABLE_FONT_KEYS: frozenset[str] = frozenset(
+    {
+        "notosansdevanagari",
+        "notosansdevanagaribold",
+        "notosansdevanagarisemibold",
+        "notosansdevanagariregular",
+        "nirmalaui",
+        "mangal",
+        "kohinoordevanagari",
+        "lohitdevanagari",
+        "freesans",
+        "dejavusans",
+        "arialunicodems",
+        "tirodevanagarihindi",
+        "aparajita",
+        "kokila",
+        "utsaah",
+    }
+)
+
+_UNICODE_CAPABLE_FONT_KEYS: frozenset[str] = _DEVANAGARI_CAPABLE_FONT_KEYS | frozenset(
+    {"notosans", "notosansbold", "notosansregular", "segoeui", "arial"}
+)
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F\uA8E0-\uA8FF\u1CD0-\u1CFF]")
 _CLOSING_QUOTE_CHARS = "\"'”’)]}"
-_SENTENCE_END_CHARS = (".", "?", "!")
-_STRIP_PUNCT_CHARS = string.punctuation + "“”‘’—–…¡¿"
+_SENTENCE_END_CHARS = (".", "?", "!", "।", "॥")
+_STRIP_PUNCT_CHARS = string.punctuation + "“”‘’—–…¡¿।॥"
 _ASS_COLOR_8_RE = re.compile(r"^&H([0-9A-Fa-f]{8})&?$")
 _ASS_COLOR_6_RE = re.compile(r"^&H([0-9A-Fa-f]{6})&?$")
 _HEX_COLOR_6_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
@@ -139,8 +212,31 @@ def _default_system_font_dirs() -> list[Path]:
     return [d for d in dirs if d.is_dir()]
 
 
+def contains_devanagari(text: str | None) -> bool:
+    """Return True when ``text`` contains Devanagari Unicode characters."""
+    if not text:
+        return False
+    return bool(_DEVANAGARI_RE.search(text))
+
+
+def contains_non_latin_script(text: str | None) -> bool:
+    """Return True when ``text`` contains non-Latin script letters or marks.
+
+    Latin characters, Hinglish text, digits, whitespace, and punctuation return False.
+    """
+    if not text or text.isascii():
+        return False
+    if contains_devanagari(text):
+        return True
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in {"L", "M"} and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
+
+
 def _scan_font_files(directory: Path) -> dict[str, Path]:
-    """Return ``{lowercase_filename: path}`` for non-empty TTF/OTF files."""
+    """Return ``{lowercase_filename: path}`` for non-empty TTF/OTF/TTC files."""
     if not directory.is_dir():
         return {}
     found: dict[str, Path] = {}
@@ -152,7 +248,7 @@ def _scan_font_files(directory: Path) -> dict[str, Path]:
     for entry in entries:
         if not entry.is_file():
             continue
-        if entry.suffix.lower() not in {".ttf", ".otf"}:
+        if entry.suffix.lower() not in {".ttf", ".otf", ".ttc"}:
             continue
         try:
             if entry.stat().st_size <= 0:
@@ -346,14 +442,52 @@ def ensure_fonts(
     return available
 
 
+def _find_candidate_font(
+    candidates: tuple[tuple[str, tuple[str, ...]], ...],
+    local_index: dict[str, Path],
+    sys_index: dict[str, Path],
+    *,
+    requested_font: str,
+    local_dir: Path,
+    effective_font_dir: Path | None,
+) -> FontConfig | None:
+    requested_key = _normalize_font_key(requested_font)
+    for candidate_name, candidate_files in candidates:
+        for cfile in candidate_files:
+            local_match = local_index.get(cfile.lower())
+            if local_match is not None:
+                is_exact = _normalize_font_key(candidate_name) == requested_key
+                return FontConfig(
+                    requested_font=requested_font,
+                    resolved_font=candidate_name,
+                    font_dir=local_dir,
+                    font_file=local_match,
+                    used_fallback=not is_exact,
+                )
+    for candidate_name, candidate_files in candidates:
+        for cfile in candidate_files:
+            sys_match = sys_index.get(cfile.lower())
+            if sys_match is not None:
+                is_exact = _normalize_font_key(candidate_name) == requested_key
+                return FontConfig(
+                    requested_font=requested_font,
+                    resolved_font=candidate_name,
+                    font_dir=effective_font_dir,
+                    font_file=sys_match,
+                    used_fallback=not is_exact,
+                )
+    return None
+
+
 def resolve_font_config(
     brand_kit_or_font: BrandKit | str = "Montserrat-ExtraBold",
     *,
     font_dir: Path | str | None = None,
     allow_download: bool = False,
     system_font_dirs: Sequence[Path | str] | None = None,
+    text: str | None = None,
 ) -> FontConfig:
-    """Resolve a usable font family and optional ``fontsdir`` with offline fallback."""
+    """Resolve a usable font family and optional ``fontsdir`` with offline/Unicode fallback."""
     if isinstance(brand_kit_or_font, BrandKit):
         requested_font = brand_kit_or_font.font_name.strip() or "Montserrat-ExtraBold"
         raw_dir: Path | str = font_dir if font_dir is not None else brand_kit_or_font.font_dir
@@ -371,6 +505,60 @@ def resolve_font_config(
         ensure_fonts(resolved_dir, fonts=fonts_to_try, download_missing=True)
 
     local_index = _scan_font_files(resolved_dir)
+    sys_dirs = (
+        [_resolve_dir_path(d) for d in system_font_dirs]
+        if system_font_dirs is not None
+        else _default_system_font_dirs()
+    )
+    sys_index: dict[str, Path] = {}
+    for sys_dir in sys_dirs:
+        for fname, fpath in _scan_font_files(sys_dir).items():
+            sys_index.setdefault(fname, fpath)
+
+    effective_font_dir = resolved_dir if resolved_dir.is_dir() else None
+    requested_key = _normalize_font_key(requested_font)
+
+    needs_devanagari = contains_devanagari(text)
+    needs_non_latin = needs_devanagari or contains_non_latin_script(text)
+
+    if needs_devanagari and requested_key not in _DEVANAGARI_CAPABLE_FONT_KEYS:
+        matched = _find_candidate_font(
+            _DEVANAGARI_FONT_CANDIDATES,
+            local_index,
+            sys_index,
+            requested_font=requested_font,
+            local_dir=resolved_dir,
+            effective_font_dir=effective_font_dir,
+        )
+        if matched is not None:
+            return matched
+        return FontConfig(
+            requested_font=requested_font,
+            resolved_font="Nirmala UI" if os.name == "nt" else "Noto Sans Devanagari",
+            font_dir=effective_font_dir,
+            font_file=None,
+            used_fallback=True,
+        )
+
+    if needs_non_latin and requested_key not in _UNICODE_CAPABLE_FONT_KEYS:
+        matched = _find_candidate_font(
+            _NON_LATIN_FONT_CANDIDATES,
+            local_index,
+            sys_index,
+            requested_font=requested_font,
+            local_dir=resolved_dir,
+            effective_font_dir=effective_font_dir,
+        )
+        if matched is not None:
+            return matched
+        return FontConfig(
+            requested_font=requested_font,
+            resolved_font="Nirmala UI" if os.name == "nt" else "DejaVu Sans",
+            font_dir=effective_font_dir,
+            font_file=None,
+            used_fallback=True,
+        )
+
     exact_local = _match_font_in_index(requested_font, local_index)
     if exact_local is not None:
         return FontConfig(
@@ -391,18 +579,6 @@ def resolve_font_config(
             used_fallback=True,
         )
 
-    sys_dirs = (
-        [_resolve_dir_path(d) for d in system_font_dirs]
-        if system_font_dirs is not None
-        else _default_system_font_dirs()
-    )
-    sys_index: dict[str, Path] = {}
-    for sys_dir in sys_dirs:
-        for fname, fpath in _scan_font_files(sys_dir).items():
-            sys_index.setdefault(fname, fpath)
-
-    effective_font_dir = resolved_dir if resolved_dir.is_dir() else None
-
     exact_sys = _match_font_in_index(requested_font, sys_index)
     if exact_sys is not None:
         return FontConfig(
@@ -413,7 +589,6 @@ def resolve_font_config(
             used_fallback=False,
         )
 
-    requested_key = _normalize_font_key(requested_font)
     for candidate_name, candidate_files in _SYSTEM_FONT_CANDIDATES:
         for cfile in candidate_files:
             matched_file = sys_index.get(cfile.lower())
@@ -793,6 +968,93 @@ def _resolve_hook_duration(
     return min(float(brand_kit.hook_duration_sec), effective_duration)
 
 
+def resolve_aspect_dimensions(aspect_ratio: AspectRatio | str | None = None) -> tuple[int, int]:
+    """Return strictly even ``(width, height)`` canvas pixels for ``aspect_ratio``."""
+    ratio: AspectRatio = "9:16" if aspect_ratio is None else aspect_ratio  # type: ignore[assignment]
+    if ratio not in ASPECT_RATIO_SPECS:
+        supported = ", ".join(sorted(ASPECT_RATIO_SPECS))
+        raise ValueError(f"Unsupported aspect_ratio {aspect_ratio!r}; expected one of: {supported}")
+    w, h, _, _ = ASPECT_RATIO_SPECS[ratio]
+    return w, h
+
+
+def resolve_ass_layout(
+    aspect_ratio: AspectRatio | str | None = None,
+    *,
+    brand_kit: BrandKit | None = None,
+    play_res_x: int | None = None,
+    play_res_y: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Resolve ``(play_res_x, play_res_y, caption_margin_v, hook_margin_v)`` cleanly."""
+    kit = brand_kit or BrandKit()
+    eff_ratio: AspectRatio
+    if aspect_ratio is not None:
+        if aspect_ratio not in ASPECT_RATIO_SPECS:
+            supported = ", ".join(sorted(ASPECT_RATIO_SPECS))
+            raise ValueError(
+                f"Unsupported aspect_ratio {aspect_ratio!r}; expected one of: {supported}"
+            )
+        eff_ratio = aspect_ratio  # type: ignore[assignment]
+    elif play_res_x is not None or play_res_y is not None:
+        probe_w = play_res_x if play_res_x is not None else DEFAULT_PLAY_RES_X
+        probe_h = play_res_y if play_res_y is not None else DEFAULT_PLAY_RES_Y
+        if (probe_w, probe_h) == (1080, 1080):
+            eff_ratio = "1:1"
+        elif (probe_w, probe_h) == (1080, 1350):
+            eff_ratio = "4:5"
+        else:
+            eff_ratio = "9:16"
+    else:
+        eff_ratio = "9:16"
+
+    spec_w, spec_h, default_cap_mv, default_hook_mv = ASPECT_RATIO_SPECS[eff_ratio]
+    out_w = int(play_res_x) if play_res_x is not None else spec_w
+    out_h = int(play_res_y) if play_res_y is not None else spec_h
+
+    if eff_ratio == "9:16" and out_h == DEFAULT_PLAY_RES_Y:
+        cap_mv = kit.margin_v
+        hook_mv = kit.hook_margin_v
+    else:
+        if kit.margin_v == 420:
+            cap_mv = default_cap_mv
+        else:
+            cap_mv = min(kit.margin_v, max(20, (out_h // 2) - 40))
+
+        if kit.hook_margin_v == 220:
+            hook_mv = default_hook_mv
+        else:
+            hook_mv = kit.hook_margin_v
+
+    # Guarantee HookBanner (Alignment=8) and WordPop (Alignment=2) never overlap vertically.
+    cap_zone_h = int(math.ceil(kit.font_size * 1.15 * 2.2)) + (kit.outline_width * 2)
+    hook_zone_h = int(math.ceil(kit.hook_font_size * 2.2)) + (DEFAULT_HOOK_OUTLINE * 2)
+    max_safe_hook_mv = max(16, out_h - cap_mv - cap_zone_h - hook_zone_h - 24)
+    if hook_mv > max_safe_hook_mv:
+        hook_mv = max_safe_hook_mv
+
+    return out_w, out_h, cap_mv, hook_mv
+
+
+def _resolve_script_safe_font(
+    kit: BrandKit,
+    text: str,
+    base_font_cfg: FontConfig | None,
+) -> FontConfig:
+    """Keep Latin/Hinglish on BrandKit font; select Devanagari/Unicode fallback when needed."""
+    needs_dev = contains_devanagari(text)
+    needs_non_latin = needs_dev or contains_non_latin_script(text)
+
+    if base_font_cfg is None:
+        return resolve_font_config(kit, text=text)
+
+    resolved_key = _normalize_font_key(base_font_cfg.resolved_font)
+    if needs_dev and resolved_key not in _DEVANAGARI_CAPABLE_FONT_KEYS:
+        return resolve_font_config(kit, font_dir=base_font_cfg.font_dir, text=text)
+    if needs_non_latin and resolved_key not in _UNICODE_CAPABLE_FONT_KEYS:
+        return resolve_font_config(kit, font_dir=base_font_cfg.font_dir, text=text)
+    return base_font_cfg
+
+
 def build_ass_document(
     words: Sequence[WordToken] | None = None,
     *,
@@ -803,12 +1065,23 @@ def build_ass_document(
     timeline_mapper: Any | None = None,
     clip_duration_sec: float | None = None,
     font_config: FontConfig | None = None,
-    play_res_x: int = DEFAULT_PLAY_RES_X,
-    play_res_y: int = DEFAULT_PLAY_RES_Y,
+    aspect_ratio: AspectRatio | None = None,
+    play_res_x: int | None = None,
+    play_res_y: int | None = None,
 ) -> str:
-    """Build a complete 1080x1920 ``.ass`` script with ``WordPop`` and ``HookBanner``."""
+    """Build a multi-aspect ``.ass`` script with ``WordPop`` and ``HookBanner``."""
     kit = brand_kit or BrandKit()
-    resolved_font_cfg = font_config or resolve_font_config(kit)
+    eff_aspect: AspectRatio | None = (
+        aspect_ratio
+        if aspect_ratio is not None
+        else (clip.aspect_ratio if clip is not None else None)
+    )
+    res_x, res_y, caption_margin_v, hook_margin_v = resolve_ass_layout(
+        eff_aspect,
+        brand_kit=kit,
+        play_res_x=play_res_x,
+        play_res_y=play_res_y,
+    )
 
     source_words: Sequence[WordToken]
     if words is not None:
@@ -817,6 +1090,16 @@ def build_ass_document(
         source_words = clip.words
     else:
         source_words = ()
+
+    clean_hook = (
+        _resolve_hook_text(hook_text, clip, uppercase=kit.uppercase)
+        if kit.hook_banner_enabled
+        else ""
+    )
+    caption_sample = " ".join(str(t.word) for t in source_words)
+    base_font_cfg = font_config or resolve_font_config(kit)
+    wordpop_font_cfg = _resolve_script_safe_font(kit, caption_sample, base_font_cfg)
+    hook_font_cfg = _resolve_script_safe_font(kit, clean_hook, base_font_cfg)
 
     raw_emphasis = (
         emphasis_words
@@ -839,8 +1122,8 @@ def build_ass_document(
         "[Script Info]",
         "; Script generated by src.ass_builder",
         "ScriptType: v4.00+",
-        f"PlayResX: {play_res_x}",
-        f"PlayResY: {play_res_y}",
+        f"PlayResX: {res_x}",
+        f"PlayResY: {res_y}",
         "WrapStyle: 2",
         "ScaledBorderAndShadow: yes",
         "",
@@ -853,7 +1136,7 @@ def build_ass_document(
         ),
         _format_style_line(
             name="WordPop",
-            font_name=resolved_font_cfg.resolved_font,
+            font_name=wordpop_font_cfg.resolved_font,
             font_size=kit.font_size,
             primary_color=primary_style_color,
             secondary_color=highlight_style_color,
@@ -866,11 +1149,11 @@ def build_ass_document(
             alignment=2,
             margin_l=kit.margin_l,
             margin_r=kit.margin_r,
-            margin_v=kit.margin_v,
+            margin_v=caption_margin_v,
         ),
         _format_style_line(
             name="HookBanner",
-            font_name=resolved_font_cfg.resolved_font,
+            font_name=hook_font_cfg.resolved_font,
             font_size=kit.hook_font_size,
             primary_color=primary_style_color,
             secondary_color=highlight_style_color,
@@ -883,7 +1166,7 @@ def build_ass_document(
             alignment=8,
             margin_l=DEFAULT_HOOK_MARGIN_L,
             margin_r=DEFAULT_HOOK_MARGIN_R,
-            margin_v=kit.hook_margin_v,
+            margin_v=hook_margin_v,
         ),
         "",
         "[Events]",
@@ -891,7 +1174,6 @@ def build_ass_document(
     ]
 
     if kit.hook_banner_enabled:
-        clean_hook = _resolve_hook_text(hook_text, clip, uppercase=kit.uppercase)
         hook_duration = _resolve_hook_duration(
             kit,
             clip=clip,
@@ -941,8 +1223,9 @@ def write_ass_file(
     timeline_mapper: Any | None = None,
     clip_duration_sec: float | None = None,
     font_config: FontConfig | None = None,
-    play_res_x: int = DEFAULT_PLAY_RES_X,
-    play_res_y: int = DEFAULT_PLAY_RES_Y,
+    aspect_ratio: AspectRatio | None = None,
+    play_res_x: int | None = None,
+    play_res_y: int | None = None,
 ) -> Path:
     """Write a rendered ASS script string or build from words/clip into ``output_path``."""
     target = Path(output_path)
@@ -960,6 +1243,7 @@ def write_ass_file(
             timeline_mapper=timeline_mapper,
             clip_duration_sec=clip_duration_sec,
             font_config=font_config,
+            aspect_ratio=aspect_ratio,
             play_res_x=play_res_x,
             play_res_y=play_res_y,
         )
@@ -1013,6 +1297,7 @@ def build_srt_document(
 
 
 __all__ = [
+    "ASPECT_RATIO_SPECS",
     "DEFAULT_CHUNK_MAX_WORDS",
     "DEFAULT_CHUNK_MIN_WORDS",
     "DEFAULT_FONTS_DIR",
@@ -1028,11 +1313,15 @@ __all__ = [
     "build_ass_document",
     "build_srt_document",
     "chunk_words",
+    "contains_devanagari",
+    "contains_non_latin_script",
     "ensure_fonts",
     "format_ass_timestamp",
     "format_srt_timestamp",
     "list_brand_presets",
     "load_brand_preset",
+    "resolve_aspect_dimensions",
+    "resolve_ass_layout",
     "resolve_font_config",
     "sanitize_ass_text",
     "write_ass_file",

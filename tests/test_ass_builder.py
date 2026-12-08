@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -13,10 +14,14 @@ from src.ass_builder import (
     WordChunk,
     build_ass_document,
     chunk_words,
+    contains_devanagari,
+    contains_non_latin_script,
     ensure_fonts,
     format_ass_timestamp,
     list_brand_presets,
     load_brand_preset,
+    resolve_aspect_dimensions,
+    resolve_ass_layout,
     resolve_font_config,
     sanitize_ass_text,
     write_ass_file,
@@ -429,3 +434,153 @@ def test_all_presets_render_ass_and_brandkit_new_fields() -> None:
     assert len(word_lines) == 2
     assert "0:00:00.00,0:00:00.15" in word_lines[0]
     assert "0:00:00.15,0:00:00.30" in word_lines[1]
+
+
+def test_multi_aspect_playres_safe_zones_and_non_overlap() -> None:
+    assert resolve_aspect_dimensions("9:16") == (1080, 1920)
+    assert resolve_aspect_dimensions("1:1") == (1080, 1080)
+    assert resolve_aspect_dimensions("4:5") == (1080, 1350)
+    with pytest.raises(ValueError, match="aspect_ratio"):
+        resolve_aspect_dimensions("16:9")
+
+    spotlight = load_brand_preset("spotlight")
+    words = [
+        WordToken(word="Multi", start=0.0, end=0.4),
+        WordToken(word="aspect", start=0.4, end=0.8),
+        WordToken(word="captions!", start=0.8, end=1.3),
+    ]
+
+    expected_specs = {
+        "9:16": (1080, 1920, 420, 220),
+        "1:1": (1080, 1080, 120, 80),
+        "4:5": (1080, 1350, 180, 110),
+    }
+    for ratio, (exp_w, exp_h, exp_cap_mv, exp_hook_mv) in expected_specs.items():
+        clip = ClipCandidate(
+            clip_id=f"clip-{ratio}",
+            start=0.0,
+            end=2.0,
+            aspect_ratio=ratio,  # type: ignore[arg-type]
+            hook_banner="MULTI ASPECT HOOK",
+            words=words,
+        )
+        ass_text = build_ass_document(brand_kit=spotlight, clip=clip)
+        assert f"PlayResX: {exp_w}" in ass_text
+        assert f"PlayResY: {exp_h}" in ass_text
+
+        wordpop_style = _parse_style_fields(ass_text, "WordPop")
+        hook_style = _parse_style_fields(ass_text, "HookBanner")
+        assert int(wordpop_style["MarginV"]) == exp_cap_mv
+        assert int(hook_style["MarginV"]) == exp_hook_mv
+
+        # Verify generous vertical separation between top HookBanner and bottom WordPop
+        hook_bottom_est = int(hook_style["MarginV"]) + int(hook_style["Fontsize"]) * 2
+        caption_top_est = exp_h - int(wordpop_style["MarginV"]) - int(wordpop_style["Fontsize"]) * 2
+        assert hook_bottom_est < caption_top_est
+
+    # Explicit aspect_ratio argument overrides clip.aspect_ratio
+    clip_1_1 = ClipCandidate(
+        clip_id="override", start=0.0, end=1.5, aspect_ratio="1:1", words=words
+    )
+    ass_4_5 = build_ass_document(clip=clip_1_1, aspect_ratio="4:5", brand_kit=spotlight)
+    assert "PlayResX: 1080" in ass_4_5
+    assert "PlayResY: 1350" in ass_4_5
+    assert _parse_style_fields(ass_4_5, "WordPop")["MarginV"] == "180"
+
+    # Custom oversized hook_margin_v is clamped on 1:1 so hook banner & captions never overlap
+    crowded_kit = BrandKit(margin_v=140, hook_margin_v=760)
+    _, _, cap_mv, hook_mv = resolve_ass_layout("1:1", brand_kit=crowded_kit)
+    assert cap_mv == 140
+    assert hook_mv < 650
+
+
+def test_devanagari_unicode_detection_and_latin_hinglish_preservation(tmp_path: Path) -> None:
+    # Latin & Hinglish stay False for non-Latin script detection
+    assert contains_devanagari("Yeh AI kamaal hai bhai!") is False
+    assert contains_non_latin_script("Yeh AI kamaal hai bhai!") is False
+    assert contains_non_latin_script("Café résumé — 100% legit!") is False
+
+    # Devanagari characters (including matras & danda) trigger detection
+    assert contains_devanagari("नमस्ते") is True
+    assert contains_devanagari("कि") is True
+    assert contains_devanagari("यह AI कमाल है।") is True
+    assert contains_non_latin_script("यह AI कमाल है।") is True
+    assert contains_non_latin_script("مرحبا") is True
+
+    # Hinglish keeps Montserrat / Latin font
+    latin_dir = tmp_path / "latin_fonts"
+    latin_dir.mkdir()
+    (latin_dir / "Montserrat-Black.ttf").write_bytes(b"\x00\x01\x00\x00" + b"LATIN" * 16)
+    hinglish_cfg = resolve_font_config(
+        "Montserrat-Black",
+        font_dir=latin_dir,
+        text="Yeh AI kamaal hai!",
+    )
+    assert hinglish_cfg.resolved_font == "Montserrat-Black"
+    assert hinglish_cfg.used_fallback is False
+
+    # Hindi Devanagari switches cleanly to Devanagari-capable font (local or system)
+    hindi_sys_cfg = resolve_font_config(
+        "Montserrat-Black",
+        font_dir=latin_dir,
+        text="यह AI कमाल है",
+    )
+    assert hindi_sys_cfg.resolved_font != "Montserrat-Black"
+    assert hindi_sys_cfg.resolved_font in {
+        "Noto Sans Devanagari",
+        "Nirmala UI",
+        "Mangal",
+        "Kohinoor Devanagari",
+        "Lohit Devanagari",
+        "FreeSans",
+        "DejaVu Sans",
+    }
+    assert hindi_sys_cfg.used_fallback is True
+
+    # Local NotoSansDevanagari-Bold.ttf in font_dir takes top priority
+    (latin_dir / "NotoSansDevanagari-Bold.ttf").write_bytes(b"\x00\x01\x00\x00" + b"DEVA" * 16)
+    hindi_local_cfg = resolve_font_config(
+        "Montserrat-Black",
+        font_dir=latin_dir,
+        text="नमस्ते दोस्तों",
+    )
+    assert hindi_local_cfg.resolved_font == "Noto Sans Devanagari"
+    assert hindi_local_cfg.font_file == latin_dir / "NotoSansDevanagari-Bold.ttf"
+
+    # Separate style font resolution: Hindi captions + English hook banner
+    kit = BrandKit(font_name="Montserrat-Black", font_dir=str(latin_dir))
+    hindi_words = [
+        WordToken(word="नमस्ते", start=0.0, end=0.4),
+        WordToken(word="दोस्तों।", start=0.45, end=0.9),
+        WordToken(word="देखो!", start=0.95, end=1.4),
+    ]
+    ass_mixed = build_ass_document(
+        hindi_words,
+        brand_kit=kit,
+        hook_text="WATCH THIS NOW",
+    )
+    assert _parse_style_fields(ass_mixed, "WordPop")["Fontname"] == "Noto Sans Devanagari"
+    assert _parse_style_fields(ass_mixed, "HookBanner")["Fontname"] == "Montserrat-Black"
+
+    plain_lines = [
+        re.sub(r"\{[^}]*\}", "", line.rsplit(",,", 1)[1])
+        for line in ass_mixed.splitlines()
+        if ",WordPop," in line
+    ]
+    assert "नमस्ते दोस्तों।" in plain_lines
+    assert "देखो!" in plain_lines
+
+    # Reverse: Hinglish captions keep Montserrat-Black while Hindi hook uses Devanagari font
+    hinglish_words = [
+        WordToken(word="Yeh", start=0.0, end=0.3),
+        WordToken(word="kamaal", start=0.32, end=0.7),
+        WordToken(word="hai!", start=0.72, end=1.0),
+    ]
+    ass_hinglish = build_ass_document(
+        hinglish_words,
+        brand_kit=kit,
+        hook_text="यह कमाल देखो",
+    )
+    assert _parse_style_fields(ass_hinglish, "WordPop")["Fontname"] == "Montserrat-Black"
+    assert _parse_style_fields(ass_hinglish, "HookBanner")["Fontname"] == "Noto Sans Devanagari"
+    assert "YEH" in ass_hinglish and "KAMAAL" in ass_hinglish

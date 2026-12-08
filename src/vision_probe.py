@@ -39,6 +39,7 @@ DEFAULT_SCENE_THRESHOLD = 0.3
 DEFAULT_NUM_FACES = 4
 DEFAULT_PIPE_WIDTH = 320
 DEFAULT_SAMPLE_FPS = 2.5
+DEFAULT_MOTION_NOISE_FLOOR = 4
 
 _SHOWINFO_PTS_TIME_RE = re.compile(r"\bpts_time:\s*([-+]?\d+(?:\.\d+)?)")
 _MIN_SHOT_BOUNDARY_GAP_SEC = 1e-4
@@ -125,11 +126,13 @@ class DetectedFace(_FrozenVisionModel):
 
 
 class FrameObservation(_FrozenVisionModel):
-    """Per-frame face detections indexed by source-clip timestamp."""
+    """Per-frame face detections and motion telemetry indexed by source-clip timestamp."""
 
     frame_index: int = Field(ge=0)
     timestamp: float = Field(ge=0.0)
     faces: list[DetectedFace] = Field(default_factory=list)
+    motion_x: float = Field(default=0.5, ge=0.0, le=1.0)
+    motion_energy: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class ShotInterval(_FrozenVisionModel):
@@ -501,6 +504,45 @@ def create_face_landmarker(
         return mp_vision.FaceLandmarker.create_from_options(options)
 
 
+def compute_frame_motion(
+    curr_frame: np.ndarray,
+    prev_frame_i16: np.ndarray | None,
+    *,
+    noise_floor: int = DEFAULT_MOTION_NOISE_FLOOR,
+) -> tuple[float, float, np.ndarray]:
+    """Compute column-weighted motion X-centroid and normalized energy from RGB frame diff."""
+    curr_i16 = curr_frame.astype(np.int16)
+    if prev_frame_i16 is None or prev_frame_i16.shape != curr_i16.shape:
+        return 0.5, 0.0, curr_i16
+
+    diff = np.abs(curr_i16 - prev_frame_i16)
+    total_elements = curr_i16.size
+    if total_elements <= 0:
+        return 0.5, 0.0, curr_i16
+
+    motion_energy = _clamp01(float(diff.sum()) / float(total_elements * 255.0))
+    if motion_energy <= 0.0:
+        return 0.5, 0.0, curr_i16
+
+    width = curr_i16.shape[1]
+    if width <= 1:
+        return 0.5, motion_energy, curr_i16
+
+    if noise_floor > 0 and int(diff.max()) > noise_floor:
+        col_source = np.maximum(diff - noise_floor, 0)
+    else:
+        col_source = diff
+
+    col_energy = col_source.sum(axis=(0, 2), dtype=np.float64)
+    total_col_energy = float(col_energy.sum())
+    if total_col_energy <= 0.0:
+        return 0.5, motion_energy, curr_i16
+
+    col_centers = (np.arange(width, dtype=np.float64) + 0.5) / float(width)
+    centroid_x = float(np.dot(col_energy, col_centers) / total_col_energy)
+    return _clamp01(centroid_x), motion_energy, curr_i16
+
+
 def _extract_jaw_open_score(blendshapes: Sequence[Any] | None) -> float:
     """Extract normalized ``jawOpen`` score from a face blendshape category sequence."""
     if not blendshapes:
@@ -706,6 +748,7 @@ def probe_video_vision(
 
             frame_index = 0
             prev_ts_ms = -1
+            prev_frame_i16: np.ndarray | None = None
             while True:
                 raw_frame = _read_exact_frame(proc.stdout, frame_bytes)
                 if not raw_frame or len(raw_frame) < frame_bytes:
@@ -714,6 +757,10 @@ def probe_video_vision(
                 # Zero-copy uint8 view kept alive across MediaPipe detect_for_video.
                 frame_view = np.frombuffer(raw_frame, dtype=np.uint8).reshape(
                     (pipe_height, pipe_width, 3)
+                )
+                motion_x, motion_energy, prev_frame_i16 = compute_frame_motion(
+                    frame_view,
+                    prev_frame_i16,
                 )
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_view)
 
@@ -728,6 +775,8 @@ def probe_video_vision(
                         frame_index=frame_index,
                         timestamp=timestamp_sec,
                         faces=faces,
+                        motion_x=motion_x,
+                        motion_energy=motion_energy,
                     )
                 )
                 frame_index += 1
@@ -767,6 +816,7 @@ def probe_video_vision(
 
 __all__ = [
     "DEFAULT_FACE_LANDMARKER_MODEL_PATH",
+    "DEFAULT_MOTION_NOISE_FLOOR",
     "DEFAULT_NUM_FACES",
     "DEFAULT_PIPE_WIDTH",
     "DEFAULT_SAMPLE_FPS",
@@ -779,6 +829,7 @@ __all__ = [
     "VisionProbeError",
     "VisionProbeResult",
     "build_shot_intervals",
+    "compute_frame_motion",
     "compute_scaled_height",
     "create_face_landmarker",
     "detect_shots",

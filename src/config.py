@@ -30,6 +30,7 @@ class PathsConfig(_FrozenConfig):
     music: Path = Path("music")
     credentials: Path = Path("credentials")
     fonts: Path = Path("assets/fonts")
+    backgrounds: Path = Path("backgrounds")
 
 
 class IngestConfig(_FrozenConfig):
@@ -258,7 +259,16 @@ class AppSettings(BaseSettings):
 
     def ensure_directories(self) -> None:
         """Create configured working directories on disk."""
-        for attr in ("downloads", "clips", "final", "logs", "music", "credentials", "fonts"):
+        for attr in (
+            "downloads",
+            "clips",
+            "final",
+            "logs",
+            "music",
+            "credentials",
+            "fonts",
+            "backgrounds",
+        ):
             target = self.resolve_path(getattr(self.paths, attr))
             target.mkdir(parents=True, exist_ok=True)
 

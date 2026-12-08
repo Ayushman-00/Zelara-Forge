@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -37,14 +37,20 @@ from src.ass_builder import (
 )
 from src.config import AppSettings, load_settings
 from src.contracts import BrandKit
+from src.cover_extractor import CoverExtractionError
+from src.fcpxml_export import FCPXMLExportError
 from src.ffmpeg_utils import resolve_ffprobe_binary
+from src.llm import LLMConfigError, LLMProviderError
+from src.translator import SUPPORTED_LANGUAGES, TranslationError
 from src.web.jobs import (
+    ALLOWED_BACKGROUND_EXTENSIONS,
     ALLOWED_MUSIC_EXTENSIONS,
     ClipNotFoundError,
     JobManager,
     JobNotFoundError,
     JobValidationError,
     normalize_cookies_from_browser,
+    sanitize_background_upload_filename,
     sanitize_brand_kit_name,
     sanitize_filename,
     sanitize_music_upload_filename,
@@ -94,11 +100,31 @@ class ClipPatchBody(BaseModel):
     jump_cuts_enabled: bool | None = None
     broll_enabled: bool | None = None
     captions_enabled: bool | None = None
-    layout_mode: Literal["auto", "single", "split", "screenshare"] | None = None
+    layout_mode: Literal[
+        "auto", "single", "split", "screenshare", "retention_split"
+    ] | None = None
+    aspect_ratio: Literal["9:16", "1:1", "4:5"] | None = None
+    retention_background: str | None = None
+    punch_zoom_enabled: bool | None = None
+    profanity_bleep_enabled: bool | None = None
     preset: str | None = None
     music_file: str | None = None
     music_volume: float | None = Field(default=None, ge=0.0, le=0.5)
     selected: bool | None = None
+
+
+class TranslateClipBody(BaseModel):
+    """Request payload accepted by ``POST /api/jobs/{job_id}/clips/{clip_id}/translate``."""
+
+    target_language: str | None = None
+    revert: bool = False
+
+
+class CoverExtractBody(BaseModel):
+    """Optional payload accepted by ``POST /api/jobs/{job_id}/clips/{clip_id}/cover``."""
+
+    include_hook_banner: bool = True
+    hook_text: str | None = None
 
 
 class RenderTriggerBody(BaseModel):
@@ -204,35 +230,122 @@ def _probe_audio_duration_safe(audio_path: Path) -> float | None:
     return None
 
 
-def _list_music_tracks(music_dir: Path) -> list[dict[str, Any]]:
+def _list_media_library_files(
+    media_dir: Path,
+    allowed_extensions: frozenset[str],
+) -> list[dict[str, Any]]:
     try:
-        music_dir.mkdir(parents=True, exist_ok=True)
+        media_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        if not music_dir.is_dir():
+        if not media_dir.is_dir():
             return []
 
     files = sorted(
         (
             entry
-            for entry in music_dir.iterdir()
-            if entry.is_file() and entry.suffix.lower() in ALLOWED_MUSIC_EXTENSIONS
+            for entry in media_dir.iterdir()
+            if entry.is_file() and entry.suffix.lower() in allowed_extensions
         ),
         key=lambda p: p.name,
     )
-    tracks: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
     for entry in files:
         try:
             size_bytes = entry.stat().st_size
         except OSError:
             continue
-        tracks.append(
+        items.append(
             {
                 "filename": entry.name,
                 "size_bytes": size_bytes,
                 "duration_sec": _probe_audio_duration_safe(entry),
             }
         )
-    return tracks
+    return items
+
+
+def _list_music_tracks(music_dir: Path) -> list[dict[str, Any]]:
+    return _list_media_library_files(music_dir, ALLOWED_MUSIC_EXTENSIONS)
+
+
+def _list_background_clips(backgrounds_dir: Path) -> list[dict[str, Any]]:
+    return _list_media_library_files(backgrounds_dir, ALLOWED_BACKGROUND_EXTENSIONS)
+
+
+def _normalize_optional_clip_ref(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a string or null.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if "\x00" in value or "%00" in value.lower() or ".." in Path(cleaned).parts:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} path.")
+    return cleaned
+
+
+async def _save_media_library_upload(
+    request: Request,
+    *,
+    target_dir: Path,
+    sanitizer: Callable[[str], str],
+    media_label: str,
+) -> dict[str, Any]:
+    try:
+        form = await request.form()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
+
+    file_item = form.get("file")
+    raw_filename = str(getattr(file_item, "filename", "") or "")
+    if file_item is None or not hasattr(file_item, "read") or not raw_filename.strip():
+        raise HTTPException(status_code=400, detail="Upload requires a non-empty 'file' field.")
+
+    try:
+        safe_name = sanitizer(raw_filename)
+    except JobValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_root = target_dir.resolve()
+    dest_path = (target_root / safe_name).resolve()
+    if dest_path.parent != target_root or dest_path == target_root:
+        raise HTTPException(status_code=400, detail=f"Invalid {media_label} target path.")
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{Path(safe_name).stem[:24]}.",
+        dir=target_root,
+    )
+    tmp_path = Path(tmp_name)
+    bytes_written = 0
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            while True:
+                chunk = await file_item.read(1024 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                bytes_written += len(chunk)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        close_fn = getattr(file_item, "close", None)
+        if callable(close_fn):
+            await close_fn()
+
+    if bytes_written <= 0:
+        tmp_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Uploaded {media_label} file is empty.")
+
+    os.replace(tmp_path, dest_path)
+    duration_sec = await run_in_threadpool(_probe_audio_duration_safe, dest_path)
+    return {
+        "filename": safe_name,
+        "size_bytes": dest_path.stat().st_size,
+        "duration_sec": duration_sec,
+    }
 
 
 async def _parse_analyze_request(
@@ -402,6 +515,7 @@ def create_app(
             "has_groq_key": bool(cfg.groq_api_key.strip()),
             "has_pixabay_key": bool(cfg.pixabay_api_key.strip()),
             "has_gemini_key": bool(cfg.gemini_api_key.strip()),
+            "supported_languages": list(SUPPORTED_LANGUAGES),
             "presets": list_brand_presets(resolved_presets_dir),
         }
 
@@ -577,6 +691,112 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
+    @app.get("/api/jobs/{job_id}/clips/{clip_id}/fcpxml")
+    def api_export_clip_fcpxml(job_id: str, clip_id: str) -> Response:
+        try:
+            content, filename = manager.export_clip_fcpxml(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (JobValidationError, FCPXMLExportError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return Response(
+            content=content,
+            media_type="application/xml; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.post("/api/jobs/{job_id}/clips/{clip_id}/translate")
+    async def api_translate_clip(
+        job_id: str,
+        clip_id: str,
+        body: TranslateClipBody,
+    ) -> dict[str, Any]:
+        try:
+            clip_dict = await run_in_threadpool(
+                manager.translate_clip_words,
+                job_id,
+                clip_id,
+                target_language=body.target_language,
+                revert=body.revert,
+            )
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (LLMProviderError, TranslationError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "translated_language": clip_dict.get("translated_language"),
+            "clip": clip_dict,
+        }
+
+    @app.post("/api/jobs/{job_id}/clips/{clip_id}/cover")
+    async def api_extract_clip_cover(
+        job_id: str,
+        clip_id: str,
+        body: CoverExtractBody | None = Body(default=None),
+    ) -> dict[str, Any]:
+        payload = body or CoverExtractBody()
+        try:
+            extraction, clip_dict = await run_in_threadpool(
+                manager.extract_clip_cover,
+                job_id,
+                clip_id,
+                include_hook_banner=payload.include_hook_banner,
+                hook_text=payload.hook_text,
+            )
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CoverExtractionError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "cover_image_path": extraction.output_path,
+            "cover_url": clip_dict.get("cover_url"),
+            "timestamp": extraction.timestamp,
+            "width": extraction.width,
+            "height": extraction.height,
+            "file_size_bytes": extraction.file_size_bytes,
+            "score": extraction.score,
+            "has_face": extraction.has_face,
+            "hook_text_applied": extraction.hook_text_applied,
+            "clip": clip_dict,
+        }
+
+    @app.get("/api/jobs/{job_id}/clips/{clip_id}/cover")
+    def api_get_clip_cover(
+        job_id: str,
+        clip_id: str,
+        download: bool = False,
+    ) -> FileResponse:
+        try:
+            cover_path = manager.get_clip_cover_path(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError, JobValidationError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if download:
+            return FileResponse(
+                path=cover_path,
+                media_type="image/jpeg",
+                filename=f"{job_id}_{clip_id}_cover.jpg",
+                content_disposition_type="attachment",
+            )
+        return FileResponse(
+            path=cover_path,
+            media_type="image/jpeg",
+            content_disposition_type="inline",
+        )
+
     @app.get("/api/music")
     async def api_list_music() -> dict[str, list[dict[str, Any]]]:
         tracks = await run_in_threadpool(_list_music_tracks, manager.music_dir)
@@ -584,64 +804,35 @@ def create_app(
 
     @app.post("/api/music", status_code=201)
     async def api_upload_music(request: Request) -> JSONResponse:
-        try:
-            form = await request.form()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
-
-        file_item = form.get("file")
-        raw_filename = str(getattr(file_item, "filename", "") or "")
-        if file_item is None or not hasattr(file_item, "read") or not raw_filename.strip():
-            raise HTTPException(status_code=400, detail="Upload requires a non-empty 'file' field.")
-
-        try:
-            safe_name = sanitize_music_upload_filename(raw_filename)
-        except JobValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        music_dir = manager.music_dir
-        music_dir.mkdir(parents=True, exist_ok=True)
-        music_root = music_dir.resolve()
-        dest_path = (music_root / safe_name).resolve()
-        if dest_path.parent != music_root or dest_path == music_root:
-            raise HTTPException(status_code=400, detail="Invalid music target path.")
-
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{Path(safe_name).stem[:24]}.",
-            dir=music_root,
+        track_info = await _save_media_library_upload(
+            request,
+            target_dir=manager.music_dir,
+            sanitizer=sanitize_music_upload_filename,
+            media_label="music",
         )
-        tmp_path = Path(tmp_name)
-        bytes_written = 0
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                while True:
-                    chunk = await file_item.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    bytes_written += len(chunk)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-        finally:
-            close_fn = getattr(file_item, "close", None)
-            if callable(close_fn):
-                await close_fn()
-
-        if bytes_written <= 0:
-            tmp_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail="Uploaded music file is empty.")
-
-        os.replace(tmp_path, dest_path)
-        duration_sec = await run_in_threadpool(_probe_audio_duration_safe, dest_path)
-        track_info = {
-            "filename": safe_name,
-            "size_bytes": dest_path.stat().st_size,
-            "duration_sec": duration_sec,
-        }
         return JSONResponse(
             status_code=201,
-            content={"track": track_info, "filename": safe_name},
+            content={"track": track_info, "filename": track_info["filename"]},
+        )
+
+    @app.get("/api/backgrounds")
+    async def api_list_backgrounds() -> dict[str, list[dict[str, Any]]]:
+        backgrounds = await run_in_threadpool(
+            _list_background_clips, manager.backgrounds_dir
+        )
+        return {"backgrounds": backgrounds}
+
+    @app.post("/api/backgrounds", status_code=201)
+    async def api_upload_background(request: Request) -> JSONResponse:
+        bg_info = await _save_media_library_upload(
+            request,
+            target_dir=manager.backgrounds_dir,
+            sanitizer=sanitize_background_upload_filename,
+            media_label="background",
+        )
+        return JSONResponse(
+            status_code=201,
+            content={"background": bg_info, "filename": bg_info["filename"]},
         )
 
     @app.get("/api/brand-kits")
@@ -675,8 +866,15 @@ def create_app(
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        normalized_payload: dict[str, Any] = {**payload, "name": safe_name}
+        for clip_field in ("intro_clip", "outro_clip"):
+            if clip_field in normalized_payload:
+                normalized_payload[clip_field] = _normalize_optional_clip_ref(
+                    normalized_payload[clip_field], clip_field
+                )
+
         try:
-            kit = BrandKit.model_validate({**payload, "name": safe_name})
+            kit = BrandKit.model_validate(normalized_payload)
         except PydanticValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
