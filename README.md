@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-22c55e.svg)](LICENSE)
 [![Groq Free Tier](https://img.shields.io/badge/AI-100%25%20Free%20Groq%20Default-f59e0b)](config/config.yaml)
 
-Zelara Forge is an independent open-source project by [Ayushman-00](LICENSE) that turns long-form YouTube videos or local recordings into multi-aspect (`9:16`, `1:1`, `4:5`) clips via an **audio-first, zero-fallback** AI pipeline and **single-pass hardware-accelerated FFmpeg**—paired with the **Zelara Forge Web Studio** NLE, headless batch CLI, and a 10-tool stdio MCP server.
+Zelara Forge is an independent open-source project by [Ayushman-00](https://github.com/Ayushman-00) that turns long-form YouTube videos or local recordings into multi-aspect (`9:16`, `1:1`, `4:5`) clips via an **audio-first, zero-fallback** AI pipeline and **single-pass hardware-accelerated FFmpeg**—paired with the **Zelara Forge Web Studio** NLE, headless batch CLI, and a 10-tool stdio MCP server.
 
 ![Zelara Forge Studio — 3-Pane NLE Workspace](docs/images/studio-workspace.png)
 
@@ -246,6 +246,7 @@ Measured on Windows 11 (`AMD64`, 6 physical / 12 logical CPU cores, 15.31 GB RAM
 │   └── mcp_config.example.json  # Antigravity / Claude / Cursor MCP config template
 ├── cli.py                    # Headless CLI (serve, mcp, analyze, render, run, watch, upload)
 ├── pyproject.toml            # Python 3.11+ package metadata (zelara-forge), Ruff & Pytest config
+├── CHANGELOG.md              # Release summary for GitHub Releases
 ├── .env.example              # Environment template (GROQ_API_KEY + optional keys)
 ├── config/
 │   ├── config.yaml           # Single-path pipeline configuration
