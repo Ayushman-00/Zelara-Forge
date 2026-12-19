@@ -32,3 +32,12 @@ music/*.ogg
 *.mp4
 *.mov
 *.mkv
+
+# Local-only agent files & runtime-generated binaries
+.agents/
+*.task
+assets/sfx/*.wav
+music/*
+!music/.gitkeep
+backgrounds/*
+!backgrounds/.gitkeep
