@@ -45,15 +45,19 @@ _FnT = TypeVar("_FnT", bound=Callable[..., Any])
 _VALID_PRIVACY_STATUSES = frozenset({"private", "public", "unlisted"})
 _MCP_INSTRUCTIONS = (
     "Zelara Forge turns long-form YouTube URLs or local videos into social "
-    "9:16, 1:1, or 4:5 clips. Typical workflow: call zelara_analyze -> inspect "
-    "word-indexed transcripts via zelara_get_job -> optionally refine clip "
-    "boundaries, brand kit preset, aspect ratio, layout mode, retention "
-    "background, hook banner, jump cuts, B-roll, punch zooms, profanity bleep, "
-    "or background music via zelara_update_clip -> optionally translate via "
-    "zelara_translate_clip -> render via zelara_render_clips -> extract cover "
-    "via zelara_extract_cover, export subtitles/FCPXML via "
-    "zelara_export_subtitles or zelara_export_fcpxml, or upload/schedule via "
-    "zelara_schedule_youtube."
+    "9:16, 1:1, or 4:5 clips. Typical workflow: call zelara_analyze (with optional "
+    "max_clips, analyze_start_sec/analyze_end_sec, custom_vocabulary, audio_path, "
+    "and multimodal_mode) -> inspect word-indexed transcripts via zelara_get_job -> "
+    "optionally attach or remove per-clip imported audio tracks via "
+    "zelara_import_clip_audio / zelara_remove_clip_audio, generate A/B hook "
+    "variants via zelara_generate_hook_variants, or refine clip boundaries, brand kit "
+    "preset, aspect ratio, layout mode, retention background, hook banner, jump cuts, "
+    "B-roll, punch zooms, profanity bleep, micro-SFX, color polish, progress bar, "
+    "seamless loop, export quality, custom audio mode/volume, or background music via "
+    "zelara_update_clip -> optionally translate via zelara_translate_clip -> render "
+    "via zelara_render_clips -> extract cover via zelara_extract_cover, export "
+    "subtitles/FCPXML via zelara_export_subtitles or zelara_export_fcpxml, or "
+    "upload/schedule via zelara_schedule_youtube."
 )
 
 
@@ -165,30 +169,56 @@ def create_mcp_server(
         source: str,
         custom_prompt: str | None = None,
         cookies_from_browser: str | None = None,
+        max_clips: int | None = None,
+        analyze_start_sec: float | None = None,
+        analyze_end_sec: float | None = None,
+        custom_vocabulary: list[str] | str | None = None,
+        audio_path: str | None = None,
+        multimodal_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Ingest 16kHz audio, transcribe via Groq, and score ranked highlight clips.
+        """Ingest 16kHz audio or visual keyframes, transcribe via Groq, and score ranked clips.
 
         Args:
             source: YouTube URL or local media file path.
             custom_prompt: Optional highlight curation focus prompt.
             cookies_from_browser: Optional browser name for yt-dlp cookies
                 (e.g. chrome, edge, firefox, brave).
+            max_clips: Optional explicit candidate cap (defaults to Auto duration scaling).
+            analyze_start_sec: Optional start offset in seconds for timeframe trimming.
+            analyze_end_sec: Optional end offset in seconds for timeframe trimming.
+            custom_vocabulary: Optional domain jargon/proper nouns for Groq Whisper prompt.
+            audio_path: Optional local audio track (.mp3/.wav/.m4a/.aac/.ogg/.flac)
+                for voiceover/music narration analysis on silent or speech clips.
+            multimodal_mode: Optional visual curation policy ('auto', 'always', or 'off').
         """
         cleaned_source = (source or "").strip()
         if not cleaned_source:
             raise ValueError("source must be a non-empty URL or local media file path.")
+
+        cleaned_audio = audio_path.strip() or None if isinstance(audio_path, str) else None
+        if audio_path is not None and not isinstance(audio_path, str):
+            raise ValueError("audio_path must be a local file path string or null.")
 
         manager = state.get_manager()
         job_id = f"job-{uuid4().hex[:12]}"
         loop = asyncio.get_running_loop()
         queue = manager.subscribe(job_id, loop)
         try:
-            manager.create_analyze_job(
-                job_id=job_id,
-                source=cleaned_source,
-                custom_prompt=custom_prompt,
-                cookies_from_browser=cookies_from_browser,
-            )
+            create_kwargs: dict[str, Any] = {
+                "job_id": job_id,
+                "source": cleaned_source,
+                "custom_prompt": custom_prompt,
+                "cookies_from_browser": cookies_from_browser,
+                "max_clips": max_clips,
+                "analyze_start_sec": analyze_start_sec,
+                "analyze_end_sec": analyze_end_sec,
+                "custom_vocabulary": custom_vocabulary,
+            }
+            if cleaned_audio is not None:
+                create_kwargs["imported_audio_path"] = cleaned_audio
+            if multimodal_mode is not None:
+                create_kwargs["multimodal_mode"] = multimodal_mode
+            manager.create_analyze_job(**create_kwargs)
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=0.5)
@@ -219,6 +249,15 @@ def create_mcp_server(
             "duration_sec": record.duration_sec,
             "source_url": record.source_url,
             "source_path": record.source_path,
+            "max_clips": record.max_clips,
+            "analyze_start_sec": record.analyze_start_sec,
+            "analyze_end_sec": record.analyze_end_sec,
+            "analyzed_duration_sec": record.analyzed_duration_sec,
+            "custom_vocabulary": list(record.custom_vocabulary),
+            "has_voice": record.has_voice,
+            "curation_mode": record.curation_mode,
+            "imported_audio_path": record.imported_audio_path,
+            "imported_audio_duration_sec": record.imported_audio_duration_sec,
             "clips_count": len(ranked),
             "clips": [
                 {
@@ -231,6 +270,9 @@ def create_mcp_server(
                     "start_word_idx": clip.start_word_idx,
                     "end_word_idx": clip.end_word_idx,
                     "virality_score": clip.virality_score,
+                    "selected": record.clip_states.get(clip.clip_id, ClipUIState()).selected,
+                    "curation_mode": clip.curation_mode,
+                    "custom_audio_path": clip.custom_audio_path,
                     "hook_rationale": (
                         clip.breakdown.rationale if clip.breakdown is not None else ""
                     ),
@@ -301,6 +343,13 @@ def create_mcp_server(
         profanity_bleep_enabled: bool | None = None,
         music_file: str | None = None,
         music_volume: float | None = None,
+        micro_sfx_enabled: bool | None = None,
+        color_polish_enabled: bool | None = None,
+        progress_bar_enabled: bool | None = None,
+        seamless_loop_enabled: bool | None = None,
+        export_quality: str | None = None,
+        custom_audio_mode: str | None = None,
+        custom_audio_volume: float | None = None,
     ) -> dict[str, Any]:
         """Update frozen clip contracts and UI/render settings via ``JobManager``.
 
@@ -322,6 +371,13 @@ def create_mcp_server(
             "profanity_bleep_enabled": profanity_bleep_enabled,
             "music_file": music_file,
             "music_volume": music_volume,
+            "micro_sfx_enabled": micro_sfx_enabled,
+            "color_polish_enabled": color_polish_enabled,
+            "progress_bar_enabled": progress_bar_enabled,
+            "seamless_loop_enabled": seamless_loop_enabled,
+            "export_quality": export_quality,
+            "custom_audio_mode": custom_audio_mode,
+            "custom_audio_volume": custom_audio_volume,
         }
         for key, value in raw_fields.items():
             if value is not None:
@@ -332,6 +388,25 @@ def create_mcp_server(
         return {
             "job_id": job_id,
             "clip": updated_clip,
+        }
+
+    @server.tool()
+    @_surface_tool_errors
+    async def zelara_generate_hook_variants(
+        job_id: str,
+        clip_id: str,
+    ) -> dict[str, Any]:
+        """Generate 3 A/B hook banner & title variants (Contrarian/Curiosity/Outcome)."""
+        manager = state.get_manager()
+        variants, clip_dict = await anyio.to_thread.run_sync(
+            functools.partial(manager.generate_clip_hook_variants, job_id, clip_id)
+        )
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "variants": variants,
+            "hook_variants": variants,
+            "clip": clip_dict,
         }
 
     @server.tool()
@@ -589,6 +664,51 @@ def create_mcp_server(
             "video_id": video_id,
             "youtube_url": f"https://youtube.com/watch?v={video_id}" if video_id else "",
             "upload_result": result,
+        }
+
+    @server.tool()
+    @_surface_tool_errors
+    async def zelara_import_clip_audio(
+        job_id: str,
+        clip_id: str,
+        audio_path: str,
+        audio_mode: str = "replace",
+        audio_volume: float = 1.0,
+    ) -> dict[str, Any]:
+        """Attach a local audio track to a Short clip, transcribe via Groq, and align subtitles."""
+        cleaned_audio = (audio_path or "").strip() if isinstance(audio_path, str) else ""
+        if not cleaned_audio:
+            raise ValueError("audio_path must be a non-empty local audio file path.")
+        manager = state.get_manager()
+        clip_dict = await anyio.to_thread.run_sync(
+            functools.partial(
+                manager.attach_clip_audio,
+                job_id,
+                clip_id,
+                cleaned_audio,
+                audio_mode=audio_mode,  # type: ignore[arg-type]
+                audio_volume=audio_volume,
+            )
+        )
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "clip": clip_dict,
+        }
+
+    @server.tool()
+    @_surface_tool_errors
+    def zelara_remove_clip_audio(
+        job_id: str,
+        clip_id: str,
+    ) -> dict[str, Any]:
+        """Detach an imported audio track from a Short clip and restore original subtitles."""
+        manager = state.get_manager()
+        clip_dict = manager.remove_clip_audio(job_id, clip_id)
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "clip": clip_dict,
         }
 
     return server

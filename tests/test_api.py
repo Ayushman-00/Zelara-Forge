@@ -33,7 +33,7 @@ from src.contracts import (
     WordToken,
 )
 from src.ffmpeg_utils import resolve_ffmpeg_binary
-from src.web.jobs import apply_forced_layout_mode
+from src.web.jobs import ClipRenderResultInfo, JobManager, apply_forced_layout_mode
 from src.web.server import create_app
 
 
@@ -596,9 +596,11 @@ def test_patch_clip_immutable_trim_typo_and_sse_update(tmp_path: Path) -> None:
 
 
 def test_selective_concurrency_one_render_and_range_streaming(tmp_path: Path) -> None:
+    from src.config import RenderConfig
+
     presets_dir = tmp_path / "presets"
     _seed_presets(presets_dir)
-    cfg = _make_settings(tmp_path)
+    cfg = _make_settings(tmp_path).model_copy(update={"render": RenderConfig(max_parallel_jobs=1)})
     sample = _sample_analyze_result(tmp_path, job_id="job-render")
 
     from src.web.jobs import JobRecord
@@ -2429,5 +2431,992 @@ def test_studio_ui_v22_obsidian_and_anti_slop_guardrails() -> None:
         r"\b" + "de" + r"script\b",
     ):
         assert re.search(pattern, bundle, re.IGNORECASE) is None
+
+
+def test_resolve_max_parallel_jobs_auto_and_clamping() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import src.hw_encoder as hw_encoder_mod
+    from src.config import RenderConfig
+    from src.web.jobs import resolve_max_parallel_jobs
+
+    auto_cfg = SimpleNamespace(render=RenderConfig(max_parallel_jobs="auto"))
+    with patch.object(
+        hw_encoder_mod,
+        "probe_h264_encoder",
+        return_value=SimpleNamespace(codec="h264_nvenc", is_hardware=True),
+    ):
+        assert resolve_max_parallel_jobs(auto_cfg) == 2
+
+    with patch.object(
+        hw_encoder_mod,
+        "probe_h264_encoder",
+        return_value=SimpleNamespace(codec="libx264", is_hardware=False),
+    ):
+        assert resolve_max_parallel_jobs(auto_cfg) == 1
+
+    assert resolve_max_parallel_jobs(SimpleNamespace(render=RenderConfig(max_parallel_jobs=1))) == 1
+    assert resolve_max_parallel_jobs(SimpleNamespace(render=RenderConfig(max_parallel_jobs=3))) == 3
+    zero_cfg = SimpleNamespace(render=SimpleNamespace(max_parallel_jobs=0))
+    nine_cfg = SimpleNamespace(render=SimpleNamespace(max_parallel_jobs=9))
+    assert resolve_max_parallel_jobs(zero_cfg) == 1
+    assert resolve_max_parallel_jobs(nine_cfg) == 3
+
+
+def test_v23_parallel_gpu_batch_render_no_race_and_sse_events(tmp_path: Path) -> None:
+    import json
+    import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import src.hw_encoder as hw_encoder_mod
+    import src.pipeline as pipeline_mod
+    from src.config import RenderConfig
+    from src.contracts import RenderResult
+    from src.web.server import create_app
+
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path).model_copy(
+        update={"render": RenderConfig(max_parallel_jobs="auto")}
+    )
+
+    sample = _sample_analyze_result(tmp_path, job_id="job-parallel").model_copy(
+        update={"duration_sec": 600.0}
+    )
+
+    with patch.object(
+        hw_encoder_mod,
+        "probe_h264_encoder",
+        return_value=SimpleNamespace(codec="h264_nvenc", is_hardware=True),
+    ):
+        app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+
+    assert app.state.job_manager.max_parallel_jobs == 2
+    assert app.state.job_manager._render_executor._max_workers == 2
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    concurrency_lock = threading.Lock()
+    active_workers = 0
+    max_observed = 0
+    captured_kwargs: dict[str, dict[str, object]] = {}
+    orig_build_layout = pipeline_mod.build_layout_plan
+    orig_render_clip = pipeline_mod.render_clip
+
+    def fake_analyze(*args, **kwargs):
+        return sample
+
+    def fake_render_selected(analyze_result, clip_ids=None, **kwargs):
+        nonlocal active_workers, max_observed
+        assert pipeline_mod.build_layout_plan is orig_build_layout
+        assert pipeline_mod.render_clip is orig_render_clip
+        cid = str(clip_ids[0])
+        with concurrency_lock:
+            active_workers += 1
+            max_observed = max(max_observed, active_workers)
+            captured_kwargs[cid] = dict(kwargs)
+        try:
+            barrier.wait()
+            out_dir = cfg.resolve_path(cfg.paths.final) / analyze_result.job_id
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_mp4 = out_dir / f"{cid}.mp4"
+            mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"0" * 64
+            out_mp4.write_bytes(mp4_bytes)
+            clip_obj = next(c for c in analyze_result.candidates if c.clip_id == cid)
+            return [
+                RenderResult(
+                    job_id=analyze_result.job_id,
+                    clip_id=cid,
+                    output_path=str(out_mp4),
+                    duration_sec=clip_obj.end - clip_obj.start,
+                    encoder_used="h264_nvenc",
+                    file_size_bytes=len(mp4_bytes),
+                )
+            ]
+        finally:
+            with concurrency_lock:
+                active_workers -= 1
+
+    try:
+        with (
+            TestClient(app) as client,
+            patch.object(pipeline_mod, "analyze", side_effect=fake_analyze),
+            patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected),
+        ):
+            cfg_res = client.get("/config")
+            assert cfg_res.status_code == 200
+            assert cfg_res.json()["max_parallel_jobs"] == 2
+
+            analyze_res = client.post("/api/analyze", json={"source": str(tmp_path / "in.mp4")})
+            assert analyze_res.status_code == 202
+            job_id = analyze_res.json()["job_id"]
+
+            for _ in range(100):
+                job_data = client.get(f"/api/jobs/{job_id}").json()
+                if job_data["status"] == "ready":
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError("Analyze job did not reach ready state")
+
+            c1_id = job_data["clips"][0]["clip_id"]
+            c2_id = job_data["clips"][1]["clip_id"]
+            patch_res = client.patch(
+                f"/api/jobs/{job_id}/clips/{c1_id}",
+                json={
+                    "selected": True,
+                    "micro_sfx_enabled": True,
+                    "color_polish_enabled": True,
+                    "progress_bar_enabled": True,
+                    "seamless_loop_enabled": True,
+                    "export_quality": "4k30",
+                },
+            )
+            assert patch_res.status_code == 200
+            assert (
+                client.patch(
+                    f"/api/jobs/{job_id}/clips/{c2_id}",
+                    json={"selected": True, "export_quality": "1080p60"},
+                ).status_code
+                == 200
+            )
+
+            manager = app.state.job_manager
+            events: list[dict[str, object]] = []
+            events_lock = threading.Lock()
+            orig_publish = manager._publish
+
+            def capturing_publish(jid: str, event: str, data: dict[str, object]) -> None:
+                with events_lock:
+                    events.append({"event": event, "data": dict(data)})
+                orig_publish(jid, event, data)
+
+            with patch.object(manager, "_publish", side_effect=capturing_publish):
+                render_res = client.post(
+                    f"/api/jobs/{job_id}/render",
+                    json={"clip_ids": [c1_id, c2_id]},
+                )
+                assert render_res.status_code == 202
+
+                for _ in range(150):
+                    state = client.get(f"/api/jobs/{job_id}").json()
+                    if all(c["render_status"] == "rendered" for c in state["clips"]):
+                        if any(ev["event"] == "render_complete" for ev in events):
+                            break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("Parallel render batch did not complete")
+
+            assert max_observed == 2
+            event_names = {ev["event"] for ev in events}
+            assert {"clip_render_progress", "clip_rendered", "render_complete"}.issubset(
+                event_names
+            )
+            assert any(
+                ev["event"] == "clip_render_progress"
+                and "active_parallel_renders" in ev["data"]
+                and ev["data"]["max_parallel_jobs"] == 2
+                for ev in events
+            )
+
+            assert captured_kwargs[c1_id]["micro_sfx_enabled"] is True
+            assert captured_kwargs[c1_id]["color_polish_enabled"] is True
+            assert captured_kwargs[c1_id]["progress_bar_enabled"] is True
+            assert captured_kwargs[c1_id]["seamless_loop_enabled"] is True
+            assert captured_kwargs[c1_id]["export_quality"] == "4k30"
+            assert captured_kwargs[c2_id]["export_quality"] == "1080p60"
+
+            persisted = json.loads(
+                (manager.jobs_dir / f"{job_id}.json").read_text(encoding="utf-8")
+            )
+            assert persisted["status"] == "ready"
+            persisted_clips = {c["clip_id"]: c for c in persisted["clips"]}
+            assert persisted_clips[c1_id]["render_status"] == "rendered"
+            assert persisted_clips[c2_id]["render_status"] == "rendered"
+
+            # Verify partial failure emits clip_render_failed while allowing sibling to render
+            fail_events: list[dict[str, object]] = []
+            orig_pub = app.state.job_manager._publish
+
+            def cap_fail(jid: str, ev: str, d: dict[str, object]) -> None:
+                with events_lock:
+                    fail_events.append({"event": ev, "data": dict(d)})
+                orig_pub(jid, ev, d)
+
+            (cfg.resolve_path(cfg.paths.final) / f"{c1_id}_retry.mp4").write_bytes(b"ok" * 32)
+            with (
+                patch.object(
+                    pipeline_mod,
+                    "render_selected",
+                    side_effect=lambda ar, clip_ids=None, **kw: (
+                        (_ for _ in ()).throw(RuntimeError("boom"))
+                        if clip_ids and clip_ids[0] == c2_id
+                        else [
+                            RenderResult(
+                                job_id=ar.job_id,
+                                clip_id=clip_ids[0],
+                                output_path=str(
+                                    cfg.resolve_path(cfg.paths.final) / f"{clip_ids[0]}_retry.mp4"
+                                ),
+                                duration_sec=3.2,
+                                encoder_used="h264_nvenc",
+                                file_size_bytes=64,
+                            )
+                        ]
+                    ),
+                ),
+                patch.object(app.state.job_manager, "_publish", side_effect=cap_fail),
+            ):
+                fail_resp = client.post(
+                    f"/api/jobs/{job_id}/render",
+                    json={"clip_ids": [c1_id, c2_id]},
+                )
+                assert fail_resp.status_code == 202
+                for _ in range(150):
+                    if any(e["event"] == "render_complete" for e in fail_events):
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("Render batch with failure did not finish")
+
+            assert any(
+                e["event"] == "clip_render_failed" and e["data"]["clip_id"] == c2_id
+                for e in fail_events
+            )
+    finally:
+        app.state.job_manager.shutdown()
+
+
+def test_v23_analyze_params_validation_and_auto_preselect(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import patch
+
+    import src.pipeline as pipeline_mod
+    from src.web.server import create_app
+
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    sample = _sample_analyze_result(tmp_path, job_id="job-v23-analyze")
+    c0 = sample.candidates[1]
+    three_clips = [
+        c0.model_copy(
+            update={
+                "clip_id": f"clip-0{i + 1}",
+                "virality_score": 95.0 - i * 5.0,
+            }
+        )
+        for i in range(3)
+    ]
+    sample_600 = sample.model_copy(
+        update={
+            "duration_sec": 600.0,
+            "candidates": three_clips,
+        }
+    )
+
+    recorded_analyze_calls: list[dict[str, object]] = []
+
+    def fake_analyze(*args, **kwargs):
+        recorded_analyze_calls.append({"args": args, "kwargs": dict(kwargs)})
+        return sample_600
+
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    try:
+        with (
+            TestClient(app) as client,
+            patch.object(pipeline_mod, "analyze", side_effect=fake_analyze),
+        ):
+            bad_max = client.post("/api/analyze", json={"source": "in.mp4", "max_clips": 0})
+            assert bad_max.status_code == 400
+            bad_window = client.post(
+                "/api/analyze",
+                json={"source": "in.mp4", "analyze_start_sec": 120.0, "analyze_end_sec": 60.0},
+            )
+            assert bad_window.status_code == 400
+            bad_neg = client.post(
+                "/api/analyze",
+                json={"source": "in.mp4", "analyze_start_sec": -5.0},
+            )
+            assert bad_neg.status_code == 400
+
+            ok_json = client.post(
+                "/api/analyze",
+                json={
+                    "source": str(tmp_path / "in.mp4"),
+                    "max_clips": 5,
+                    "analyze_start_sec": 15.0,
+                    "analyze_end_sec": 615.0,
+                    "custom_vocabulary": ["Zelara", "NVENC", "FFmpeg"],
+                },
+            )
+            assert ok_json.status_code == 202
+            job_id = ok_json.json()["job_id"]
+            for _ in range(100):
+                job_data = client.get(f"/api/jobs/{job_id}").json()
+                if job_data["status"] == "ready":
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError("Analyze job did not finish")
+
+            assert job_data["max_clips"] == 5
+            assert job_data["analyze_start_sec"] == 15.0
+            assert job_data["analyze_end_sec"] == 615.0
+            assert job_data["custom_vocabulary"] == ["Zelara", "NVENC", "FFmpeg"]
+            selected_ids = [c["clip_id"] for c in job_data["clips"] if c["selected"]]
+            assert selected_ids == ["clip-01", "clip-02"]
+
+            assert recorded_analyze_calls[-1]["kwargs"]["max_clips"] == 5
+            assert recorded_analyze_calls[-1]["kwargs"]["analyze_start_sec"] == 15.0
+            assert recorded_analyze_calls[-1]["kwargs"]["analyze_end_sec"] == 615.0
+            assert list(recorded_analyze_calls[-1]["kwargs"]["custom_vocabulary"]) == [
+                "Zelara",
+                "NVENC",
+                "FFmpeg",
+            ]
+
+            bad_form = client.post(
+                "/api/analyze",
+                data={"analyze_start_sec": "100", "analyze_end_sec": "50"},
+                files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+            )
+            assert bad_form.status_code == 400
+
+            ok_form = client.post(
+                "/api/analyze",
+                data={
+                    "max_clips": "10",
+                    "analyze_start_sec": "5.5",
+                    "analyze_end_sec": "125.5",
+                    "custom_vocabulary": "CUDA, MediaPipe",
+                },
+                files={"file": ("clip.mp4", b"fake-mp4", "video/mp4")},
+            )
+            assert ok_form.status_code == 202
+            form_job_id = ok_form.json()["job_id"]
+            for _ in range(100):
+                form_job = client.get(f"/api/jobs/{form_job_id}").json()
+                if form_job["status"] == "ready":
+                    break
+                time.sleep(0.02)
+            assert form_job["max_clips"] == 10
+            assert form_job["custom_vocabulary"] == ["CUDA", "MediaPipe"]
+    finally:
+        app.state.job_manager.shutdown()
+
+
+def test_v23_patch_finishing_dirty_hook_variants_and_export_zip(tmp_path: Path) -> None:
+    import sys
+    import zipfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from src.web.jobs import ClipRenderResultInfo, ClipUIState, JobManager, JobRecord
+    from src.web.server import create_app
+
+    presets_dir = tmp_path / "presets"
+    _seed_presets(presets_dir)
+    cfg = _make_settings(tmp_path)
+    sample = _sample_analyze_result(tmp_path, job_id="job-v23-studio")
+
+    out_dir = cfg.resolve_path(cfg.paths.final) / sample.job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mp4_1 = out_dir / "clip-01.mp4"
+    mp4_2 = out_dir / "clip-02.mp4"
+    cover_1 = out_dir / "clip-01.cover.jpg"
+    mp4_1.write_bytes(b"mp4-bytes-one")
+    mp4_2.write_bytes(b"mp4-bytes-two")
+    cover_1.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+
+    rec = JobRecord(
+        job_id=sample.job_id,
+        status="ready",
+        stage="ready",
+        progress=100,
+        source_url=sample.source_url,
+        source_path=sample.source_path,
+        audio_path=sample.audio_path,
+        title=sample.title,
+        duration_sec=sample.duration_sec,
+        transcript=sample.transcript,
+        candidates=sample.candidates,
+    )
+    jobs_dir = cfg.resolve_path(cfg.paths.logs) / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / f"{sample.job_id}.json").write_text(
+        json.dumps(rec.to_disk_dict()), encoding="utf-8"
+    )
+
+    app = create_app(cfg, static_dir=tmp_path / "static", presets_dir=presets_dir)
+    try:
+        manager = app.state.job_manager
+        c1_id = "clip-01"
+        c2_id = "clip-02"
+
+        with TestClient(app) as client:
+            assert client.get(f"/api/jobs/{sample.job_id}/export-zip").status_code == 409
+            assert client.get("/api/jobs/nonexistent-job/export-zip").status_code == 404
+
+            with manager._lock:
+                cur = manager.get_job(sample.job_id)
+                updated_states = dict(cur.clip_states)
+                updated_states[c1_id] = ClipUIState(
+                    selected=True,
+                    render_status="rendered",
+                    render_progress=100,
+                    cover_image_path=str(cover_1),
+                    render_result=ClipRenderResultInfo(
+                        output_path=str(mp4_1),
+                        duration_sec=3.2,
+                        encoder_used="h264_nvenc",
+                        file_size_bytes=len(b"mp4-bytes-one"),
+                        video_url=f"/api/jobs/{sample.job_id}/clips/{c1_id}/video",
+                        cover_image_path=str(cover_1),
+                    ),
+                )
+                updated_states[c2_id] = ClipUIState(
+                    selected=True,
+                    render_status="rendered",
+                    render_progress=100,
+                    render_result=ClipRenderResultInfo(
+                        output_path=str(mp4_2),
+                        duration_sec=1.8,
+                        encoder_used="h264_nvenc",
+                        file_size_bytes=len(b"mp4-bytes-two"),
+                        video_url=f"/api/jobs/{sample.job_id}/clips/{c2_id}/video",
+                    ),
+                )
+                new_rec = cur.model_copy(update={"clip_states": updated_states})
+                manager._jobs[sample.job_id] = new_rec
+                manager._persist_job(new_rec)
+
+            fake_variants = [
+                {
+                    "style": "Contrarian",
+                    "hook_banner": "STOP DOING THIS",
+                    "title": "Why Old Hooks Fail",
+                },
+                {
+                    "style": "Curiosity Gap",
+                    "hook_banner": "THE HIDDEN LEVER",
+                    "title": "The Hidden Edit Trick",
+                },
+                {
+                    "style": "Outcome-First",
+                    "hook_banner": "3X RETENTION NOW",
+                    "title": "How We Tripled Views",
+                },
+            ]
+            with patch.dict(
+                sys.modules,
+                {
+                    "src.hook_variants": SimpleNamespace(
+                        generate_hook_variants=lambda clip, **kw: fake_variants
+                    )
+                },
+            ):
+                hv_res = client.post(f"/api/jobs/{sample.job_id}/clips/{c1_id}/hook-variants")
+            assert hv_res.status_code == 200
+            hv_payload = hv_res.json()
+            assert hv_payload["variants"] == fake_variants
+            assert hv_payload["hook_variants"] == fake_variants
+            assert hv_payload["clip"]["needs_rerender"] is False
+            assert hv_payload["clip"]["hook_variants"] == fake_variants
+
+            bad_q = client.patch(
+                f"/api/jobs/{sample.job_id}/clips/{c1_id}",
+                json={"export_quality": "8k60"},
+            )
+            assert bad_q.status_code in (400, 422)
+
+            patch_v23 = client.patch(
+                f"/api/jobs/{sample.job_id}/clips/{c1_id}",
+                json={
+                    "micro_sfx_enabled": True,
+                    "color_polish_enabled": True,
+                    "progress_bar_enabled": True,
+                    "seamless_loop_enabled": True,
+                    "export_quality": "4k30",
+                },
+            )
+            assert patch_v23.status_code == 200
+            patched_clip = patch_v23.json()
+            assert patched_clip["micro_sfx_enabled"] is True
+            assert patched_clip["color_polish_enabled"] is True
+            assert patched_clip["progress_bar_enabled"] is True
+            assert patched_clip["seamless_loop_enabled"] is True
+            assert patched_clip["export_quality"] == "4k30"
+            assert patched_clip["needs_rerender"] is True
+            assert patched_clip["dirty"] is True
+
+            zip_res = client.get(f"/api/jobs/{sample.job_id}/export-zip")
+            assert zip_res.status_code == 200
+            assert "application/zip" in zip_res.headers["content-type"]
+            zip_file_tmp = tmp_path / "downloaded.zip"
+            zip_file_tmp.write_bytes(zip_res.content)
+            with zipfile.ZipFile(zip_file_tmp, "r") as zf:
+                assert zf.testzip() is None
+                names = set(zf.namelist())
+                assert {
+                    "Top_Viral_Clip_clip-01.mp4",
+                    "Top_Viral_Clip_clip-01.srt",
+                    "Top_Viral_Clip_clip-01.cover.jpg",
+                    "Second_Clip_clip-02.mp4",
+                    "Second_Clip_clip-02.srt",
+                }.issubset(names)
+                assert zf.read("Top_Viral_Clip_clip-01.mp4") == b"mp4-bytes-one"
+    finally:
+        app.state.job_manager.shutdown()
+
+    reloaded = JobManager(cfg, presets_dir=presets_dir)
+    try:
+        public_dict = reloaded.get_job(sample.job_id).to_public_dict()
+        reloaded_clips = {c["clip_id"]: c for c in public_dict["clips"]}
+        loaded_clip = reloaded_clips["clip-01"]
+        assert loaded_clip["micro_sfx_enabled"] is True
+        assert loaded_clip["color_polish_enabled"] is True
+        assert loaded_clip["progress_bar_enabled"] is True
+        assert loaded_clip["seamless_loop_enabled"] is True
+        assert loaded_clip["export_quality"] == "4k30"
+        assert loaded_clip["hook_variants"] == fake_variants
+    finally:
+        reloaded.shutdown()
+
+
+def test_studio_ui_v23_obsidian_and_anti_slop_guardrails() -> None:
+    import re
+
+    from src.config import PROJECT_ROOT
+
+    static_dir = PROJECT_ROOT / "src" / "web" / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
+    bundle = "\n".join((html, css, js))
+    lowered = bundle.lower()
+
+    for required_id in (
+        "parallelRenderBadge",
+        "parallelRenderLabel",
+        "downloadAllZipBtn",
+        "intakeAdvancedDetails",
+        "maxClipsGroup",
+        "analyzeStartInput",
+        "analyzeEndInput",
+        "customVocabularyInput",
+        "exportQualityGroup",
+        "toggleMicroSfx",
+        "toggleColorPolish",
+        "toggleProgressBar",
+        "toggleSeamlessLoop",
+        "generateHooksBtn",
+        "hookVariantsGrid",
+    ):
+        assert required_id in html, f"Missing Studio UI v2.3 ID: {required_id}"
+
+    for js_token in (
+        "/export-zip",
+        "/hook-variants",
+        "clip_render_progress",
+        "clip_rendered",
+        "clip_render_failed",
+        "micro_sfx_enabled",
+        "color_polish_enabled",
+        "progress_bar_enabled",
+        "seamless_loop_enabled",
+        "export_quality",
+    ):
+        assert js_token in js, f"Missing Studio UI v2.3 JS integration: {js_token}"
+
+    assert "backdrop-filter" not in lowered
+    assert "cdn.tailwindcss" not in lowered
+    assert re.search(r"<video\b[^>]*\bcontrols\b", bundle, re.IGNORECASE) is None
+    assert re.search(r"indigo|violet|purple|fuchsia", bundle, re.IGNORECASE) is None
+    for hex_token in ("#060607", "#09090b", "#111113", "#18181b"):
+        assert hex_token in css.lower()
+
+
+def _wait_for_job_terminal(client: TestClient, job_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/jobs/{job_id}")
+        assert resp.status_code == 200
+        payload = resp.json()
+        if payload["status"] in {"ready", "failed"}:
+            return payload
+        time.sleep(0.02)
+    raise AssertionError(f"Job {job_id} did not reach terminal status within {timeout}s")
+
+
+def test_v24_voiceless_job_persistence_and_analyze_with_audio_file(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir(parents=True, exist_ok=True)
+    app = create_app(cfg, presets_dir=presets_dir)
+    captured_calls: list[dict[str, Any]] = []
+
+    def fake_analyze(
+        source: str,
+        *,
+        imported_audio_path: str | None = None,
+        custom_audio_mode: str = "replace",
+        custom_audio_volume: float = 1.0,
+        multimodal_mode: str | None = None,
+        **_: Any,
+    ) -> AnalyzeResult:
+        captured_calls.append(
+            {
+                "source": source,
+                "imported_audio_path": imported_audio_path,
+                "custom_audio_mode": custom_audio_mode,
+                "custom_audio_volume": custom_audio_volume,
+                "multimodal_mode": multimodal_mode,
+            }
+        )
+        base = _sample_analyze_result(tmp_path, job_id="job-voiceless-v24")
+        visual_clip = base.candidates[1].model_copy(
+            update={
+                "clip_id": "clip-vis-01",
+                "start": 2.0,
+                "end": 5.5,
+                "start_word_idx": None,
+                "end_word_idx": None,
+                "words": [],
+                "transcript_text": "",
+                "curation_mode": "multimodal_vision",
+                "custom_audio_path": imported_audio_path,
+                "custom_audio_name": (
+                    Path(imported_audio_path).name if imported_audio_path else None
+                ),
+                "custom_audio_mode": custom_audio_mode,
+                "custom_audio_volume": custom_audio_volume,
+                "custom_audio_duration_sec": 3.1,
+            }
+        )
+        return base.model_copy(
+            update={
+                "source_path": source,
+                "has_voice": False,
+                "curation_mode": "multimodal_vision",
+                "imported_audio_path": imported_audio_path,
+                "imported_audio_duration_sec": 3.1,
+                "transcript": Transcript(text="", language="en", words=[]),
+                "candidates": [visual_clip],
+            }
+        )
+
+    try:
+        with TestClient(app) as client:
+            bad_ext = client.post(
+                "/api/analyze",
+                files={
+                    "file": ("silent_reel.mp4", b"fake-silent-mp4", "video/mp4"),
+                    "audio_file": ("virus.exe", b"bad-bytes", "application/octet-stream"),
+                },
+            )
+            assert bad_ext.status_code == 400
+
+            with patch.object(pipeline_mod, "analyze", side_effect=fake_analyze):
+                resp = client.post(
+                    "/api/analyze",
+                    data={
+                        "custom_audio_mode": "mix",
+                        "custom_audio_volume": "0.75",
+                        "multimodal_mode": "always",
+                    },
+                    files={
+                        "file": ("silent_reel.mp4", b"fake-silent-mp4", "video/mp4"),
+                        "audio_file": ("narration.mp3", b"ID3-fake-mp3", "audio/mpeg"),
+                    },
+                )
+                assert resp.status_code == 202
+                job_id = resp.json()["job_id"]
+                done_job = _wait_for_job_terminal(client, job_id)
+
+            assert done_job["status"] == "ready"
+            assert done_job["has_voice"] is False
+            assert done_job["curation_mode"] == "multimodal_vision"
+            assert done_job["imported_audio_duration_sec"] == pytest.approx(3.1)
+            assert Path(done_job["imported_audio_path"]).is_file()
+            assert len(captured_calls) == 1
+            assert Path(captured_calls[0]["imported_audio_path"]).name == "narration.mp3"
+            assert captured_calls[0]["custom_audio_mode"] == "mix"
+            assert captured_calls[0]["custom_audio_volume"] == pytest.approx(0.75)
+            assert captured_calls[0]["multimodal_mode"] == "always"
+
+            clip_data = done_job["clips"][0]
+            assert clip_data["curation_mode"] == "multimodal_vision"
+            assert clip_data["custom_audio_name"] == "narration.mp3"
+            assert clip_data["custom_audio_mode"] == "mix"
+            assert clip_data["custom_audio_volume"] == pytest.approx(0.75)
+            assert clip_data["custom_audio_url"] == f"/api/jobs/{job_id}/clips/clip-vis-01/audio"
+    finally:
+        app.state.job_manager.shutdown()
+
+    reloaded = JobManager(cfg, presets_dir=presets_dir)
+    try:
+        loaded_job = reloaded.get_job(job_id).to_public_dict()
+        assert loaded_job["has_voice"] is False
+        assert loaded_job["curation_mode"] == "multimodal_vision"
+        assert loaded_job["imported_audio_duration_sec"] == pytest.approx(3.1)
+        assert loaded_job["clips"][0]["custom_audio_mode"] == "mix"
+        assert loaded_job["clips"][0]["custom_audio_volume"] == pytest.approx(0.75)
+    finally:
+        reloaded.shutdown()
+
+
+def test_v24_clip_audio_endpoints_subtitles_dirty_and_render(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir(parents=True, exist_ok=True)
+    app = create_app(cfg, presets_dir=presets_dir)
+    sample = _sample_analyze_result(tmp_path, job_id="job-clip-audio-v24")
+
+    rendered_mp4 = cfg.paths.final / "job-clip-audio-v24_clip-01.mp4"
+    rendered_mp4.parent.mkdir(parents=True, exist_ok=True)
+    rendered_mp4.write_bytes(b"rendered-mp4-data")
+
+    manager = app.state.job_manager
+    with patch.object(pipeline_mod, "analyze", return_value=sample):
+        record = manager.create_analyze_job(job_id=sample.job_id, source=sample.source_path)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if manager.get_job(record.job_id).status == "ready":
+                break
+            time.sleep(0.02)
+    assert manager.get_job(record.job_id).status == "ready"
+
+    with manager._lock:
+        rec = manager.get_job(sample.job_id)
+        st = rec.clip_states["clip-01"].model_copy(
+            update={
+                "render_status": "rendered",
+                "needs_rerender": False,
+                "render_result": ClipRenderResultInfo(
+                    clip_id="clip-01",
+                    output_path=str(rendered_mp4),
+                    duration_sec=3.2,
+                    encoder_used="libx264",
+                    file_size_bytes=rendered_mp4.stat().st_size,
+                ),
+            }
+        )
+        new_states = dict(rec.clip_states)
+        new_states["clip-01"] = st
+        updated_rec = rec.model_copy(update={"clip_states": new_states})
+        manager._jobs[sample.job_id] = updated_rec
+        manager._persist_job(updated_rec)
+
+    imported_tx = Transcript(
+        text="Custom voice hook wins.",
+        language="en",
+        words=[
+            WordToken(word="Custom", start=0.05, end=0.45, probability=0.98),
+            WordToken(word="voice", start=0.5, end=0.9, probability=0.97),
+            WordToken(word="hook", start=0.95, end=1.35, probability=0.96),
+            WordToken(word="wins.", start=1.4, end=1.9, probability=0.99),
+        ],
+    )
+    render_capture: dict[str, Any] = {}
+
+    def fake_render_selected(
+        analyze_res: AnalyzeResult,
+        clip_ids: list[str] | None = None,
+        *,
+        custom_audio_path: str | None = None,
+        custom_audio_mode: str = "replace",
+        custom_audio_volume: float = 1.0,
+        **_: Any,
+    ) -> list[RenderResult]:
+        render_capture["analyze_res"] = analyze_res
+        render_capture["custom_audio_path"] = custom_audio_path
+        render_capture["custom_audio_mode"] = custom_audio_mode
+        render_capture["custom_audio_volume"] = custom_audio_volume
+        cid = clip_ids[0] if clip_ids else "clip-01"
+        return [
+            RenderResult(
+                job_id=analyze_res.job_id,
+                clip_id=cid,
+                output_path=str(rendered_mp4),
+                duration_sec=3.2,
+                encoder_used="libx264",
+                file_size_bytes=rendered_mp4.stat().st_size,
+            )
+        ]
+
+    try:
+        with TestClient(app) as client:
+            missing_audio = client.get(f"/api/jobs/{sample.job_id}/clips/clip-01/audio")
+            assert missing_audio.status_code == 404
+
+            with patch(
+                "src.transcribe.transcribe_imported_audio",
+                return_value=(imported_tx, 2.9),
+            ):
+                attach_resp = client.post(
+                    f"/api/jobs/{sample.job_id}/clips/clip-01/audio",
+                    data={"audio_mode": "replace", "audio_volume": "1.2"},
+                    files={"file": ("voiceover.mp3", b"ID3-custom-mp3-bytes", "audio/mpeg")},
+                )
+            assert attach_resp.status_code == 200
+            attached_payload = attach_resp.json()
+            clip_after = attached_payload["clip"]
+            assert clip_after["custom_audio_name"] == "voiceover.mp3"
+            assert clip_after["custom_audio_mode"] == "replace"
+            assert clip_after["custom_audio_volume"] == pytest.approx(1.2)
+            assert clip_after["custom_audio_duration_sec"] == pytest.approx(2.9)
+            expected_audio_url = f"/api/jobs/{sample.job_id}/clips/clip-01/audio"
+            assert clip_after["custom_audio_url"] == expected_audio_url
+            assert clip_after["needs_rerender"] is True
+            assert clip_after["silence_gaps"] == []
+            assert [w["word"] for w in clip_after["words"]] == [
+                "Custom",
+                "voice",
+                "hook",
+                "wins.",
+            ]
+
+            stream_resp = client.get(f"/api/jobs/{sample.job_id}/clips/clip-01/audio")
+            assert stream_resp.status_code == 200
+            assert stream_resp.content == b"ID3-custom-mp3-bytes"
+            assert stream_resp.headers["content-type"].startswith("audio/mpeg")
+
+            srt_resp = client.get(
+                f"/api/jobs/{sample.job_id}/clips/clip-01/subtitles?format=srt"
+            )
+            assert srt_resp.status_code == 200
+            assert "Custom" in srt_resp.text
+            assert "wins." in srt_resp.text
+
+            edit_word_resp = client.patch(
+                f"/api/jobs/{sample.job_id}/clips/clip-01",
+                json={"word_index": 1, "word_text": "narration"},
+            )
+            assert edit_word_resp.status_code == 200
+            assert edit_word_resp.json()["words"][1]["word"] == "narration"
+            # Base job transcript remains intact when editing attached audio words.
+            job_tx_words = client.get(f"/api/jobs/{sample.job_id}").json()["transcript"]["words"]
+            assert [w["word"] for w in job_tx_words[:5]] == [
+                "AI",
+                "changes",
+                "everything",
+                "right",
+                "now.",
+            ]
+
+            with manager._lock:
+                cur = manager.get_job(sample.job_id)
+                cleared_states = dict(cur.clip_states)
+                cleared_states["clip-01"] = cleared_states["clip-01"].model_copy(
+                    update={"needs_rerender": False}
+                )
+                cleared_rec = cur.model_copy(update={"clip_states": cleared_states})
+                manager._jobs[sample.job_id] = cleared_rec
+                manager._persist_job(cleared_rec)
+
+            patch_audio_resp = client.patch(
+                f"/api/jobs/{sample.job_id}/clips/clip-01",
+                json={"custom_audio_mode": "mix", "custom_audio_volume": 0.6},
+            )
+            assert patch_audio_resp.status_code == 200
+            patched_clip = patch_audio_resp.json()
+            assert patched_clip["custom_audio_mode"] == "mix"
+            assert patched_clip["custom_audio_volume"] == pytest.approx(0.6)
+            assert patched_clip["needs_rerender"] is True
+
+            with patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected):
+                trig = client.post(
+                    f"/api/jobs/{sample.job_id}/render",
+                    json={"clip_ids": ["clip-01"]},
+                )
+                assert trig.status_code == 202
+                r_deadline = time.monotonic() + 5.0
+                while time.monotonic() < r_deadline:
+                    c_state = next(
+                        c
+                        for c in client.get(f"/api/jobs/{sample.job_id}").json()["clips"]
+                        if c["clip_id"] == "clip-01"
+                    )
+                    if c_state["render_status"] == "rendered":
+                        break
+                    time.sleep(0.02)
+
+            assert Path(render_capture["custom_audio_path"]).name == "voiceover.mp3"
+            assert render_capture["custom_audio_mode"] == "mix"
+            assert render_capture["custom_audio_volume"] == pytest.approx(0.6)
+            rendered_cand = next(
+                c
+                for c in render_capture["analyze_res"].candidates
+                if c.clip_id == "clip-01"
+            )
+            assert rendered_cand.custom_audio_mode == "mix"
+            assert rendered_cand.custom_audio_volume == pytest.approx(0.6)
+            assert len(rendered_cand.keep_intervals) == 1
+
+            del_resp = client.delete(f"/api/jobs/{sample.job_id}/clips/clip-01/audio")
+            assert del_resp.status_code == 200
+            restored_clip = del_resp.json()["clip"]
+            assert restored_clip["custom_audio_path"] is None
+            assert restored_clip["custom_audio_url"] is None
+            assert [w["word"] for w in restored_clip["words"]] == [
+                "AI",
+                "changes",
+                "everything",
+                "right",
+                "now.",
+            ]
+            assert (
+                client.get(f"/api/jobs/{sample.job_id}/clips/clip-01/audio").status_code
+                == 404
+            )
+    finally:
+        manager.shutdown()
+
+
+def test_studio_ui_v24_obsidian_and_anti_slop_guardrails() -> None:
+    import re
+
+    from src.config import PROJECT_ROOT
+
+    static_dir = PROJECT_ROOT / "src" / "web" / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
+    bundle = "\n".join((html, css, js))
+    lowered = bundle.lower()
+
+    for required_id in (
+        "analyzeAudioInput",
+        "analyzeAudioPickBtn",
+        "inspectorSourceTag",
+        "importClipAudioBtn",
+        "removeClipAudioBtn",
+        "clipAudioFileInput",
+        "customAudioModeGroup",
+        "customAudioVolume",
+        "livePreviewAudio",
+    ):
+        assert required_id in html, f"Missing Studio UI v2.4 ID: {required_id}"
+
+    for js_token in (
+        "Transcribing audio...",
+        "custom_audio_url",
+        "custom_audio_mode",
+        "custom_audio_volume",
+        "livePreviewAudio",
+        "Visual AI",
+    ):
+        assert js_token in js, f"Missing Studio UI v2.4 JS integration: {js_token}"
+
+    assert "backdrop-filter" not in lowered
+    assert "cdn.tailwindcss" not in lowered
+    assert re.search(r"<video\b[^>]*\bcontrols\b", bundle, re.IGNORECASE) is None
+    assert re.search(r"<audio\b[^>]*\bcontrols\b", bundle, re.IGNORECASE) is None
+    assert re.search(r"indigo|violet|purple|fuchsia", bundle, re.IGNORECASE) is None
+    for hex_token in ("#060607", "#09090b", "#111113", "#18181b"):
+        assert hex_token in css.lower()
 
 

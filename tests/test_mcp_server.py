@@ -42,7 +42,10 @@ _EXPECTED_TOOLS = {
     "zelara_export_fcpxml",
     "zelara_translate_clip",
     "zelara_extract_cover",
+    "zelara_generate_hook_variants",
     "zelara_schedule_youtube",
+    "zelara_import_clip_audio",
+    "zelara_remove_clip_audio",
 }
 
 _BANNED_TERMS = (
@@ -1143,3 +1146,320 @@ with (
     assert rc == 0
     assert "mock analyze log demo.mp4" in stderr_text
     assert "mock render log clip-01" in stderr_text
+
+
+def test_mcp_v23_tools_and_params(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    cfg = _make_settings(tmp_path)
+    manager = JobManager(cfg)
+    try:
+        server = mcp_server_mod.create_mcp_server(settings=cfg, job_manager=manager)
+
+        async def _exercise() -> None:
+            tools = await server.list_tools()
+            assert len(tools) == 13
+            assert {t.name for t in tools} == _EXPECTED_TOOLS
+
+            base_sample = _sample_analyze_result(tmp_path, job_id="job-mcp-v23")
+            c0 = base_sample.candidates[1]
+            sample_600 = base_sample.model_copy(
+                update={
+                    "duration_sec": 600.0,
+                    "candidates": [
+                        c0.model_copy(
+                            update={"clip_id": f"clip-0{i + 1}", "virality_score": 95.0 - i * 5.0}
+                        )
+                        for i in range(3)
+                    ],
+                }
+            )
+            captured_analyze: dict[str, Any] = {}
+
+            def fake_analyze(
+                source: str,
+                *,
+                max_clips: int | None = None,
+                analyze_start_sec: float | None = None,
+                analyze_end_sec: float | None = None,
+                custom_vocabulary: list[str] | None = None,
+                **_: Any,
+            ) -> AnalyzeResult:
+                captured_analyze.update(
+                    {
+                        "source": source,
+                        "max_clips": max_clips,
+                        "analyze_start_sec": analyze_start_sec,
+                        "analyze_end_sec": analyze_end_sec,
+                        "custom_vocabulary": custom_vocabulary,
+                    }
+                )
+                return sample_600
+
+            with patch.object(pipeline_mod, "analyze", side_effect=fake_analyze):
+                res = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_analyze",
+                        {
+                            "source": "demo.mp4",
+                            "max_clips": 5,
+                            "analyze_start_sec": 10.0,
+                            "analyze_end_sec": 610.0,
+                            "custom_vocabulary": ["Zelara", "FFmpeg"],
+                        },
+                    )
+                )
+
+            assert captured_analyze["source"] == "demo.mp4"
+            assert captured_analyze["max_clips"] == 5
+            assert captured_analyze["analyze_start_sec"] == 10.0
+            assert captured_analyze["analyze_end_sec"] == 610.0
+            assert list(captured_analyze["custom_vocabulary"]) == ["Zelara", "FFmpeg"]
+            assert res["max_clips"] == 5
+            assert res["analyze_start_sec"] == 10.0
+            assert res["analyze_end_sec"] == 610.0
+            assert res["custom_vocabulary"] == ["Zelara", "FFmpeg"]
+            assert [c["clip_id"] for c in res["clips"] if c["selected"]] == ["clip-01", "clip-02"]
+
+            job_id = res["job_id"]
+            upd = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_update_clip",
+                    {
+                        "job_id": job_id,
+                        "clip_id": "clip-01",
+                        "micro_sfx_enabled": True,
+                        "color_polish_enabled": True,
+                        "progress_bar_enabled": True,
+                        "seamless_loop_enabled": True,
+                        "export_quality": "4k30",
+                    },
+                )
+            )
+            clip_upd = upd["clip"]
+            assert clip_upd["micro_sfx_enabled"] is True
+            assert clip_upd["color_polish_enabled"] is True
+            assert clip_upd["progress_bar_enabled"] is True
+            assert clip_upd["seamless_loop_enabled"] is True
+            assert clip_upd["export_quality"] == "4k30"
+
+            with pytest.raises(Exception):
+                await server.call_tool(
+                    "zelara_update_clip",
+                    {"job_id": job_id, "clip_id": "clip-01", "export_quality": "8k"},
+                )
+
+            fake_variants = [
+                {
+                    "style": "Contrarian",
+                    "hook_banner": "STOP SCROLLING",
+                    "title": "Why Normal Hooks Fail",
+                },
+                {
+                    "style": "Curiosity Gap",
+                    "hook_banner": "THE HIDDEN LEVER",
+                    "title": "The Edit Nobody Uses",
+                },
+                {
+                    "style": "Outcome-First",
+                    "hook_banner": "3X WATCH TIME",
+                    "title": "How Views Tripled",
+                },
+            ]
+            with patch.dict(
+                sys.modules,
+                {
+                    "src.hook_variants": SimpleNamespace(
+                        generate_hook_variants=lambda clip, **kw: fake_variants
+                    )
+                },
+            ):
+                hv = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_generate_hook_variants",
+                        {"job_id": job_id, "clip_id": "clip-01"},
+                    )
+                )
+            assert hv["variants"] == fake_variants
+            assert hv["hook_variants"] == fake_variants
+            assert hv["clip"]["hook_variants"] == fake_variants
+
+            fetched = _decode_call_tool_result(
+                await server.call_tool("zelara_get_job", {"job_id": job_id})
+            )
+            assert fetched["clips"][0]["hook_variants"] == fake_variants
+
+            def _raise_hv(clip: Any, **_: Any) -> list[dict[str, str]]:
+                raise RuntimeError("Groq hook schema failure")
+
+            with patch.dict(
+                sys.modules,
+                {"src.hook_variants": SimpleNamespace(generate_hook_variants=_raise_hv)},
+            ):
+                with pytest.raises(Exception, match="Groq hook schema failure"):
+                    await server.call_tool(
+                        "zelara_generate_hook_variants",
+                        {"job_id": job_id, "clip_id": "clip-01"},
+                    )
+
+        asyncio.run(_exercise())
+    finally:
+        manager.shutdown()
+
+
+def test_mcp_v24_multimodal_and_audio_tools(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    manager = JobManager(cfg)
+    try:
+        server = mcp_server_mod.create_mcp_server(settings=cfg, job_manager=manager)
+
+        async def _exercise() -> None:
+            tools = await server.list_tools()
+            assert len(tools) == 13
+            assert {t.name for t in tools} == _EXPECTED_TOOLS
+
+            voiceless_video = tmp_path / "silent_cut.mp4"
+            voiceless_video.write_bytes(b"fake-silent-mp4")
+            intake_audio = tmp_path / "intake_voiceover.mp3"
+            intake_audio.write_bytes(b"ID3-intake-audio")
+            clip_audio = tmp_path / "clip_custom.wav"
+            clip_audio.write_bytes(b"RIFF-clip-audio")
+
+            base_sample = _sample_analyze_result(tmp_path, job_id="job-mcp-v24")
+            visual_clip = base_sample.candidates[1].model_copy(
+                update={
+                    "clip_id": "clip-01",
+                    "start": 1.0,
+                    "end": 4.0,
+                    "start_word_idx": None,
+                    "end_word_idx": None,
+                    "words": [],
+                    "transcript_text": "",
+                    "curation_mode": "multimodal_vision",
+                }
+            )
+            voiceless_result = base_sample.model_copy(
+                update={
+                    "source_path": str(voiceless_video),
+                    "has_voice": False,
+                    "curation_mode": "multimodal_vision",
+                    "imported_audio_path": str(intake_audio),
+                    "imported_audio_duration_sec": 2.8,
+                    "transcript": Transcript(text="", language="en", words=[]),
+                    "candidates": [visual_clip],
+                }
+            )
+            captured_analyze: dict[str, Any] = {}
+
+            def fake_analyze(
+                source: str,
+                *,
+                imported_audio_path: str | None = None,
+                multimodal_mode: str | None = None,
+                **_: Any,
+            ) -> AnalyzeResult:
+                captured_analyze.update(
+                    {
+                        "source": source,
+                        "imported_audio_path": imported_audio_path,
+                        "multimodal_mode": multimodal_mode,
+                    }
+                )
+                return voiceless_result
+
+            with patch.object(pipeline_mod, "analyze", side_effect=fake_analyze):
+                analyze_data = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_analyze",
+                        {
+                            "source": str(voiceless_video),
+                            "audio_path": str(intake_audio),
+                            "multimodal_mode": "always",
+                        },
+                    )
+                )
+
+            assert captured_analyze["imported_audio_path"] == str(intake_audio.resolve())
+            assert captured_analyze["multimodal_mode"] == "always"
+            assert analyze_data["has_voice"] is False
+            assert analyze_data["curation_mode"] == "multimodal_vision"
+            assert analyze_data["imported_audio_duration_sec"] == pytest.approx(2.8)
+            assert analyze_data["clips"][0]["curation_mode"] == "multimodal_vision"
+            job_id = analyze_data["job_id"]
+
+            imported_tx = Transcript(
+                text="Custom narration wins.",
+                language="en",
+                words=[
+                    WordToken(word="Custom", start=0.1, end=0.5, probability=0.98),
+                    WordToken(word="narration", start=0.55, end=1.1, probability=0.97),
+                    WordToken(word="wins.", start=1.15, end=1.6, probability=0.99),
+                ],
+            )
+            with patch(
+                "src.transcribe.transcribe_imported_audio",
+                return_value=(imported_tx, 2.6),
+            ):
+                imported = _decode_call_tool_result(
+                    await server.call_tool(
+                        "zelara_import_clip_audio",
+                        {
+                            "job_id": job_id,
+                            "clip_id": "clip-01",
+                            "audio_path": str(clip_audio),
+                            "audio_mode": "mix",
+                            "audio_volume": 0.85,
+                        },
+                    )
+                )
+
+            clip_after = imported["clip"]
+            assert clip_after["custom_audio_name"] == "clip_custom.wav"
+            assert clip_after["custom_audio_mode"] == "mix"
+            assert clip_after["custom_audio_volume"] == pytest.approx(0.85)
+            assert clip_after["custom_audio_duration_sec"] == pytest.approx(2.6)
+            assert clip_after["custom_audio_url"] == f"/api/jobs/{job_id}/clips/clip-01/audio"
+            assert clip_after["curation_mode"] == "multimodal_vision"
+            assert [w["word"] for w in clip_after["words"]] == [
+                "Custom",
+                "narration",
+                "wins.",
+            ]
+
+            updated = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_update_clip",
+                    {
+                        "job_id": job_id,
+                        "clip_id": "clip-01",
+                        "custom_audio_mode": "replace",
+                        "custom_audio_volume": 1.25,
+                    },
+                )
+            )
+            assert updated["clip"]["custom_audio_mode"] == "replace"
+            assert updated["clip"]["custom_audio_volume"] == pytest.approx(1.25)
+
+            removed = _decode_call_tool_result(
+                await server.call_tool(
+                    "zelara_remove_clip_audio",
+                    {"job_id": job_id, "clip_id": "clip-01"},
+                )
+            )
+            assert removed["clip"]["custom_audio_path"] is None
+            assert removed["clip"]["custom_audio_url"] is None
+            assert removed["clip"]["words"] == []
+
+            with pytest.raises(Exception):
+                await server.call_tool(
+                    "zelara_import_clip_audio",
+                    {
+                        "job_id": job_id,
+                        "clip_id": "clip-01",
+                        "audio_path": str(tmp_path / "does_not_exist.mp3"),
+                    },
+                )
+
+        asyncio.run(_exercise())
+    finally:
+        manager.shutdown()

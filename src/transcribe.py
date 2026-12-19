@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,10 @@ DEFAULT_MAX_FILE_BYTES = 24 * 1024 * 1024
 DEFAULT_TARGET_CHUNK_BYTES = 22 * 1024 * 1024
 DEFAULT_SILENCE_NOISE_DB = -30.0
 DEFAULT_SILENCE_MIN_DURATION_SEC = 0.4
+DEFAULT_WHISPER_PROMPT_MAX_CHARS = 800
+SUPPORTED_IMPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+)
 
 _DEFAULT_GROQ_CLS = groq.Groq
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([-+]?\d+(?:\.\d+)?)")
@@ -611,6 +617,50 @@ def merge_chunk_transcripts(
     )
 
 
+def build_whisper_prompt(
+    custom_vocabulary: Sequence[str] | None,
+    *,
+    max_chars: int = DEFAULT_WHISPER_PROMPT_MAX_CHARS,
+) -> str | None:
+    """Normalize and deduplicate custom vocabulary terms into a Whisper prompt string."""
+    if max_chars <= 0:
+        raise ValueError(f"max_chars must be > 0, got {max_chars}")
+    if custom_vocabulary is None:
+        return None
+    if isinstance(custom_vocabulary, (bytes, bytearray)):
+        raise TypeError("custom_vocabulary must be a sequence of strings, not bytes.")
+
+    raw_items: Sequence[str]
+    if isinstance(custom_vocabulary, str):
+        raw_items = [part for part in custom_vocabulary.split(",")]
+    else:
+        raw_items = custom_vocabulary
+
+    seen: set[str] = set()
+    parts: list[str] = []
+    current_len = 0
+    for item in raw_items:
+        cleaned = " ".join(str(item).split())
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+
+        addition_len = len(cleaned) if not parts else 2 + len(cleaned)
+        if current_len + addition_len <= max_chars:
+            parts.append(cleaned)
+            current_len += addition_len
+        elif not parts:
+            parts.append(cleaned[:max_chars].rstrip())
+            break
+        else:
+            break
+
+    return ", ".join(parts) if parts else None
+
+
 def _build_groq_client(api_key: str) -> Any:
     """Instantiate the Groq client, honoring module-level or SDK-level patches."""
     client_cls = Groq if Groq is not _DEFAULT_GROQ_CLS else groq.Groq
@@ -622,6 +672,7 @@ def _transcribe_single_file(
     file_path: Path,
     *,
     language: str | None = None,
+    prompt: str | None = None,
 ) -> Any:
     """Submit one audio file strictly to Groq ``whisper-large-v3-turbo``."""
     kwargs: dict[str, Any] = {
@@ -631,6 +682,8 @@ def _transcribe_single_file(
     }
     if language:
         kwargs["language"] = language
+    if prompt:
+        kwargs["prompt"] = prompt
 
     with file_path.open("rb") as audio_file:
         return client.audio.transcriptions.create(file=audio_file, **kwargs)
@@ -646,14 +699,53 @@ def transcribe_audio(
     target_chunk_bytes: int = DEFAULT_TARGET_CHUNK_BYTES,
     settings: AppSettings | None = None,
     client: Any | None = None,
+    timestamp_offset_sec: float = 0.0,
+    custom_vocabulary: Sequence[str] | None = None,
+    has_audio: bool = True,
 ) -> Transcript:
     """Transcribe ``audio_path`` via Groq ``whisper-large-v3-turbo`` with silence chunking.
 
     Audio files exceeding ``max_file_bytes`` are automatically split along FFmpeg
     ``silencedetect`` midpoints via lossless stream copy, transcribed per chunk, and
     merged back into unified **source-clip time** with monotonic word/segment bounds.
+    When ``has_audio`` is ``False``, skips Groq Whisper upload and immediately returns
+    an empty ``Transcript``.
     """
     path = Path(audio_path)
+
+    if (
+        isinstance(timestamp_offset_sec, bool)
+        or not math.isfinite(timestamp_offset_sec)
+        or timestamp_offset_sec < 0.0
+    ):
+        raise ValueError(
+            f"timestamp_offset_sec must be finite and >= 0, got {timestamp_offset_sec!r}"
+        )
+    offset_val = float(timestamp_offset_sec)
+
+    effective_language = language
+    if effective_language is None and settings is not None:
+        effective_language = settings.transcription.language
+    if effective_language is not None:
+        effective_language = effective_language.strip() or None
+
+    if not has_audio:
+        probed_dur = 0.0
+        if path.is_file() and path.stat().st_size > 0:
+            try:
+                probed_dur, _, _ = probe_audio_info(path)
+            except (RuntimeError, FileNotFoundError, OSError):
+                probed_dur = 0.0
+        total_dur = (offset_val + probed_dur) if probed_dur > 0.0 else offset_val
+        return Transcript(
+            source_id=source_id,
+            language=effective_language or "en",
+            duration_sec=total_dur,
+            segments=[],
+            words=[],
+            text="",
+        )
+
     if not path.is_file():
         raise FileNotFoundError(f"Audio file not found: {path}")
 
@@ -668,11 +760,12 @@ def transcribe_audio(
         max_file_bytes, effective_target_bytes
     )
 
-    effective_language = language
-    if effective_language is None and settings is not None:
-        effective_language = settings.transcription.language
-    if effective_language is not None:
-        effective_language = effective_language.strip() or None
+    raw_vocab = (
+        custom_vocabulary
+        if custom_vocabulary is not None
+        else (settings.transcription.custom_vocabulary if settings is not None else ())
+    )
+    whisper_prompt = build_whisper_prompt(raw_vocab)
 
     noise_db = (
         settings.ingest.silence_noise_db if settings is not None else DEFAULT_SILENCE_NOISE_DB
@@ -702,11 +795,17 @@ def transcribe_audio(
         needs_duration_split = duration_sec > max_chunk_duration_sec
 
     if file_size_bytes <= max_file_bytes and not needs_duration_split:
-        response = _transcribe_single_file(groq_client, path, language=effective_language)
+        response = _transcribe_single_file(
+            groq_client,
+            path,
+            language=effective_language,
+            prompt=whisper_prompt,
+        )
+        merged_total_dur = (offset_val + duration_sec) if duration_sec is not None else None
         return merge_chunk_transcripts(
-            [(0.0, response)],
+            [(offset_val, response)],
             source_id=source_id,
-            total_duration_sec=duration_sec,
+            total_duration_sec=merged_total_dur,
             default_language=effective_language or "en",
         )
 
@@ -737,15 +836,93 @@ def transcribe_audio(
                 groq_client,
                 chunk.path,
                 language=effective_language,
+                prompt=whisper_prompt,
             )
-            chunk_responses.append((chunk, response))
+            shifted_chunk = (
+                chunk.model_copy(update={"offset_sec": offset_val + chunk.offset_sec})
+                if offset_val > 0.0
+                else chunk
+            )
+            chunk_responses.append((shifted_chunk, response))
 
     return merge_chunk_transcripts(
         chunk_responses,
         source_id=source_id,
-        total_duration_sec=duration_sec,
+        total_duration_sec=offset_val + duration_sec,
         default_language=effective_language or "en",
     )
+
+
+def transcribe_imported_audio(
+    audio_path: Path | str,
+    api_key: str,
+    *,
+    work_dir: Path | None = None,
+    source_id: str = "",
+    settings: AppSettings | None = None,
+    client: Any | None = None,
+    custom_vocabulary: Sequence[str] | None = None,
+) -> tuple[Transcript, float]:
+    """Transcode an imported audio track to 16kHz mono 32kbps MP3 and transcribe via Groq."""
+    src_path = Path(audio_path)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Imported audio file not found: {src_path}")
+    if src_path.suffix.lower() not in SUPPORTED_IMPORTED_AUDIO_EXTENSIONS:
+        allowed = ", ".join(sorted(SUPPORTED_IMPORTED_AUDIO_EXTENSIONS))
+        raise ValueError(
+            f"Unsupported imported audio format {src_path.suffix!r}; expected one of: {allowed}."
+        )
+
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key:
+        raise ValueError("GROQ_API_KEY is required and must be a non-empty string.")
+
+    sample_rate = settings.ingest.audio_sample_rate if settings is not None else 16000
+    channels = settings.ingest.audio_channels if settings is not None else 1
+    bitrate = settings.ingest.audio_bitrate if settings is not None else "32k"
+    resolved_source_id = source_id or src_path.stem
+
+    def _run_in_dir(target_dir: Path) -> tuple[Transcript, float]:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        mp3_path = target_dir / f"{src_path.stem}_imported_16k.mp3"
+        if mp3_path.resolve() == src_path.resolve():
+            mp3_path = target_dir / f"{src_path.stem}_imported_transcoded_16k.mp3"
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_path),
+            "-vn",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-b:a",
+            bitrate,
+            str(mp3_path),
+        ]
+        _run_subprocess(cmd, "ffmpeg imported audio transcode")
+        duration_sec, _, _ = probe_audio_info(mp3_path)
+        transcript = transcribe_audio(
+            mp3_path,
+            cleaned_key,
+            source_id=resolved_source_id,
+            settings=settings,
+            client=client,
+            custom_vocabulary=custom_vocabulary,
+            has_audio=True,
+        )
+        return transcript, duration_sec
+
+    if work_dir is not None:
+        return _run_in_dir(Path(work_dir))
+
+    with tempfile.TemporaryDirectory(prefix="imported_audio_") as tmp_dir:
+        return _run_in_dir(Path(tmp_dir))
 
 
 __all__ = [
@@ -754,14 +931,18 @@ __all__ = [
     "DEFAULT_SILENCE_MIN_DURATION_SEC",
     "DEFAULT_SILENCE_NOISE_DB",
     "DEFAULT_TARGET_CHUNK_BYTES",
+    "DEFAULT_WHISPER_PROMPT_MAX_CHARS",
     "GROQ_RESPONSE_FORMAT",
     "GROQ_TIMESTAMP_GRANULARITIES",
     "GROQ_TRANSCRIPTION_MODEL",
+    "SUPPORTED_IMPORTED_AUDIO_EXTENSIONS",
     "SilenceSpan",
+    "build_whisper_prompt",
     "detect_silences",
     "merge_chunk_transcripts",
     "plan_silence_chunks",
     "probe_audio_info",
     "split_audio_chunks",
     "transcribe_audio",
+    "transcribe_imported_audio",
 ]

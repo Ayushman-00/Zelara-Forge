@@ -107,18 +107,36 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding: 0 16px;
   background-color: var(--bg-panel);
   border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .top-bar-left,
 .top-bar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+}
+
+.parallel-render-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .brand-lockup {
@@ -155,8 +173,8 @@ body {
 
 .top-select {
   height: 30px;
-  min-width: 190px;
-  max-width: 290px;
+  min-width: 140px;
+  max-width: clamp(140px, 18vw, 260px);
   padding: 0 26px 0 10px;
   font-size: 12px;
 }
@@ -578,6 +596,9 @@ body {
 .intake-details-body {
   padding: 10px;
   border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .dropzone {
@@ -1776,6 +1797,71 @@ body {
 }
 
 /* Tab 3: Publish & SEO */
+.hook-variants-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container (max-width: 560px) {
+  .hook-variants-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hook-variant-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 9px 10px;
+  text-align: left;
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.hook-variant-card:hover {
+  border-color: var(--border-strong);
+  background-color: #151518;
+}
+
+.hook-variant-card.is-active {
+  background-color: var(--bg-elevated);
+  border-color: var(--text-primary);
+}
+
+.hook-variant-card:focus-visible {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 1px;
+}
+
+.hook-variant-style {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.hook-variant-banner {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.hook-variant-title {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
 .multi-export-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2722,6 +2808,88 @@ body {
 .studio-toast.toast-error {
   border-color: rgba(239, 68, 68, 0.5);
   color: var(--status-danger);
+}
+
+/* v2.4 Multimodal & Imported Audio Controls (Pure Neutral Obsidian) */
+.field-label-muted {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.intake-audio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
+.intake-audio-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.source-mode-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.clip-audio-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.clip-audio-head-actions .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  color: var(--status-danger);
+  border-color: rgba(239, 68, 68, 0.4);
+  background-color: rgba(239, 68, 68, 0.08);
+}
+
+.clip-audio-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.clip-audio-filename {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.clip-audio-duration {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Responsive fallback for viewports narrower than 1024px */

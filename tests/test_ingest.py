@@ -17,7 +17,9 @@ from src.ingest import (
     download_clip_section,
     extract_vocal_peaks,
     fetch_audio_and_signals,
+    fetch_visual_analysis_proxy,
     parse_heatmap_peaks,
+    probe_has_audio_stream,
 )
 
 
@@ -506,7 +508,7 @@ def test_youtube_missing_duration_probes_mp3_and_respects_settings(
     assert result.vocal_peaks[0].end <= result.duration_sec
 
 
-def test_local_video_without_audio_stream_fails_loudly(tmp_path: Path) -> None:
+def test_local_video_without_audio_stream_synthesizes_silent_mp3(tmp_path: Path) -> None:
     silent_video = tmp_path / "video_only.mp4"
     subprocess.run(
         [
@@ -517,7 +519,7 @@ def test_local_video_without_audio_stream_fails_loudly(tmp_path: Path) -> None:
             "-f",
             "lavfi",
             "-i",
-            "testsrc=duration=1:size=160x120:rate=10",
+            "testsrc=duration=3:size=160x120:rate=10",
             "-an",
             "-c:v",
             "libx264",
@@ -526,8 +528,39 @@ def test_local_video_without_audio_stream_fails_loudly(tmp_path: Path) -> None:
         capture_output=True,
         check=True,
     )
+    assert probe_has_audio_stream(silent_video) is False
+
+    result = fetch_audio_and_signals(str(silent_video), tmp_path / "work")
+    assert result.has_audio is False
+    assert result.vocal_peaks == []
+    assert result.duration_sec == pytest.approx(3.0, abs=0.3)
+    assert result.audio_path.is_file()
+
+    probe = _ffprobe_json(result.audio_path)
+    streams = probe["streams"]
+    assert len(streams) == 1
+    assert streams[0]["codec_name"] == "mp3"
+    assert int(streams[0]["sample_rate"]) == 16000
+    assert int(streams[0]["channels"]) == 1
+    assert float(probe["format"]["duration"]) >= 1.0
+
+    # Trimmed silent video bounds synthesized MP3 to analyzed duration (clamped >= 1.0s).
+    trimmed_res = fetch_audio_and_signals(
+        str(silent_video),
+        tmp_path / "work_trim",
+        analyze_start_sec=1.0,
+        analyze_end_sec=1.4,
+    )
+    assert trimmed_res.has_audio is False
+    assert trimmed_res.analyzed_duration_sec == pytest.approx(0.4, abs=0.1)
+    trim_probe = _ffprobe_json(trimmed_res.audio_path)
+    assert float(trim_probe["format"]["duration"]) >= 1.0
+
+    # Corrupted unreadable media still fails loudly with IngestError.
+    corrupt_video = tmp_path / "corrupt.mp4"
+    corrupt_video.write_bytes(b"not-a-valid-mp4")
     with pytest.raises(IngestError):
-        fetch_audio_and_signals(str(silent_video), tmp_path / "work")
+        fetch_audio_and_signals(str(corrupt_video), tmp_path / "work_corrupt")
 
 
 def test_youtube_cookies_file_and_browser_wired_to_all_ytdlp_calls(
@@ -656,5 +689,269 @@ def test_ingest_cookie_config_normalization_and_omission_when_unset(
     assert len(recorded_cmds) == 2
     assert "--cookies" not in recorded_cmds[1]
     assert recorded_cmds[1][recorded_cmds[1].index("--cookies-from-browser") + 1] == "firefox"
+
+
+def test_local_timeframe_trimmer_extracts_slice_and_offsets_vocal_peaks(tmp_path: Path) -> None:
+    # 6s WAV: 0-2s quiet, 2-4s loud, 4-6s silence.
+    wav_path = _make_dynamic_audio_wav(tmp_path / "dynamic_trim.wav")
+    work_dir = tmp_path / "trim_work"
+
+    result = fetch_audio_and_signals(
+        str(wav_path),
+        work_dir,
+        analyze_start_sec=1.5,
+        analyze_end_sec=4.5,
+    )
+
+    assert result.duration_sec == pytest.approx(6.0, abs=0.1)
+    assert result.analysis_start_sec == pytest.approx(1.5)
+    assert result.analysis_end_sec == pytest.approx(4.5)
+    assert result.analyzed_duration_sec == pytest.approx(3.0, abs=0.1)
+
+    probe = _ffprobe_json(result.audio_path)
+    extracted_dur = float(probe["format"]["duration"])
+    assert 2.7 <= extracted_dur <= 3.3
+
+    assert len(result.vocal_peaks) >= 1
+    loudest = max(result.vocal_peaks, key=lambda p: p.energy)
+    assert 1.8 <= loudest.start <= 2.4
+    assert 3.6 <= loudest.end <= 4.3
+    for peak in result.vocal_peaks:
+        assert 1.5 <= peak.start <= peak.end <= 4.5
+
+
+def test_youtube_timeframe_trimmer_uses_download_sections_and_preserves_timestamps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_wav = _make_dynamic_audio_wav(tmp_path / "yt_trimmed.wav")
+    # Slice [2.0, 4.5] to mimic yt-dlp --download-sections *2.000-4.500
+    trimmed_wav = tmp_path / "yt_trimmed_slice.wav"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            "2.0",
+            "-to",
+            "4.5",
+            "-i",
+            str(sample_wav),
+            str(trimmed_wav),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    trimmed_bytes = trimmed_wav.read_bytes()
+    recorded_ytdlp_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    meta_payload = {
+        "id": "yt_trim_1",
+        "title": "Long Podcast",
+        "duration": 6.0,
+        "heatmap": [
+            {"start_time": 0.0, "end_time": 1.5, "value": 0.90},
+            {"start_time": 2.2, "end_time": 3.8, "value": 0.96},
+            {"start_time": 4.2, "end_time": 5.5, "value": 0.70},
+        ],
+    }
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if Path(cmd[0]).stem == "yt-dlp":
+            recorded_ytdlp_cmds.append(list(cmd))
+            if "--dump-json" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps(meta_payload),
+                    stderr="",
+                )
+            raw_out = Path(cmd[cmd.index("-o") + 1].replace("%(ext)s", "wav"))
+            raw_out.parent.mkdir(parents=True, exist_ok=True)
+            raw_out.write_bytes(trimmed_bytes)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = fetch_audio_and_signals(
+        "https://www.youtube.com/watch?v=yt_trim_1",
+        tmp_path / "yt_trim_work",
+        analyze_start_sec=2.0,
+        analyze_end_sec=4.5,
+    )
+
+    assert len(recorded_ytdlp_cmds) == 2
+    dl_cmd = recorded_ytdlp_cmds[1]
+    assert "--download-sections" in dl_cmd
+    assert dl_cmd[dl_cmd.index("--download-sections") + 1] == "*2.000-4.500"
+
+    assert result.duration_sec == 6.0
+    assert result.analysis_start_sec == 2.0
+    assert result.analysis_end_sec == 4.5
+    assert result.analyzed_duration_sec == 2.5
+
+    # Heatmap outside [2.0, 4.5] excluded; overlapping retained in original source time
+    assert result.heatmap_peaks == [
+        HeatmapPeak(start=2.2, end=3.8, intensity=0.96),
+        HeatmapPeak(start=4.2, end=5.5, intensity=0.70),
+    ]
+    assert len(result.vocal_peaks) >= 1
+    assert all(2.0 <= p.start <= p.end <= 4.5 for p in result.vocal_peaks)
+
+
+def test_timeframe_trimmer_validation_errors(tmp_path: Path) -> None:
+    vid = _make_synthetic_video(tmp_path / "short.mp4", duration=4.0)
+
+    with pytest.raises(ValueError, match="analyze_start_sec"):
+        fetch_audio_and_signals(str(vid), tmp_path / "w1", analyze_start_sec=-0.5)
+    with pytest.raises(ValueError, match="analyze_end_sec"):
+        fetch_audio_and_signals(str(vid), tmp_path / "w2", analyze_end_sec=0.0)
+    with pytest.raises(ValueError, match="analyze_end_sec"):
+        fetch_audio_and_signals(
+            str(vid), tmp_path / "w3", analyze_start_sec=3.0, analyze_end_sec=3.0
+        )
+    with pytest.raises(ValueError, match="analyze_end_sec"):
+        fetch_audio_and_signals(
+            str(vid), tmp_path / "w4", analyze_start_sec=3.5, analyze_end_sec=2.0
+        )
+    with pytest.raises(ValueError, match="duration_sec"):
+        fetch_audio_and_signals(str(vid), tmp_path / "w5", analyze_start_sec=10.0)
+    with pytest.raises(ValueError):
+        fetch_audio_and_signals(
+            str(vid), tmp_path / "w6", analyze_start_sec=True  # type: ignore[arg-type]
+        )
+
+
+def test_probe_has_audio_stream_and_remote_voiceless_ingest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(FileNotFoundError):
+        probe_has_audio_stream(tmp_path / "missing.mp4")
+
+    voiced_video = _make_synthetic_video(tmp_path / "voiced.mp4", duration=1.5)
+    assert probe_has_audio_stream(voiced_video) is True
+
+    real_run = subprocess.run
+
+    # 1. Remote metadata explicitly reporting acodec="none" across formats skips audio download.
+    recorded_cmds_1: list[list[str]] = []
+
+    def fake_run_meta_no_audio(
+        cmd: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        if Path(cmd[0]).stem == "yt-dlp":
+            recorded_cmds_1.append(list(cmd))
+            if "--dump-json" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "id": "silent_yt",
+                            "title": "Silent Screen Demo",
+                            "duration": 2.5,
+                            "formats": [
+                                {"format_id": "137", "vcodec": "avc1", "acodec": "none"},
+                            ],
+                        }
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(
+                "Should not invoke yt-dlp audio download when formats have no audio"
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run_meta_no_audio)
+    res_meta = fetch_audio_and_signals(
+        "https://youtube.com/watch?v=silent_yt", tmp_path / "yt_silent"
+    )
+    assert len(recorded_cmds_1) == 1
+    assert res_meta.has_audio is False
+    assert res_meta.vocal_peaks == []
+    assert res_meta.duration_sec == 2.5
+    assert res_meta.audio_path.is_file()
+    probe = _ffprobe_json(res_meta.audio_path)
+    assert probe["streams"][0]["codec_name"] == "mp3"
+    assert int(probe["streams"][0]["sample_rate"]) == 16000
+    assert int(probe["streams"][0]["channels"]) == 1
+
+    # 2. Remote yt-dlp reporting no audio-only format falls back gracefully to silent MP3.
+    def fake_run_no_audio_fmt(
+        cmd: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        if Path(cmd[0]).stem == "yt-dlp":
+            if "--dump-json" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps({"id": "no_fmt", "title": "Muted Reel", "duration": 2.0}),
+                    stderr="",
+                )
+            raise subprocess.CalledProcessError(
+                1, cmd, stderr="ERROR: [generic] Requested format is not available."
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run_no_audio_fmt)
+    res_fmt = fetch_audio_and_signals("https://example.com/muted.mp4", tmp_path / "yt_no_fmt")
+    assert res_fmt.has_audio is False
+    assert res_fmt.vocal_peaks == []
+    assert res_fmt.audio_path.is_file()
+
+
+def test_fetch_visual_analysis_proxy_local_and_remote_low_res(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_vid = _make_synthetic_video(tmp_path / "local_silent.mp4", duration=2.0)
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("yt-dlp must not be called for local visual proxy")
+
+    monkeypatch.setattr(subprocess, "run", fail_if_called)
+    proxy_local = fetch_visual_analysis_proxy(str(local_vid), tmp_path / "work")
+    assert proxy_local == local_vid.resolve()
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_ytdlp_proxy(
+        cmd: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        recorded_cmds.append(list(cmd))
+        out_tmpl = cmd[cmd.index("-o") + 1]
+        out_file = Path(out_tmpl.replace("%(ext)s", "mp4"))
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"low-res-360p-bytes")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ytdlp_proxy)
+    url = "https://www.youtube.com/watch?v=visual360"
+    proxy_remote = fetch_visual_analysis_proxy(
+        url,
+        tmp_path / "proxy_work",
+        start_sec=12.0,
+        end_sec=45.0,
+    )
+    assert proxy_remote.is_file()
+    assert len(recorded_cmds) == 1
+    cmd = recorded_cmds[0]
+    assert Path(cmd[0]).stem == "yt-dlp"
+    assert "--no-playlist" in cmd
+    fmt = cmd[cmd.index("-f") + 1]
+    assert fmt == "worstvideo[height<=360]/bestvideo[height<=360]/worst[height<=360]"
+    assert "1080" not in fmt
+    assert cmd[cmd.index("--download-sections") + 1] == "*12.000-45.000"
+    assert cmd[-1] == url
+
+    with pytest.raises(ValueError):
+        fetch_visual_analysis_proxy(url, tmp_path / "proxy_work", start_sec=20.0, end_sec=10.0)
+
+
 
 

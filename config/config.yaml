@@ -35,6 +35,7 @@ transcription:
     - "word"
     - "segment"
   language: null
+  custom_vocabulary: []
 
 llm:
   # Default is 100% free Groq openai/gpt-oss-120b.
@@ -46,9 +47,20 @@ llm:
   temperature: 0.2
   max_completion_tokens: 2048
 
+multimodal:
+  enabled: true
+  provider: "gemini"
+  model: "gemini-3.5-flash"
+  mode: "auto"
+  max_keyframes: 16
+  frame_width: 320
+  temperature: 0.2
+  max_output_tokens: 2048
+  min_speech_words: 4
+
 highlight:
-  max_candidates: 10
-  top_candidates: 5
+  max_candidates: "auto"
+  top_candidates: "auto"
   min_duration_sec: 20.0
   max_duration_sec: 75.0
   min_candidate_separation_sec: 20.0
@@ -77,6 +89,7 @@ render:
   cpu_preset: "veryfast"
   cpu_threads: 4
   filter_threads: 2
+  max_parallel_jobs: "auto"
   music_volume: 0.22
   duck_threshold: 0.03
   duck_ratio: 6.0

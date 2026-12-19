@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _FrozenContract(BaseModel):
@@ -104,6 +104,10 @@ class KeepInterval(_TimeInterval):
 
 
 AspectRatio = Literal["9:16", "1:1", "4:5"]
+ExportQuality = Literal["1080p30", "1080p60", "4k30"]
+CustomAudioMode = Literal["replace", "mix"]
+MultimodalMode = Literal["auto", "always", "off"]
+CurationMode = Literal["speech", "multimodal_vision", "visual_motion", "imported_audio"]
 
 
 class ClipCandidate(_TimeInterval):
@@ -130,11 +134,23 @@ class ClipCandidate(_TimeInterval):
     retention_background: str | None = None
     punch_zoom_enabled: bool = False
     profanity_bleep_enabled: bool = False
+    micro_sfx_enabled: bool = False
+    color_polish_enabled: bool = False
+    progress_bar_enabled: bool = False
+    seamless_loop_enabled: bool = False
+    export_quality: ExportQuality = "1080p30"
+    hook_variants: tuple[dict[str, str], ...] = ()
     translated_language: str | None = None
     original_words: list[WordToken] = Field(default_factory=list)
     original_title: str | None = None
     original_hook_banner: str | None = None
     cover_image_path: str | None = None
+    custom_audio_path: str | None = None
+    custom_audio_name: str | None = None
+    custom_audio_mode: CustomAudioMode = "replace"
+    custom_audio_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    custom_audio_words: list[WordToken] = Field(default_factory=list)
+    curation_mode: CurationMode = "speech"
 
     @model_validator(mode="after")
     def _validate_word_indices(self) -> ClipCandidate:
@@ -277,6 +293,27 @@ class BrandKit(_FrozenContract):
     watermark_opacity: float = Field(default=0.75, ge=0.0, le=1.0)
     intro_clip: str | None = None
     outro_clip: str | None = None
+    custom_vocabulary: tuple[str, ...] = ()
+
+    @field_validator("custom_vocabulary", mode="before")
+    @classmethod
+    def _normalize_custom_vocabulary(cls, value: object) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, (str, bytes, bytearray)):
+            raise TypeError("custom_vocabulary must be a sequence of strings, not a bare string.")
+        if not isinstance(value, (list, tuple, set)):
+            raise TypeError(
+                f"custom_vocabulary must be a sequence of strings, got {type(value).__name__}"
+            )
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise TypeError("custom_vocabulary entries must be strings.")
+            normalized = " ".join(item.split())
+            if normalized:
+                cleaned.append(normalized)
+        return tuple(cleaned)
 
 
 class AnalyzeResult(_FrozenContract):
@@ -288,10 +325,30 @@ class AnalyzeResult(_FrozenContract):
     audio_path: str
     title: str = ""
     duration_sec: float = Field(default=0.0, ge=0.0)
+    analyze_start_sec: float | None = Field(default=None, ge=0.0)
+    analyze_end_sec: float | None = Field(default=None, ge=0.0)
+    analyzed_duration_sec: float | None = Field(default=None, ge=0.0)
     transcript: Transcript
     heatmap_peaks: list[HeatmapPeak] = Field(default_factory=list)
     vocal_peaks: list[VocalPeak] = Field(default_factory=list)
     candidates: list[ClipCandidate] = Field(default_factory=list)
+    has_voice: bool = True
+    curation_mode: CurationMode = "speech"
+    imported_audio_path: str | None = None
+    imported_audio_duration_sec: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_analysis_window(self) -> AnalyzeResult:
+        if (
+            self.analyze_start_sec is not None
+            and self.analyze_end_sec is not None
+            and self.analyze_end_sec < self.analyze_start_sec
+        ):
+            raise ValueError(
+                f"analyze_end_sec ({self.analyze_end_sec}) must be >= "
+                f"analyze_start_sec ({self.analyze_start_sec})"
+            )
+        return self
 
 
 class RenderRequest(_FrozenContract):
@@ -314,6 +371,15 @@ class RenderRequest(_FrozenContract):
     retention_background: str | None = None
     punch_zoom_enabled: bool = False
     profanity_bleep_enabled: bool = False
+    micro_sfx_enabled: bool = False
+    color_polish_enabled: bool = False
+    progress_bar_enabled: bool = False
+    seamless_loop_enabled: bool = False
+    export_quality: ExportQuality = "1080p30"
+    custom_audio_path: str | None = None
+    custom_audio_name: str | None = None
+    custom_audio_mode: CustomAudioMode = "replace"
+    custom_audio_volume: float = Field(default=1.0, ge=0.0, le=2.0)
 
 
 class RenderResult(_FrozenContract):
@@ -336,12 +402,16 @@ __all__ = [
     "BRollCue",
     "BrandKit",
     "ClipCandidate",
+    "CurationMode",
+    "CustomAudioMode",
+    "ExportQuality",
     "HeatmapPeak",
     "KeepInterval",
     "LayoutClassifierMode",
     "LayoutKeyframe",
     "LayoutPlan",
     "LayoutRegion",
+    "MultimodalMode",
     "RenderRequest",
     "RenderResult",
     "ScreensharePiPMetadata",

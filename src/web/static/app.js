@@ -106,6 +106,8 @@ const state = {
   stagePreviewMode: 'live',
   stagePreviewManual: false,
   selectedFile: null,
+  selectedAudioFile: null,
+  selectedMaxClips: '',
   brandKits: [],
   musicTracks: [],
   backgrounds: [],
@@ -113,13 +115,17 @@ const state = {
   eventSourceJobId: null,
   videoCacheBusters: new Map(),
   coverCacheBusters: new Map(),
+  audioCacheBusters: new Map(),
   clipTrackBounds: new Map(),
   isAnalyzing: false,
   isTranslating: false,
   isExtractingCover: false,
+  isGeneratingHooks: false,
+  isImportingClipAudio: false,
   pollTimer: null,
   saveStateTimer: null,
   musicVolumeTimer: null,
+  customAudioVolumeTimer: null,
   copyFeedbackTimer: null,
   isPlaying: false,
   playbackRate: 1,
@@ -143,6 +149,9 @@ function cacheElements() {
     'topBar',
     'jobSelect',
     'newVideoBtn',
+    'parallelRenderBadge',
+    'parallelRenderLabel',
+    'downloadAllZipBtn',
     'openBrandKitBtn',
     'openShortcutsBtn',
     'renderSelectedBtn',
@@ -165,6 +174,10 @@ function cacheElements() {
     'fileInput',
     'customPromptInput',
     'intakeAdvancedDetails',
+    'maxClipsGroup',
+    'analyzeStartInput',
+    'analyzeEndInput',
+    'customVocabularyInput',
     'cookiesFromBrowserSelect',
     'cancelIntakeBtn',
     'analyzeBtn',
@@ -200,6 +213,7 @@ function cacheElements() {
     'brandKitGrid',
     'customizePresetLinkBtn',
     'aspectRatioGroup',
+    'exportQualityGroup',
     'layoutModeGroup',
     'retentionBgPanel',
     'retentionBgSelect',
@@ -211,6 +225,10 @@ function cacheElements() {
     'toggleCaptions',
     'togglePunchZoom',
     'toggleProfanityBleep',
+    'toggleMicroSfx',
+    'toggleColorPolish',
+    'toggleProgressBar',
+    'toggleSeamlessLoop',
     'uploadMusicBtn',
     'musicFileInput',
     'clipMusicSelect',
@@ -218,6 +236,8 @@ function cacheElements() {
     'clipMusicVolumeReadout',
     'brollCuesSection',
     'brollCuesList',
+    'generateHooksBtn',
+    'hookVariantsGrid',
     'publishTitleInput',
     'clipDescriptionInput',
     'clipHashtagsInput',
@@ -321,6 +341,23 @@ function cacheElements() {
     'shortcutsModal',
     'closeShortcutsModalBtn',
     'toastStack',
+    'analyzeAudioInput',
+    'analyzeAudioPickBtn',
+    'analyzeAudioLabel',
+    'clearAnalyzeAudioBtn',
+    'inspectorSourceTag',
+    'importClipAudioBtn',
+    'removeClipAudioBtn',
+    'clipAudioFileInput',
+    'clipAudioSubtitle',
+    'clipAudioStatusRow',
+    'clipAudioFilename',
+    'clipAudioDuration',
+    'clipAudioControls',
+    'customAudioModeGroup',
+    'customAudioVolume',
+    'customAudioVolumeReadout',
+    'livePreviewAudio',
   ];
   for (const id of ids) {
     els[id] = $(id);
@@ -331,6 +368,39 @@ function cacheElements() {
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
+}
+
+function parseTimecodeToSeconds(raw, label = 'Time') {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return null;
+  if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned);
+    if (!Number.isFinite(num) || num < 0) {
+      throw new Error(`${label} must be a non-negative number of seconds.`);
+    }
+    return num;
+  }
+  const parts = cleaned.split(':').map((p) => p.trim());
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !/^\d+(?:\.\d+)?$/.test(p))) {
+    throw new Error(`${label} must be seconds or MM:SS (e.g. 90 or 1:30).`);
+  }
+  let total = 0;
+  for (const part of parts) {
+    total = total * 60 + Number(part);
+  }
+  if (!Number.isFinite(total) || total < 0) {
+    throw new Error(`${label} must be a non-negative time.`);
+  }
+  return total;
+}
+
+function formatHookStyleLabel(style) {
+  const raw = String(style || '').trim();
+  const lower = raw.toLowerCase();
+  if (lower.includes('contrarian')) return 'Contrarian';
+  if (lower.includes('curiosity')) return 'Curiosity';
+  if (lower.includes('outcome')) return 'Outcome';
+  return raw || 'Hook';
 }
 
 function formatTime(sec) {
@@ -619,6 +689,43 @@ function isVideoElementVisible() {
   );
 }
 
+function isLivePreviewAudioActive(clip) {
+  return Boolean(
+    clip &&
+      state.stagePreviewMode === 'live' &&
+      clip.custom_audio_url &&
+      els.livePreviewAudio
+  );
+}
+
+function shouldMuteDraftVideoForCustomAudio(clip) {
+  return Boolean(
+    state.stagePreviewMode === 'live' &&
+      clip?.custom_audio_url &&
+      (clip?.custom_audio_mode || 'replace') === 'replace'
+  );
+}
+
+function syncLivePreviewAudioSettings(clip) {
+  if (!els.livePreviewAudio) return;
+  els.livePreviewAudio.playbackRate = clamp(Number(state.playbackRate || 1), 0.25, 4);
+  els.livePreviewAudio.muted = Boolean(state.isMuted);
+  const rawVol = Number(clip?.custom_audio_volume ?? 1.0);
+  els.livePreviewAudio.volume = clamp(Number.isFinite(rawVol) ? rawVol : 1.0, 0, 1);
+}
+
+function getClipSourceTagLabel(clip) {
+  if (!clip) return '';
+  const parts = [];
+  if (clip.curation_mode === 'multimodal_vision' || clip.curation_mode === 'visual_motion') {
+    parts.push('Visual AI');
+  }
+  if (clip.custom_audio_path) {
+    parts.push('Audio');
+  }
+  return parts.join(' · ');
+}
+
 function hasPlayableMp4(clip) {
   const status = String(clip?.render_status || 'idle').toLowerCase();
   if (status === 'queued' || status === 'rendering') return false;
@@ -744,6 +851,9 @@ function resolveWordBounds(clip, transcriptWords) {
 }
 
 function getClipWordList(clip) {
+  if (clip?.custom_audio_path) {
+    return Array.isArray(clip?.words) ? clip.words : [];
+  }
   if (clip?.translated_language && Array.isArray(clip?.words) && clip.words.length > 0) {
     return clip.words;
   }
@@ -1147,7 +1257,7 @@ function connectJobEvents(jobId) {
     }
   });
 
-  es.addEventListener('clip_progress', (event) => {
+  const handleClipRenderEvent = (event) => {
     const payload = parseSseEventData(event);
     if (!payload || !state.job) return;
     const clipId = payload.clip_id || payload.clip?.clip_id;
@@ -1180,7 +1290,12 @@ function connectJobEvents(jobId) {
       renderPublishGuard(active);
       renderStage();
     }
-  });
+  };
+
+  es.addEventListener('clip_progress', handleClipRenderEvent);
+  es.addEventListener('clip_render_progress', handleClipRenderEvent);
+  es.addEventListener('clip_rendered', handleClipRenderEvent);
+  es.addEventListener('clip_render_failed', handleClipRenderEvent);
 
   es.addEventListener('render_complete', async (event) => {
     const payload = parseSseEventData(event);
@@ -1260,6 +1375,10 @@ function applyLoadedJob(job, options = {}) {
     if (state.musicVolumeTimer) {
       window.clearTimeout(state.musicVolumeTimer);
       state.musicVolumeTimer = null;
+    }
+    if (state.customAudioVolumeTimer) {
+      window.clearTimeout(state.customAudioVolumeTimer);
+      state.customAudioVolumeTimer = null;
     }
     setSaveState('', 'muted');
     pauseStage();
@@ -1400,9 +1519,50 @@ function renderWorkspace() {
 function updateBatchRenderControls() {
   const sorted = getSortedClips();
   const selectedCount = sorted.filter((c) => Boolean(c.selected)).length;
+  const renderingCount = sorted.filter((c) => c.render_status === 'rendering').length;
+  const queuedCount = sorted.filter((c) => c.render_status === 'queued').length;
+  const renderedCount = sorted.filter((c) => c.render_status === 'rendered').length;
+  const selectedRenderedCount = sorted.filter(
+    (c) => Boolean(c.selected) && c.render_status === 'rendered'
+  ).length;
+
   if (els.selectedCountBadge) els.selectedCountBadge.textContent = String(selectedCount);
   if (els.renderSelectedBtn) {
     els.renderSelectedBtn.disabled = selectedCount === 0 || !state.activeJobId;
+  }
+
+  if (els.parallelRenderBadge && els.parallelRenderLabel) {
+    if (renderingCount >= 2) {
+      els.parallelRenderLabel.textContent = `Rendering ${renderingCount} clips simultaneously…`;
+      els.parallelRenderBadge.classList.remove('hidden');
+    } else if (renderingCount === 1) {
+      els.parallelRenderLabel.textContent =
+        queuedCount > 0 ? `Rendering 1 clip (${queuedCount} queued)…` : 'Rendering 1 clip…';
+      els.parallelRenderBadge.classList.remove('hidden');
+    } else if (queuedCount > 0) {
+      els.parallelRenderLabel.textContent = `Queued ${queuedCount} clip${queuedCount > 1 ? 's' : ''}…`;
+      els.parallelRenderBadge.classList.remove('hidden');
+    } else {
+      els.parallelRenderBadge.classList.add('hidden');
+    }
+  }
+
+  if (els.downloadAllZipBtn) {
+    const showZip = Boolean(state.activeJobId && renderedCount >= 2);
+    els.downloadAllZipBtn.classList.toggle('hidden', !showZip);
+    if (showZip && selectedRenderedCount >= 1) {
+      els.downloadAllZipBtn.href = `/api/jobs/${encodeURIComponent(state.activeJobId)}/export-zip`;
+      els.downloadAllZipBtn.setAttribute('aria-disabled', 'false');
+      els.downloadAllZipBtn.classList.remove('is-disabled');
+      els.downloadAllZipBtn.title = `Download ${selectedRenderedCount} selected rendered clip(s) + SRT + covers (.zip)`;
+    } else {
+      els.downloadAllZipBtn.href = '#';
+      els.downloadAllZipBtn.setAttribute('aria-disabled', 'true');
+      els.downloadAllZipBtn.classList.add('is-disabled');
+      els.downloadAllZipBtn.title = showZip
+        ? 'Select at least one rendered clip to export ZIP'
+        : '';
+    }
   }
 }
 
@@ -1466,6 +1626,13 @@ function renderClipList() {
     scoreEl.textContent = String(score);
 
     badges.append(rankEl, scoreEl);
+    const sourceTagText = getClipSourceTagLabel(clip);
+    if (sourceTagText) {
+      const sourceTagEl = document.createElement('span');
+      sourceTagEl.className = 'source-mode-tag';
+      sourceTagEl.textContent = sourceTagText;
+      badges.appendChild(sourceTagEl);
+    }
 
     const rightMeta = document.createElement('div');
     rightMeta.className = 'clip-row-right';
@@ -1617,6 +1784,17 @@ function renderInspectorHeader(clip) {
 
   if (els.inspectorJobTitle) {
     els.inspectorJobTitle.textContent = state.job?.title || state.job?.source_url || state.job?.job_id || '';
+  }
+
+  if (els.inspectorSourceTag) {
+    const sourceTagText = getClipSourceTagLabel(clip);
+    if (sourceTagText) {
+      els.inspectorSourceTag.textContent = sourceTagText;
+      els.inspectorSourceTag.classList.remove('hidden');
+    } else {
+      els.inspectorSourceTag.textContent = '';
+      els.inspectorSourceTag.classList.add('hidden');
+    }
   }
 }
 
@@ -1837,6 +2015,60 @@ function renderTranslationControls(clip) {
   }
 }
 
+function renderClipAudioControls(clip) {
+  const hasAudio = Boolean(clip?.custom_audio_path);
+  const busy = Boolean(state.isImportingClipAudio);
+
+  if (els.importClipAudioBtn) {
+    els.importClipAudioBtn.disabled = !clip || busy;
+    els.importClipAudioBtn.textContent = busy ? 'Transcribing audio...' : 'Import Audio';
+  }
+  if (els.removeClipAudioBtn) {
+    els.removeClipAudioBtn.classList.toggle('hidden', !hasAudio);
+    els.removeClipAudioBtn.disabled = !clip || !hasAudio || busy;
+  }
+  if (els.clipAudioSubtitle) {
+    els.clipAudioSubtitle.textContent = busy
+      ? 'Transcribing audio...'
+      : hasAudio
+      ? 'Imported audio active · captions synced from track'
+      : 'Replace or mix custom voiceover & auto-sync captions';
+  }
+  if (els.clipAudioControls) {
+    els.clipAudioControls.classList.toggle('hidden', !hasAudio);
+  }
+  if (!hasAudio) return;
+
+  if (els.clipAudioFilename) {
+    const fallbackName = String(clip.custom_audio_path || '').split(/[\\/]/).pop() || 'Imported audio';
+    els.clipAudioFilename.textContent = clip.custom_audio_name || fallbackName;
+  }
+  if (els.clipAudioDuration) {
+    const dur = Number(clip.custom_audio_duration_sec);
+    els.clipAudioDuration.textContent =
+      Number.isFinite(dur) && dur > 0 ? formatDuration(dur) : 'Synced';
+  }
+  if (els.customAudioModeGroup) {
+    const currentMode = clip.custom_audio_mode === 'mix' ? 'mix' : 'replace';
+    const btns = els.customAudioModeGroup.querySelectorAll('[data-custom-audio-mode]');
+    for (const btn of btns) {
+      const active = btn.dataset.customAudioMode === currentMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-checked', active ? 'true' : 'false');
+      btn.disabled = busy;
+    }
+  }
+  if (els.customAudioVolume && els.customAudioVolumeReadout) {
+    if (document.activeElement !== els.customAudioVolume) {
+      const rawVol = Number(clip.custom_audio_volume ?? 1.0);
+      const pct = Math.round(clamp(Number.isFinite(rawVol) ? rawVol : 1.0, 0, 2) * 100);
+      els.customAudioVolume.value = String(pct);
+      els.customAudioVolumeReadout.textContent = `${pct}%`;
+    }
+    els.customAudioVolume.disabled = busy;
+  }
+}
+
 function renderInspector(clip) {
   if (!clip) return;
   renderInspectorHeader(clip);
@@ -1844,9 +2076,12 @@ function renderInspector(clip) {
   renderTranscript(clip);
   renderBrandKitGrid();
   renderAspectRatioControls(clip);
+  renderExportQualityControls(clip);
   renderLayoutCards(clip);
   renderRetentionBackgroundControls(clip);
   renderMusicControls(clip);
+  renderClipAudioControls(clip);
+  renderHookVariants(clip);
   renderSubtitleLinks(clip);
   renderPublishGuard(clip);
 
@@ -1882,6 +2117,10 @@ function renderInspector(clip) {
   if (els.toggleProfanityBleep) {
     els.toggleProfanityBleep.checked = Boolean(clip.profanity_bleep_enabled);
   }
+  if (els.toggleMicroSfx) els.toggleMicroSfx.checked = Boolean(clip.micro_sfx_enabled);
+  if (els.toggleColorPolish) els.toggleColorPolish.checked = Boolean(clip.color_polish_enabled);
+  if (els.toggleProgressBar) els.toggleProgressBar.checked = Boolean(clip.progress_bar_enabled);
+  if (els.toggleSeamlessLoop) els.toggleSeamlessLoop.checked = Boolean(clip.seamless_loop_enabled);
 
   if (els.brollCuesSection && els.brollCuesList) {
     const cues = Array.isArray(clip.broll_cues) ? clip.broll_cues : [];
@@ -2044,6 +2283,77 @@ function renderAspectRatioControls(clip) {
   }
 }
 
+function renderExportQualityControls(clip) {
+  if (!els.exportQualityGroup || !clip) return;
+  const activeQuality = clip.export_quality || '1080p30';
+  const buttons = els.exportQualityGroup.querySelectorAll('[data-export-quality]');
+  for (const btn of buttons) {
+    const active = btn.dataset.exportQuality === activeQuality;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+}
+
+function renderHookVariants(clip) {
+  if (els.generateHooksBtn) {
+    els.generateHooksBtn.disabled = !clip || !state.activeJobId || state.isGeneratingHooks;
+    els.generateHooksBtn.textContent = state.isGeneratingHooks
+      ? 'Generating...'
+      : 'Generate 3 A/B Hooks';
+  }
+  if (!els.hookVariantsGrid) return;
+  const variants = Array.isArray(clip?.hook_variants) ? clip.hook_variants : [];
+  els.hookVariantsGrid.innerHTML = '';
+  if (!variants.length) {
+    els.hookVariantsGrid.classList.add('hidden');
+    return;
+  }
+  els.hookVariantsGrid.classList.remove('hidden');
+
+  for (const variant of variants) {
+    const hookBanner = String(variant?.hook_banner || '').trim();
+    const title = String(variant?.title || '').trim();
+    const style = String(variant?.style || '').trim();
+    const isApplied =
+      Boolean(clip) &&
+      (clip.hook_banner || '').trim() === hookBanner &&
+      (clip.title || '').trim() === title;
+
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = `hook-variant-card ${isApplied ? 'is-active' : ''}`.trim();
+    card.setAttribute('role', 'listitem');
+    card.title = `${style || 'Hook variant'} — Click to apply hook banner & title`;
+
+    const styleEl = document.createElement('span');
+    styleEl.className = 'hook-variant-style';
+    styleEl.textContent = formatHookStyleLabel(style);
+
+    const bannerEl = document.createElement('span');
+    bannerEl.className = 'hook-variant-banner';
+    bannerEl.textContent = hookBanner || 'Hook Banner';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'hook-variant-title';
+    titleEl.textContent = title || 'Short Title';
+
+    card.append(styleEl, bannerEl, titleEl);
+    card.addEventListener('click', async () => {
+      const current = getActiveClip();
+      if (!current) return;
+      const updated = await patchClip(current.clip_id, {
+        hook_banner: hookBanner,
+        title,
+      });
+      if (updated) {
+        showToast(`Applied ${formatHookStyleLabel(style)} hook`, 'success');
+      }
+    });
+
+    els.hookVariantsGrid.appendChild(card);
+  }
+}
+
 function renderLayoutCards(clip) {
   if (!els.layoutModeGroup || !clip) return;
   const activeLayout = clip.layout_mode || 'auto';
@@ -2068,6 +2378,8 @@ function updateTranscriptModeUI() {
 function renderTranscript(clip) {
   if (!els.transcriptWords || !clip) return;
   const isTranslated = Boolean(clip.translated_language);
+  const isCustomAudio = Boolean(clip.custom_audio_path);
+  const useClipLocalWords = isTranslated || isCustomAudio;
   const transcriptWords = Array.isArray(state.job?.transcript?.words)
     ? state.job.transcript.words
     : [];
@@ -2075,17 +2387,22 @@ function renderTranscript(clip) {
 
   els.transcriptWords.innerHTML = '';
 
-  if ((isTranslated && fallbackClipWords.length === 0) || (!isTranslated && transcriptWords.length === 0 && fallbackClipWords.length === 0)) {
+  if (
+    (useClipLocalWords && fallbackClipWords.length === 0) ||
+    (!useClipLocalWords && transcriptWords.length === 0 && fallbackClipWords.length === 0)
+  ) {
     const emptyMsg = document.createElement('p');
     emptyMsg.className = 'transcript-empty';
-    emptyMsg.textContent = clip.transcript_text || 'No word-level timestamps available for this clip.';
+    emptyMsg.textContent = isCustomAudio
+      ? clip.transcript_text || 'Instrumental audio track — no spoken words detected.'
+      : clip.transcript_text || 'No word-level timestamps available for this clip.';
     els.transcriptWords.appendChild(emptyMsg);
     if (els.wordBoundsReadout) els.wordBoundsReadout.textContent = '0 words';
     if (els.toggleFullTranscriptBtn) els.toggleFullTranscriptBtn.classList.add('hidden');
     return;
   }
 
-  const isGlobalWords = !isTranslated && transcriptWords.length > 0;
+  const isGlobalWords = !useClipLocalWords && transcriptWords.length > 0;
   const words = isGlobalWords ? transcriptWords : fallbackClipWords;
   const { startIdx, endIdx } = isGlobalWords
     ? resolveWordBounds(clip, words)
@@ -2227,7 +2544,7 @@ async function handleTranscriptWordClick(clip, clickedIdx, token, currentStart, 
     return;
   }
 
-  if (!isGlobalWords || currentStart === null || currentEnd === null) {
+  if ((!isGlobalWords && !clip.custom_audio_path) || currentStart === null || currentEnd === null) {
     showToast('Word-level trim requires full job transcript indices', 'error');
     return;
   }
@@ -2266,9 +2583,9 @@ function openInlineWordEditor(wordSpan, clip, wordIdx, words) {
     if (finished) return;
     finished = true;
     const nextText = input.value.trim();
-    const isTranslated = Boolean(clip.translated_language);
+    const isClipLocalWords = Boolean(clip.translated_language || clip.custom_audio_path);
     if (saveChanges && nextText && nextText !== originalText) {
-      if (!isTranslated && state.job?.transcript?.words?.[wordIdx]) {
+      if (!isClipLocalWords && state.job?.transcript?.words?.[wordIdx]) {
         state.job.transcript.words[wordIdx] = {
           ...state.job.transcript.words[wordIdx],
           word: nextText,
@@ -2278,7 +2595,7 @@ function openInlineWordEditor(wordSpan, clip, wordIdx, words) {
         word_index: wordIdx,
         word_text: nextText,
       });
-      if (!patched && !isTranslated && state.job?.transcript?.words?.[wordIdx]) {
+      if (!patched && !isClipLocalWords && state.job?.transcript?.words?.[wordIdx]) {
         state.job.transcript.words[wordIdx] = {
           ...state.job.transcript.words[wordIdx],
           word: originalText,
@@ -2667,8 +2984,11 @@ function renderStage() {
   const dirty = isClipDirty(clip);
   const renderStatus = String(clip.render_status || 'idle').toLowerCase();
   const aspectRatio = clip.aspect_ratio || '9:16';
+  const exportQuality = clip.export_quality || '1080p30';
   const aspectSpec = getAspectSpec(aspectRatio);
-  const dimText = `${aspectSpec.width}×${aspectSpec.height}`;
+  const resScale = exportQuality === '4k30' ? 2 : 1;
+  const dimText = `${aspectSpec.width * resScale}×${aspectSpec.height * resScale}`;
+  const qualityTag = exportQuality === '1080p60' ? '60fps' : exportQuality === '4k30' ? '4K' : '';
 
   if (els.phoneStage) {
     els.phoneStage.dataset.aspectRatio = aspectRatio;
@@ -2729,7 +3049,7 @@ function renderStage() {
       els.clipVideo.currentTime = clamp(state.playheadOutTime, 0, els.clipVideo.duration);
     }
     els.clipVideo.playbackRate = state.playbackRate;
-    els.clipVideo.muted = state.isMuted;
+    els.clipVideo.muted = Boolean(state.isMuted || shouldMuteDraftVideoForCustomAudio(clip));
     els.clipVideo.classList.remove('hidden');
   } else if (els.clipVideo) {
     if (!hasVideo && els.clipVideo.dataset.loadedKey) {
@@ -2741,6 +3061,44 @@ function renderStage() {
       els.clipVideo.pause();
     }
     els.clipVideo.classList.add('hidden');
+  }
+
+  if (els.livePreviewAudio) {
+    if (isLivePreviewAudioActive(clip)) {
+      const audioBaseUrl = clip.custom_audio_url;
+      const audioBuster = state.audioCacheBusters.get(clip.clip_id);
+      const sep = audioBaseUrl.includes('?') ? '&' : '?';
+      const targetAudioSrc = audioBuster ? `${audioBaseUrl}${sep}v=${audioBuster}` : audioBaseUrl;
+      const loadedAudioKey = `${state.activeJobId}:${clip.clip_id}:${clip.custom_audio_path || ''}:${audioBuster || '0'}`;
+
+      if (els.livePreviewAudio.dataset.loadedKey !== loadedAudioKey) {
+        els.livePreviewAudio.dataset.loadedKey = loadedAudioKey;
+        els.livePreviewAudio.src = targetAudioSrc;
+        els.livePreviewAudio.load();
+      } else if (
+        !state.isPlaying &&
+        els.livePreviewAudio.readyState >= 1 &&
+        Number.isFinite(els.livePreviewAudio.duration) &&
+        els.livePreviewAudio.duration > 0 &&
+        Math.abs((els.livePreviewAudio.currentTime || 0) - state.playheadOutTime) > 0.08
+      ) {
+        els.livePreviewAudio.currentTime = clamp(
+          state.playheadOutTime,
+          0,
+          els.livePreviewAudio.duration
+        );
+      }
+      syncLivePreviewAudioSettings(clip);
+    } else {
+      if (!els.livePreviewAudio.paused) {
+        els.livePreviewAudio.pause();
+      }
+      if (!clip.custom_audio_url && els.livePreviewAudio.dataset.loadedKey) {
+        els.livePreviewAudio.removeAttribute('src');
+        els.livePreviewAudio.removeAttribute('data-loaded-key');
+        els.livePreviewAudio.load();
+      }
+    }
   }
 
   if (els.liveStageBackdrop) {
@@ -2794,13 +3152,20 @@ function renderStage() {
   if (els.stageRenderMeta) {
     if (playable && !dirty) {
       const parts = [dimText];
+      if (qualityTag) parts.push(qualityTag);
       if (clip.render_result?.encoder_used) parts.push(clip.render_result.encoder_used);
       if (clip.render_result?.file_size_bytes) parts.push(formatBytes(clip.render_result.file_size_bytes));
       els.stageRenderMeta.textContent = parts.join(' · ');
     } else if (playable && dirty) {
-      els.stageRenderMeta.textContent = `${dimText} · Modified`;
+      const parts = [dimText];
+      if (qualityTag) parts.push(qualityTag);
+      parts.push('Modified');
+      els.stageRenderMeta.textContent = parts.join(' · ');
     } else {
-      els.stageRenderMeta.textContent = `${dimText} · ${clip.preset || 'spotlight'} · Draft`;
+      const parts = [dimText];
+      if (qualityTag) parts.push(qualityTag);
+      parts.push(clip.preset || 'spotlight', 'Draft');
+      els.stageRenderMeta.textContent = parts.join(' · ');
     }
   }
 
@@ -2865,6 +3230,40 @@ function tickClock(ts) {
     if (state.stagePreviewMode === 'live' && outTime >= dur - 0.02) {
       els.clipVideo.pause();
       els.clipVideo.currentTime = 0;
+      if (els.livePreviewAudio) {
+        els.livePreviewAudio.pause();
+        els.livePreviewAudio.currentTime = 0;
+      }
+      state.playheadOutTime = 0;
+      state.isPlaying = false;
+    } else {
+      state.playheadOutTime = outTime;
+      if (
+        isLivePreviewAudioActive(clip) &&
+        !els.livePreviewAudio.paused &&
+        els.livePreviewAudio.readyState >= 1 &&
+        Number.isFinite(els.livePreviewAudio.duration) &&
+        els.livePreviewAudio.duration > 0 &&
+        outTime < els.livePreviewAudio.duration - 0.05 &&
+        Math.abs((els.livePreviewAudio.currentTime || 0) - outTime) > 0.25
+      ) {
+        els.livePreviewAudio.currentTime = clamp(outTime, 0, els.livePreviewAudio.duration);
+      }
+    }
+    const map = buildTimelineMap(getEffectiveKeeps(clip));
+    state.playheadSourceTime = unmapOutputToSource(state.playheadOutTime, map);
+  } else if (
+    isLivePreviewAudioActive(clip) &&
+    !els.livePreviewAudio.paused &&
+    !els.livePreviewAudio.ended &&
+    els.livePreviewAudio.readyState >= 1
+  ) {
+    const outTime = Number(els.livePreviewAudio.currentTime || 0);
+    state.lastTickTs = ts;
+    const dur = Math.max(0.1, getStageDuration(clip));
+    if (outTime >= dur - 0.02) {
+      els.livePreviewAudio.pause();
+      els.livePreviewAudio.currentTime = 0;
       state.playheadOutTime = 0;
       state.isPlaying = false;
     } else {
@@ -2883,6 +3282,10 @@ function tickClock(ts) {
       if (isVideoElementVisible()) {
         els.clipVideo.pause();
         els.clipVideo.currentTime = 0;
+      }
+      if (els.livePreviewAudio && !els.livePreviewAudio.paused) {
+        els.livePreviewAudio.pause();
+        els.livePreviewAudio.currentTime = 0;
       }
     }
     const map = buildTimelineMap(getEffectiveKeeps(clip));
@@ -2903,17 +3306,34 @@ function tickClock(ts) {
   }
 }
 
+function syncMediaSeekPosition(clip, outTime) {
+  if (isVideoElementVisible()) {
+    if (Number.isFinite(els.clipVideo.duration) && els.clipVideo.duration > 0) {
+      els.clipVideo.currentTime = clamp(outTime, 0, els.clipVideo.duration);
+    } else {
+      els.clipVideo.currentTime = outTime;
+    }
+  }
+  if (isLivePreviewAudioActive(clip)) {
+    syncLivePreviewAudioSettings(clip);
+    if (Number.isFinite(els.livePreviewAudio.duration) && els.livePreviewAudio.duration > 0) {
+      els.livePreviewAudio.currentTime = clamp(outTime, 0, els.livePreviewAudio.duration);
+    } else if (els.livePreviewAudio.readyState >= 1) {
+      els.livePreviewAudio.currentTime = outTime;
+    }
+  }
+}
+
 function playStage() {
   const clip = getActiveClip();
   if (!clip) return;
+  const dur = getStageDuration(clip);
+  if (state.playheadOutTime >= dur - 0.05) {
+    state.playheadOutTime = 0;
+  }
   if (isVideoElementVisible()) {
     els.clipVideo.playbackRate = state.playbackRate;
-    els.clipVideo.muted = state.isMuted;
-    const dur = getStageDuration(clip);
-    if (state.playheadOutTime >= dur - 0.05) {
-      state.playheadOutTime = 0;
-      els.clipVideo.currentTime = 0;
-    }
+    els.clipVideo.muted = Boolean(state.isMuted || shouldMuteDraftVideoForCustomAudio(clip));
     const videoDur =
       Number.isFinite(els.clipVideo.duration) && els.clipVideo.duration > 0
         ? els.clipVideo.duration
@@ -2921,8 +3341,25 @@ function playStage() {
     if (videoDur <= 0 || state.playheadOutTime < videoDur - 0.05) {
       if (videoDur > 0 && Math.abs((els.clipVideo.currentTime || 0) - state.playheadOutTime) > 0.08) {
         els.clipVideo.currentTime = clamp(state.playheadOutTime, 0, videoDur);
+      } else if (state.playheadOutTime === 0) {
+        els.clipVideo.currentTime = 0;
       }
       els.clipVideo.play().catch(() => {});
+    }
+  }
+  if (isLivePreviewAudioActive(clip)) {
+    syncLivePreviewAudioSettings(clip);
+    const audioDur =
+      Number.isFinite(els.livePreviewAudio.duration) && els.livePreviewAudio.duration > 0
+        ? els.livePreviewAudio.duration
+        : 0;
+    if (audioDur <= 0 || state.playheadOutTime < audioDur - 0.05) {
+      if (audioDur > 0 && Math.abs((els.livePreviewAudio.currentTime || 0) - state.playheadOutTime) > 0.08) {
+        els.livePreviewAudio.currentTime = clamp(state.playheadOutTime, 0, audioDur);
+      } else if (state.playheadOutTime === 0 && els.livePreviewAudio.readyState >= 1) {
+        els.livePreviewAudio.currentTime = 0;
+      }
+      els.livePreviewAudio.play().catch(() => {});
     }
   }
   state.isPlaying = true;
@@ -2938,6 +3375,9 @@ function pauseStage() {
   stopClockLoop();
   if (els.clipVideo && !els.clipVideo.paused) {
     els.clipVideo.pause();
+  }
+  if (els.livePreviewAudio && !els.livePreviewAudio.paused) {
+    els.livePreviewAudio.pause();
   }
   updateTransportButtonsUI();
 }
@@ -2956,14 +3396,7 @@ function seekToOutputTime(outTime) {
 
   state.playheadOutTime = clampedOut;
   state.playheadSourceTime = unmapOutputToSource(clampedOut, map);
-
-  if (isVideoElementVisible()) {
-    if (Number.isFinite(els.clipVideo.duration) && els.clipVideo.duration > 0) {
-      els.clipVideo.currentTime = clamp(clampedOut, 0, els.clipVideo.duration);
-    } else {
-      els.clipVideo.currentTime = clampedOut;
-    }
-  }
+  syncMediaSeekPosition(clip, clampedOut);
 
   updateTransportProgressUI();
   updateTimelinePlayheadUI();
@@ -2978,14 +3411,7 @@ function seekToSourceTime(sourceTime) {
   const outTime = clampSourceToOutput(sourceTime, map);
   state.playheadSourceTime = Number(sourceTime);
   state.playheadOutTime = outTime;
-
-  if (isVideoElementVisible()) {
-    if (Number.isFinite(els.clipVideo.duration) && els.clipVideo.duration > 0) {
-      els.clipVideo.currentTime = clamp(outTime, 0, els.clipVideo.duration);
-    } else {
-      els.clipVideo.currentTime = outTime;
-    }
-  }
+  syncMediaSeekPosition(clip, outTime);
 
   updateTransportProgressUI();
   updateTimelinePlayheadUI();
@@ -3098,6 +3524,27 @@ function setSelectedFile(file) {
   }
 }
 
+function setSelectedAudioFile(file) {
+  if (file) {
+    const lowerName = String(file.name || '').toLowerCase();
+    if (!/\.(mp3|wav|m4a|aac|ogg|flac)$/.test(lowerName)) {
+      showToast('Supported audio formats: .mp3, .wav, .m4a, .aac, .ogg, .flac', 'error');
+      if (els.analyzeAudioInput) els.analyzeAudioInput.value = '';
+      return;
+    }
+  }
+  state.selectedAudioFile = file || null;
+  if (!els.analyzeAudioLabel || !els.clearAnalyzeAudioBtn) return;
+  if (state.selectedAudioFile) {
+    els.analyzeAudioLabel.textContent = `${state.selectedAudioFile.name} (${formatBytes(state.selectedAudioFile.size)})`;
+    els.clearAnalyzeAudioBtn.classList.remove('hidden');
+  } else {
+    els.analyzeAudioLabel.textContent = 'No imported track selected';
+    els.clearAnalyzeAudioBtn.classList.add('hidden');
+    if (els.analyzeAudioInput) els.analyzeAudioInput.value = '';
+  }
+}
+
 function openIntakeModal() {
   if (!els.intakeModal) return;
   if (els.analyzeCard && els.intakeModalSlot && els.analyzeCard.parentElement !== els.intakeModalSlot) {
@@ -3149,6 +3596,97 @@ async function handleMusicUpload(file) {
       els.uploadMusicBtn.textContent = '+ Upload Track';
     }
     if (els.musicFileInput) els.musicFileInput.value = '';
+  }
+}
+
+async function handleClipAudioUpload(file) {
+  const clip = getActiveClip();
+  if (!file || !clip || !state.activeJobId || state.isImportingClipAudio) return;
+
+  const lowerName = String(file.name || '').toLowerCase();
+  if (!/\.(mp3|wav|m4a|aac|ogg|flac)$/.test(lowerName)) {
+    showToast('Supported audio formats: .mp3, .wav, .m4a, .aac, .ogg, .flac', 'error');
+    if (els.clipAudioFileInput) els.clipAudioFileInput.value = '';
+    return;
+  }
+
+  const targetJobId = state.activeJobId;
+  const targetClipId = clip.clip_id;
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('audio_mode', clip.custom_audio_mode === 'mix' ? 'mix' : 'replace');
+  formData.append('audio_volume', String(clip.custom_audio_volume ?? 1.0));
+
+  pauseStage();
+  state.isImportingClipAudio = true;
+  renderClipAudioControls(clip);
+  setSaveState('Transcribing audio...', 'saving');
+  try {
+    const res = await apiJson(
+      `/api/jobs/${encodeURIComponent(targetJobId)}/clips/${encodeURIComponent(targetClipId)}/audio`,
+      { method: 'POST', body: formData }
+    );
+    const updated = res?.clip;
+    state.audioCacheBusters.set(targetClipId, Date.now());
+    if (updated && updated.clip_id) {
+      mergeClipIntoJob(updated);
+    }
+    const latest = getActiveClip() || updated;
+    if (latest) {
+      initPlayheadForClip(latest);
+      renderClipList();
+      renderInspector(latest);
+      renderMiniTimeline(latest);
+      renderStage();
+    }
+    setSaveState('Audio synced', 'saved');
+    showToast('Imported audio & generated captions', 'success');
+  } catch (err) {
+    setSaveState('Import failed', 'error');
+    showToast(err.message || 'Failed to import clip audio', 'error');
+  } finally {
+    state.isImportingClipAudio = false;
+    renderClipAudioControls(getActiveClip());
+    if (els.clipAudioFileInput) els.clipAudioFileInput.value = '';
+  }
+}
+
+async function handleRemoveClipAudio() {
+  const clip = getActiveClip();
+  if (!clip || !state.activeJobId || state.isImportingClipAudio || !clip.custom_audio_path) return;
+
+  const targetJobId = state.activeJobId;
+  const targetClipId = clip.clip_id;
+  pauseStage();
+  state.isImportingClipAudio = true;
+  renderClipAudioControls(clip);
+  setSaveState('Removing audio...', 'saving');
+  try {
+    const res = await apiJson(
+      `/api/jobs/${encodeURIComponent(targetJobId)}/clips/${encodeURIComponent(targetClipId)}/audio`,
+      { method: 'DELETE' }
+    );
+    state.audioCacheBusters.delete(targetClipId);
+    const updated = res?.clip;
+    if (updated && updated.clip_id) {
+      mergeClipIntoJob(updated);
+    }
+    const latest = getActiveClip() || updated;
+    if (latest) {
+      initPlayheadForClip(latest);
+      renderClipList();
+      renderInspector(latest);
+      renderMiniTimeline(latest);
+      renderStage();
+    }
+    setSaveState('Restored', 'saved');
+    showToast('Removed imported audio & restored captions', 'info');
+  } catch (err) {
+    setSaveState('Remove failed', 'error');
+    showToast(err.message || 'Failed to remove imported audio', 'error');
+  } finally {
+    state.isImportingClipAudio = false;
+    renderClipAudioControls(getActiveClip());
   }
 }
 
@@ -3304,30 +3842,99 @@ async function handleExtractCover() {
   }
 }
 
+async function handleGenerateHookVariants() {
+  const clip = getActiveClip();
+  if (!clip || !state.activeJobId || state.isGeneratingHooks) return;
+
+  state.isGeneratingHooks = true;
+  renderHookVariants(clip);
+  try {
+    const res = await apiJson(
+      `/api/jobs/${encodeURIComponent(state.activeJobId)}/clips/${encodeURIComponent(clip.clip_id)}/hook-variants`,
+      { method: 'POST' }
+    );
+    const updated = res?.clip;
+    if (updated && updated.clip_id) {
+      mergeClipIntoJob(updated);
+    } else if (Array.isArray(res?.hook_variants || res?.variants)) {
+      clip.hook_variants = res.hook_variants || res.variants;
+    }
+    showToast('Generated 3 A/B hook variants', 'success');
+  } catch (err) {
+    showToast(err.message || 'Hook variant generation failed', 'error');
+  } finally {
+    state.isGeneratingHooks = false;
+    renderHookVariants(getActiveClip());
+  }
+}
+
+function updateMaxClipsGroupUI() {
+  if (!els.maxClipsGroup) return;
+  const btns = els.maxClipsGroup.querySelectorAll('[data-max-clips]');
+  for (const btn of btns) {
+    const active = (btn.dataset.maxClips || '') === state.selectedMaxClips;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+}
+
 async function handleAnalyzeSubmit(e) {
   e.preventDefault();
   const sourceUrl = (els.sourceUrlInput?.value || '').trim();
   const customPrompt = (els.customPromptInput?.value || '').trim();
   const cookiesFromBrowser = (els.cookiesFromBrowserSelect?.value || '').trim();
+  const customVocabulary = (els.customVocabularyInput?.value || '').trim();
+  const rawMaxClips = (state.selectedMaxClips || '').trim();
+  const maxClips = rawMaxClips ? Number.parseInt(rawMaxClips, 10) : null;
   const file = state.selectedFile;
+  const audioFile = state.selectedAudioFile;
 
   if (!sourceUrl && !file) {
     showToast('Enter a YouTube URL or attach a local video file first.', 'error');
     return;
   }
 
+  let startSec = null;
+  let endSec = null;
+  try {
+    startSec = parseTimecodeToSeconds(els.analyzeStartInput?.value, 'Start Time');
+    endSec = parseTimecodeToSeconds(els.analyzeEndInput?.value, 'End Time');
+    if (endSec !== null && endSec <= 0) {
+      throw new Error('End Time must be greater than 0.');
+    }
+    if (startSec !== null && endSec !== null && endSec <= startSec) {
+      throw new Error('End Time must be greater than Start Time.');
+    }
+  } catch (err) {
+    showToast(err.message || 'Invalid timeframe range.', 'error');
+    return;
+  }
+
   let fetchOptions;
-  if (file) {
+  if (file || audioFile) {
     const formData = new FormData();
     if (sourceUrl) formData.append('source_url', sourceUrl);
     if (customPrompt) formData.append('custom_prompt', customPrompt);
     if (cookiesFromBrowser) formData.append('cookies_from_browser', cookiesFromBrowser);
-    formData.append('file', file);
+    if (maxClips !== null && Number.isInteger(maxClips) && maxClips > 0) {
+      formData.append('max_clips', String(maxClips));
+    }
+    if (startSec !== null) formData.append('analyze_start_sec', String(startSec));
+    if (endSec !== null) formData.append('analyze_end_sec', String(endSec));
+    if (customVocabulary) formData.append('custom_vocabulary', customVocabulary);
+    if (file) formData.append('file', file);
+    if (audioFile) formData.append('audio_file', audioFile);
     fetchOptions = { method: 'POST', body: formData };
   } else {
     const payload = { source_url: sourceUrl };
     if (customPrompt) payload.custom_prompt = customPrompt;
     if (cookiesFromBrowser) payload.cookies_from_browser = cookiesFromBrowser;
+    if (maxClips !== null && Number.isInteger(maxClips) && maxClips > 0) {
+      payload.max_clips = maxClips;
+    }
+    if (startSec !== null) payload.analyze_start_sec = startSec;
+    if (endSec !== null) payload.analyze_end_sec = endSec;
+    if (customVocabulary) payload.custom_vocabulary = customVocabulary;
     fetchOptions = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3349,7 +3956,13 @@ async function handleAnalyzeSubmit(e) {
       closeIntakeModal();
       if (els.sourceUrlInput) els.sourceUrlInput.value = '';
       if (els.customPromptInput) els.customPromptInput.value = '';
+      if (els.analyzeStartInput) els.analyzeStartInput.value = '';
+      if (els.analyzeEndInput) els.analyzeEndInput.value = '';
+      if (els.customVocabularyInput) els.customVocabularyInput.value = '';
+      state.selectedMaxClips = '';
+      updateMaxClipsGroupUI();
       setSelectedFile(null);
+      setSelectedAudioFile(null);
       applyLoadedJob(job);
       await fetchJobs().catch(() => {});
       showToast('Analysis started', 'success');
@@ -3680,6 +4293,23 @@ function bindEvents() {
     if (file) setSelectedFile(file);
   });
 
+  els.analyzeAudioPickBtn?.addEventListener('click', () => {
+    els.analyzeAudioInput?.click();
+  });
+  els.analyzeAudioInput?.addEventListener('change', () => {
+    setSelectedAudioFile(els.analyzeAudioInput.files?.[0] || null);
+  });
+  els.clearAnalyzeAudioBtn?.addEventListener('click', () => {
+    setSelectedAudioFile(null);
+  });
+
+  els.maxClipsGroup?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-max-clips]');
+    if (!btn) return;
+    state.selectedMaxClips = btn.dataset.maxClips || '';
+    updateMaxClipsGroupUI();
+  });
+
   els.analyzeForm?.addEventListener('submit', handleAnalyzeSubmit);
 
   // Batch select & export
@@ -3831,8 +4461,9 @@ function bindEvents() {
   });
 
   els.extractCoverBtn?.addEventListener('click', handleExtractCover);
+  els.generateHooksBtn?.addEventListener('click', handleGenerateHookVariants);
 
-  // Aspect ratio pills
+  // Aspect ratio & export quality pills
   els.aspectRatioGroup?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-aspect-ratio]');
     if (!btn) return;
@@ -3841,6 +4472,16 @@ function bindEvents() {
     const ratio = btn.dataset.aspectRatio;
     if (!ratio || (clip.aspect_ratio || '9:16') === ratio) return;
     await patchClip(clip.clip_id, { aspect_ratio: ratio });
+  });
+
+  els.exportQualityGroup?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-export-quality]');
+    if (!btn) return;
+    const clip = getActiveClip();
+    if (!clip) return;
+    const quality = btn.dataset.exportQuality;
+    if (!quality || (clip.export_quality || '1080p30') === quality) return;
+    await patchClip(clip.clip_id, { export_quality: quality });
   });
 
   // Reframe layout cards & retention background controls
@@ -3895,6 +4536,26 @@ function bindEvents() {
     if (!clip) return;
     await patchClip(clip.clip_id, { profanity_bleep_enabled: els.toggleProfanityBleep.checked });
   });
+  els.toggleMicroSfx?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    await patchClip(clip.clip_id, { micro_sfx_enabled: els.toggleMicroSfx.checked });
+  });
+  els.toggleColorPolish?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    await patchClip(clip.clip_id, { color_polish_enabled: els.toggleColorPolish.checked });
+  });
+  els.toggleProgressBar?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    await patchClip(clip.clip_id, { progress_bar_enabled: els.toggleProgressBar.checked });
+  });
+  els.toggleSeamlessLoop?.addEventListener('change', async () => {
+    const clip = getActiveClip();
+    if (!clip) return;
+    await patchClip(clip.clip_id, { seamless_loop_enabled: els.toggleSeamlessLoop.checked });
+  });
 
   // Background Music controls
   els.uploadMusicBtn?.addEventListener('click', () => {
@@ -3940,6 +4601,61 @@ function bindEvents() {
     const nextVolume = Number((pct / 100).toFixed(2));
     if (Math.abs(Number(clip.music_volume ?? 0.22) - nextVolume) < 0.001) return;
     await patchClip(clip.clip_id, { music_volume: nextVolume });
+  });
+
+  // Imported Clip Audio & Subtitles controls
+  els.importClipAudioBtn?.addEventListener('click', () => {
+    els.clipAudioFileInput?.click();
+  });
+  els.clipAudioFileInput?.addEventListener('change', () => {
+    const file = els.clipAudioFileInput.files?.[0] || null;
+    if (file) handleClipAudioUpload(file);
+  });
+  els.removeClipAudioBtn?.addEventListener('click', handleRemoveClipAudio);
+  els.customAudioModeGroup?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-custom-audio-mode]');
+    if (!btn) return;
+    const clip = getActiveClip();
+    if (!clip || !clip.custom_audio_path || state.isImportingClipAudio) return;
+    const nextMode = btn.dataset.customAudioMode === 'mix' ? 'mix' : 'replace';
+    if ((clip.custom_audio_mode || 'replace') === nextMode) return;
+    await patchClip(clip.clip_id, { custom_audio_mode: nextMode });
+  });
+  els.customAudioVolume?.addEventListener('input', () => {
+    const pct = clamp(Number(els.customAudioVolume.value || 0), 0, 200);
+    if (els.customAudioVolumeReadout) {
+      els.customAudioVolumeReadout.textContent = `${Math.round(pct)}%`;
+    }
+    const clip = getActiveClip();
+    if (!clip) return;
+    const targetClipId = clip.clip_id;
+    const nextVolume = Number((pct / 100).toFixed(2));
+    if (els.livePreviewAudio && isLivePreviewAudioActive(clip)) {
+      els.livePreviewAudio.volume = clamp(nextVolume, 0, 1);
+    }
+    if (state.customAudioVolumeTimer) window.clearTimeout(state.customAudioVolumeTimer);
+    state.customAudioVolumeTimer = window.setTimeout(async () => {
+      state.customAudioVolumeTimer = null;
+      await patchClip(targetClipId, { custom_audio_volume: nextVolume });
+    }, 250);
+  });
+  els.customAudioVolume?.addEventListener('change', async () => {
+    if (state.customAudioVolumeTimer) {
+      window.clearTimeout(state.customAudioVolumeTimer);
+      state.customAudioVolumeTimer = null;
+    }
+    const clip = getActiveClip();
+    if (!clip || !clip.custom_audio_path) return;
+    const pct = clamp(Number(els.customAudioVolume.value || 0), 0, 200);
+    if (els.customAudioVolumeReadout) {
+      els.customAudioVolumeReadout.textContent = `${Math.round(pct)}%`;
+    }
+    const nextVolume = Number((pct / 100).toFixed(2));
+    if (els.livePreviewAudio && isLivePreviewAudioActive(clip)) {
+      els.livePreviewAudio.volume = clamp(nextVolume, 0, 1);
+    }
+    if (Math.abs(Number(clip.custom_audio_volume ?? 1.0) - nextVolume) < 0.001) return;
+    await patchClip(clip.clip_id, { custom_audio_volume: nextVolume });
   });
 
   // YouTube schedule auto-private when publishAt set
@@ -4015,6 +4731,34 @@ function bindEvents() {
     showToast('Unable to stream clip MP4 preview', 'error');
   });
 
+  els.livePreviewAudio?.addEventListener('loadedmetadata', () => {
+    const clip = getActiveClip();
+    if (!clip || !isLivePreviewAudioActive(clip)) return;
+    syncLivePreviewAudioSettings(clip);
+    if (
+      Number.isFinite(els.livePreviewAudio.duration) &&
+      els.livePreviewAudio.duration > 0 &&
+      state.playheadOutTime > 0
+    ) {
+      els.livePreviewAudio.currentTime = clamp(
+        state.playheadOutTime,
+        0,
+        els.livePreviewAudio.duration
+      );
+    }
+  });
+  els.livePreviewAudio?.addEventListener('ended', () => {
+    const clip = getActiveClip();
+    if (
+      clip &&
+      state.isPlaying &&
+      (isVideoElementVisible() || state.playheadOutTime < getStageDuration(clip) - 0.1)
+    ) {
+      return;
+    }
+    pauseStage();
+  });
+
   // Transport controls
   els.playPauseBtn?.addEventListener('click', togglePlayPause);
   els.seekBack5Btn?.addEventListener('click', () => seekByDelta(-5));
@@ -4023,11 +4767,16 @@ function bindEvents() {
     const nextIdx = (PLAYBACK_RATES.indexOf(state.playbackRate) + 1) % PLAYBACK_RATES.length;
     state.playbackRate = PLAYBACK_RATES[nextIdx];
     if (els.clipVideo) els.clipVideo.playbackRate = state.playbackRate;
+    if (els.livePreviewAudio) els.livePreviewAudio.playbackRate = state.playbackRate;
     updateTransportButtonsUI();
   });
   els.muteBtn?.addEventListener('click', () => {
     state.isMuted = !state.isMuted;
-    if (els.clipVideo) els.clipVideo.muted = state.isMuted;
+    const clip = getActiveClip();
+    if (els.clipVideo) {
+      els.clipVideo.muted = Boolean(state.isMuted || shouldMuteDraftVideoForCustomAudio(clip));
+    }
+    if (els.livePreviewAudio) els.livePreviewAudio.muted = state.isMuted;
     updateTransportButtonsUI();
   });
 
@@ -4127,12 +4876,17 @@ function bindEvents() {
       renderStage();
     } else if (e.key === '[' || e.key === ']') {
       if (clip.translated_language) return;
-      const words = Array.isArray(state.job?.transcript?.words) ? state.job.transcript.words : [];
+      const isCustomAudio = Boolean(clip.custom_audio_path);
+      const words = isCustomAudio
+        ? (Array.isArray(clip.words) ? clip.words : [])
+        : (Array.isArray(state.job?.transcript?.words) ? state.job.transcript.words : []);
       if (!words.length) return;
       e.preventDefault();
       const idx = findWordIndexAtSourceTime(state.playheadSourceTime, words);
       if (idx === null) return;
-      const { startIdx, endIdx } = resolveWordBounds(clip, words);
+      const { startIdx, endIdx } = isCustomAudio
+        ? { startIdx: 0, endIdx: words.length - 1 }
+        : resolveWordBounds(clip, words);
       if (startIdx === null || endIdx === null) return;
       if (e.key === '[') {
         const nextStart = idx <= endIdx ? idx : endIdx;
@@ -4153,6 +4907,7 @@ function bindEvents() {
     closeJobEvents();
     if (state.saveStateTimer) window.clearTimeout(state.saveStateTimer);
     if (state.musicVolumeTimer) window.clearTimeout(state.musicVolumeTimer);
+    if (state.customAudioVolumeTimer) window.clearTimeout(state.customAudioVolumeTimer);
     if (state.copyFeedbackTimer) window.clearTimeout(state.copyFeedbackTimer);
   });
 }

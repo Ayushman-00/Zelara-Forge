@@ -49,6 +49,19 @@
       </div>
 
       <div class="top-bar-right">
+        <span id="parallelRenderBadge" class="parallel-render-badge hidden" role="status" aria-live="polite">
+          <span class="status-dot dot-rendering"></span>
+          <span id="parallelRenderLabel">Rendering 2 clips simultaneously…</span>
+        </span>
+        <a
+          id="downloadAllZipBtn"
+          href="#"
+          download
+          aria-disabled="true"
+          class="btn btn-secondary btn-sm hidden"
+        >
+          Download All (.ZIP)
+        </a>
         <button id="openBrandKitBtn" type="button" class="btn btn-secondary btn-sm">
           Brand Kits
         </button>
@@ -176,12 +189,94 @@
 
                 <details id="intakeAdvancedDetails" class="intake-details">
                   <summary class="intake-details-summary">
-                    <span>YouTube Cookies (optional)</span>
-                    <span class="intake-details-hint">Browser session for restricted videos</span>
+                    <span>Advanced Analysis</span>
+                    <span class="intake-details-hint">Clip count, timeframe, audio, vocabulary &amp; cookies</span>
                   </summary>
                   <div class="intake-details-body">
                     <div class="field-group">
-                      <label for="cookiesFromBrowserSelect" class="field-label">Cookies From Browser</label>
+                      <span class="field-label">Clip Count</span>
+                      <div
+                        id="maxClipsGroup"
+                        class="segmented-control segmented-xs"
+                        role="radiogroup"
+                        aria-label="Target Clip Count"
+                      >
+                        <button type="button" data-max-clips="" class="seg-btn is-active" role="radio" aria-checked="true">Auto</button>
+                        <button type="button" data-max-clips="2" class="seg-btn" role="radio" aria-checked="false">2</button>
+                        <button type="button" data-max-clips="5" class="seg-btn" role="radio" aria-checked="false">5</button>
+                        <button type="button" data-max-clips="10" class="seg-btn" role="radio" aria-checked="false">10</button>
+                        <button type="button" data-max-clips="20" class="seg-btn" role="radio" aria-checked="false">20</button>
+                      </div>
+                    </div>
+
+                    <div class="form-two-col">
+                      <div class="field-group">
+                        <label for="analyzeStartInput" class="field-label">Start Time (optional)</label>
+                        <input
+                          id="analyzeStartInput"
+                          name="analyze_start_sec"
+                          type="text"
+                          autocomplete="off"
+                          placeholder="0:00 or sec"
+                          class="studio-input mono"
+                        />
+                      </div>
+                      <div class="field-group">
+                        <label for="analyzeEndInput" class="field-label">End Time (optional)</label>
+                        <input
+                          id="analyzeEndInput"
+                          name="analyze_end_sec"
+                          type="text"
+                          autocomplete="off"
+                          placeholder="e.g. 15:00 or sec"
+                          class="studio-input mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="field-group">
+                      <label for="customVocabularyInput" class="field-label">Custom Vocabulary (optional)</label>
+                      <input
+                        id="customVocabularyInput"
+                        name="custom_vocabulary"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="e.g., Zelara Forge, Groq, Whisper, FFmpeg"
+                        class="studio-input"
+                      />
+                    </div>
+
+                    <div class="field-group">
+                      <label for="analyzeAudioInput" class="field-label">
+                        Attach Audio Track <span class="field-label-muted">(optional &middot; voiceover / music)</span>
+                      </label>
+                      <div class="intake-audio-row">
+                        <input
+                          id="analyzeAudioInput"
+                          name="audio_file"
+                          type="file"
+                          accept=".mp3,.wav,.m4a,.aac,.ogg,.flac"
+                          class="hidden"
+                        />
+                        <button id="analyzeAudioPickBtn" type="button" class="btn btn-secondary btn-xs">
+                          + Choose Audio
+                        </button>
+                        <span id="analyzeAudioLabel" class="intake-audio-label truncate">
+                          No imported track selected
+                        </span>
+                        <button
+                          id="clearAnalyzeAudioBtn"
+                          type="button"
+                          class="btn btn-ghost btn-xs hidden"
+                          title="Clear selected audio track"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="field-group">
+                      <label for="cookiesFromBrowserSelect" class="field-label">YouTube Cookies From Browser</label>
                       <select
                         id="cookiesFromBrowserSelect"
                         name="cookies_from_browser"
@@ -264,6 +359,7 @@
               <span id="inspectorTimeRange" class="mono">00:00.0 &ndash; 00:00.0 &middot; 0 words</span>
               <span class="meta-sep" aria-hidden="true">&middot;</span>
               <span id="inspectorJobTitle" class="job-source-label">Source video</span>
+              <span id="inspectorSourceTag" class="source-mode-tag hidden">Visual AI</span>
             </div>
           </div>
 
@@ -482,8 +578,23 @@
               </div>
 
               <div class="editor-section">
-                <div class="section-head">
-                  <h3 class="section-title">Pipeline Effects</h3>
+                <div class="section-head section-head-wrap">
+                  <div>
+                    <h3 class="section-title">Pipeline Effects</h3>
+                  </div>
+                  <div class="aspect-ratio-control">
+                    <span class="aspect-label">Export Quality</span>
+                    <div
+                      id="exportQualityGroup"
+                      class="segmented-control segmented-xs"
+                      role="radiogroup"
+                      aria-label="Export Quality Tier"
+                    >
+                      <button type="button" data-export-quality="1080p30" class="seg-btn is-active" role="radio" aria-checked="true">1080p30</button>
+                      <button type="button" data-export-quality="1080p60" class="seg-btn" role="radio" aria-checked="false">1080p60</button>
+                      <button type="button" data-export-quality="4k30" class="seg-btn" role="radio" aria-checked="false">4K</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="switch-grid">
                   <label class="switch-row">
@@ -518,12 +629,44 @@
                     <input id="togglePunchZoom" type="checkbox" class="studio-switch" />
                   </label>
 
-                  <label class="switch-row switch-row-span">
+                  <label class="switch-row">
                     <div>
                       <span class="switch-title">Profanity Bleep</span>
                       <span class="switch-sub">Mute flagged words and mix 1kHz tone</span>
                     </div>
                     <input id="toggleProfanityBleep" type="checkbox" class="studio-switch" />
+                  </label>
+
+                  <label class="switch-row">
+                    <div>
+                      <span class="switch-title">Micro-SFX</span>
+                      <span class="switch-sub">Hook pop, B-roll whoosh &amp; zoom thump</span>
+                    </div>
+                    <input id="toggleMicroSfx" type="checkbox" class="studio-switch" />
+                  </label>
+
+                  <label class="switch-row">
+                    <div>
+                      <span class="switch-title">Color Polish</span>
+                      <span class="switch-sub">Contrast, saturation &amp; subtle sharpen</span>
+                    </div>
+                    <input id="toggleColorPolish" type="checkbox" class="studio-switch" />
+                  </label>
+
+                  <label class="switch-row">
+                    <div>
+                      <span class="switch-title">Progress Bar</span>
+                      <span class="switch-sub">4px retention bar along top edge</span>
+                    </div>
+                    <input id="toggleProgressBar" type="checkbox" class="studio-switch" />
+                  </label>
+
+                  <label class="switch-row switch-row-span">
+                    <div>
+                      <span class="switch-title">Seamless Loop</span>
+                      <span class="switch-sub">Tighten ending tail &amp; 25ms audio fade</span>
+                    </div>
+                    <input id="toggleSeamlessLoop" type="checkbox" class="studio-switch" />
                   </label>
                 </div>
               </div>
@@ -573,6 +716,87 @@
                 </div>
               </div>
 
+              <!-- Imported Audio & Subtitles -->
+              <div id="clipAudioSection" class="editor-section">
+                <div class="section-head">
+                  <div>
+                    <h3 class="section-title">Imported Audio &amp; Subtitles</h3>
+                    <p id="clipAudioSubtitle" class="section-sub">
+                      Replace or mix custom voiceover &amp; auto-sync captions
+                    </p>
+                  </div>
+                  <div class="clip-audio-head-actions">
+                    <button id="importClipAudioBtn" type="button" class="btn btn-secondary btn-xs">
+                      Import Audio
+                    </button>
+                    <button
+                      id="removeClipAudioBtn"
+                      type="button"
+                      class="btn btn-ghost btn-xs btn-danger-ghost hidden"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  <input
+                    id="clipAudioFileInput"
+                    type="file"
+                    accept=".mp3,.wav,.m4a,.aac,.ogg,.flac"
+                    class="hidden"
+                  />
+                </div>
+
+                <div id="clipAudioControls" class="music-panel hidden">
+                  <div id="clipAudioStatusRow" class="clip-audio-status">
+                    <span id="clipAudioFilename" class="clip-audio-filename truncate">audio.mp3</span>
+                    <span id="clipAudioDuration" class="mono clip-audio-duration">0.0s</span>
+                  </div>
+                  <div class="music-row">
+                    <span class="music-row-label">Mix Mode</span>
+                    <div
+                      id="customAudioModeGroup"
+                      class="segmented-control segmented-xs"
+                      role="radiogroup"
+                      aria-label="Imported Audio Mode"
+                    >
+                      <button
+                        type="button"
+                        data-custom-audio-mode="replace"
+                        class="seg-btn is-active"
+                        role="radio"
+                        aria-checked="true"
+                      >
+                        Replace
+                      </button>
+                      <button
+                        type="button"
+                        data-custom-audio-mode="mix"
+                        class="seg-btn"
+                        role="radio"
+                        aria-checked="false"
+                      >
+                        Mix
+                      </button>
+                    </div>
+                  </div>
+                  <div class="music-row">
+                    <label for="customAudioVolume" class="music-row-label">Track Gain</label>
+                    <div class="music-volume-control">
+                      <input
+                        id="customAudioVolume"
+                        type="range"
+                        min="0"
+                        max="200"
+                        step="5"
+                        value="100"
+                        class="studio-range"
+                        aria-label="Imported audio volume"
+                      />
+                      <span id="customAudioVolumeReadout" class="mono music-volume-readout">100%</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div id="brollCuesSection" class="editor-section hidden">
                 <div class="section-head">
                   <h3 class="section-title">B-Roll Cues</h3>
@@ -585,12 +809,17 @@
             <!-- Tab 3: Publish & SEO -->
             <div id="tabPanelPublish" role="tabpanel" aria-labelledby="tabBtnPublish" class="tab-panel hidden">
               <div class="editor-section">
-                <div class="section-head">
+                <div class="section-head section-head-wrap">
                   <div>
                     <h3 class="section-title">Shorts Metadata &amp; SEO</h3>
                     <p class="section-sub">Auto-persists to clip and populates YouTube upload</p>
                   </div>
+                  <button id="generateHooksBtn" type="button" class="btn btn-secondary btn-xs">
+                    Generate 3 A/B Hooks
+                  </button>
                 </div>
+
+                <div id="hookVariantsGrid" class="hook-variants-grid hidden" role="list" aria-label="A/B Hook Variants"></div>
 
                 <div class="form-stack">
                   <div class="field-group">
@@ -796,6 +1025,11 @@
                   playsinline
                   preload="metadata"
                 ></video>
+                <audio
+                  id="livePreviewAudio"
+                  class="hidden"
+                  preload="metadata"
+                ></audio>
 
                 <!-- Live Preview Backdrop -->
                 <div id="liveStageBackdrop" class="live-backdrop">

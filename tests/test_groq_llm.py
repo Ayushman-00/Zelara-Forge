@@ -159,6 +159,11 @@ class TestBaseHelpersAndStrictSchema:
         assert cue_obj_variant["additionalProperties"] is False
         assert set(cue_obj_variant["required"]) == {"start_sec", "query"}
 
+        # Numeric range bounds must be stripped so Groq strict-mode never throws 400 on overshoot.
+        for forbidden_range_key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+            assert forbidden_range_key not in clip_props["hook"]
+            assert forbidden_range_key not in cue_obj_variant["properties"]["start_sec"]
+
     def test_build_strict_json_schema_rejects_recursive_and_non_models(self) -> None:
         class _Node(BaseModel):
             name: str

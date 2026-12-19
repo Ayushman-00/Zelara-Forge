@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from src.config import load_settings
+from src.config import AppSettings, HighlightConfig, load_settings
 from src.contracts import (
     ClipCandidate,
     HeatmapPeak,
@@ -22,6 +23,8 @@ from src.curator import (
     LLMClipArc,
     LLMHighlightBatch,
     chunk_transcript,
+    compute_chunk_clip_quotas,
+    compute_target_clip_count,
     curate_highlights,
     format_chunk_prompt,
 )
@@ -534,4 +537,518 @@ def test_curate_highlights_end_to_end_with_groq_provider(monkeypatch: pytest.Mon
     assert recorded_kwargs[0]["reasoning_effort"] == "low"
     assert "tools" not in recorded_kwargs[0]
     assert recorded_kwargs[0]["response_format"]["json_schema"]["strict"] is True
+
+
+def test_compute_target_clip_count_scaling_and_overrides() -> None:
+    # <= 5 min -> (2, 1)
+    assert compute_target_clip_count(0.0) == (2, 1)
+    assert compute_target_clip_count(300.0) == (2, 1)
+
+    # 5-15 min (e.g. 10m = 600s) -> 3..5, preselect 2
+    max_10m, pre_10m = compute_target_clip_count(600.0)
+    assert 3 <= max_10m <= 5
+    assert pre_10m == 2
+    assert compute_target_clip_count(900.0) == (5, 2)
+
+    # 15-30 min (e.g. 25m = 1500s) -> 6..12, preselect 3
+    max_25m, pre_25m = compute_target_clip_count(1500.0)
+    assert 6 <= max_25m <= 12
+    assert pre_25m == 3
+    assert compute_target_clip_count(1800.0) == (12, 3)
+
+    # 30-60 min (60m = 3600s) -> 12..22, preselect 5
+    max_60m, pre_60m = compute_target_clip_count(3600.0)
+    assert 12 <= max_60m <= 22
+    assert max_60m == 22
+    assert pre_60m == 5
+
+    # > 60 min (120m = 7200s, 180m = 10800s) -> 22..35 capped at 35, preselect 6
+    max_120m, pre_120m = compute_target_clip_count(7200.0)
+    assert 22 <= max_120m <= 35
+    assert max_120m == 35
+    assert pre_120m == 6
+    assert compute_target_clip_count(10_800.0) == (35, 6)
+
+    # Explicit overrides clamp preselect to min(default_preselect, override) >= 1
+    assert compute_target_clip_count(3600.0, override=12) == (12, 5)
+    assert compute_target_clip_count(3600.0, override=3) == (3, 3)
+    assert compute_target_clip_count(3600.0, override=1) == (1, 1)
+
+    for bad_override in (0, -4, True):
+        with pytest.raises(ValueError):
+            compute_target_clip_count(600.0, override=bad_override)  # type: ignore[arg-type]
+
+    for bad_dur in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            compute_target_clip_count(bad_dur)  # type: ignore[arg-type]
+
+
+def test_curate_highlights_60min_podcast_surfaces_15_to_22_non_overlapping_arcs() -> None:
+    import re
+
+    # 60 minutes = 3600s (7,200 words spaced 0.5s apart)
+    words = _make_words(7200, step_sec=0.5, word_dur=0.45)
+    transcript = Transcript(source_id="pod-60m", duration_sec=3600.0, words=words)
+
+    def _responder(_call_idx: int, call: RecordedCall) -> LLMHighlightBatch:
+        quota_match = re.search(r"Return up to top (\d+) distinct", call.system_prompt)
+        assert quota_match is not None
+        quota = int(quota_match.group(1))
+        assert estimate_messages_tokens(
+            [
+                {"role": "system", "content": call.system_prompt},
+                {"role": "user", "content": call.user_prompt},
+            ]
+        ) <= 2800
+
+        first_line = call.user_prompt.splitlines()[0]
+        words_part = first_line.split("Words:")[1].split("|")[0].strip()
+        c_start, c_end = (int(v) for v in words_part.split("-"))
+
+        arcs: list[LLMClipArc] = []
+        # Emit up to `quota` non-overlapping ~30s (60-word) arcs inside this chunk.
+        cursor = c_start + 5
+        for idx in range(quota):
+            arc_end = cursor + 60
+            if arc_end > c_end - 5:
+                break
+            score = 97 - ((_call_idx * 3 + idx) % 25)
+            arcs.append(
+                _make_arc(
+                    cursor,
+                    arc_end,
+                    virality_score=score,
+                    title=f"Podcast Story {cursor}-{arc_end}",
+                )
+            )
+            cursor = arc_end + 20
+        return LLMHighlightBatch(clips=arcs)
+
+    provider = FakeLLMProvider(_responder)
+    clips = curate_highlights(transcript, provider=provider)
+
+    assert len(provider.calls) >= 5
+    assert 15 <= len(clips) <= 22
+    assert len(clips) == 22
+    assert [c.clip_id for c in clips] == [f"clip-{i:02d}" for i in range(1, 23)]
+    for i in range(len(clips)):
+        for j in range(i + 1, len(clips)):
+            inter = max(0.0, min(clips[i].end, clips[j].end) - max(clips[i].start, clips[j].start))
+            min_dur = min(clips[i].duration, clips[j].duration)
+            assert inter / min_dur < 0.40
+
+    # Explicit max_clips override caps output cleanly
+    provider_override = FakeLLMProvider(_responder)
+    capped = curate_highlights(transcript, provider=provider_override, max_clips=7)
+    assert len(capped) == 7
+
+    with pytest.raises(ValueError):
+        curate_highlights(transcript, provider=provider_override, max_clips=0)
+
+
+def test_curate_highlights_trimmed_transcript_scales_by_analyzed_span() -> None:
+    # 5-minute trimmed window [3600.0, 3900.0] from a 2-hour (7200s) source
+    words = [
+        WordToken(
+            word=f"w{i}",
+            start=round(3600.0 + i * 0.5, 3),
+            end=round(3600.0 + i * 0.5 + 0.45, 3),
+        )
+        for i in range(600)
+    ]
+    transcript = Transcript(source_id="trimmed-2h", duration_sec=3900.0, words=words)
+
+    provider = FakeLLMProvider(
+        [
+            LLMHighlightBatch(
+                clips=[
+                    _make_arc(10, 70, virality_score=91, title="Arc 1"),
+                    _make_arc(100, 160, virality_score=88, title="Arc 2"),
+                    _make_arc(200, 260, virality_score=84, title="Arc 3"),
+                    _make_arc(300, 360, virality_score=80, title="Arc 4"),
+                ]
+            )
+        ]
+    )
+    auto_settings = AppSettings(
+        _env_file=None,
+        groq_api_key="test",
+        highlight=HighlightConfig(max_candidates="auto"),
+    )
+    clips = curate_highlights(
+        transcript,
+        settings=auto_settings,
+        provider=provider,
+        analyzed_duration_sec=300.0,
+    )
+    # 300s analyzed span -> <= 5 min -> max 2 clips, timestamps preserved at >= 3600.0
+    assert len(clips) == 2
+    assert all(c.start >= 3600.0 and c.end <= 3900.0 for c in clips)
+
+    # Also test compute_chunk_clip_quotas directly for single and multi-chunk cases
+    single_chunk = chunk_transcript(Transcript(duration_sec=300.0, words=_make_words(600)))
+    assert compute_chunk_clip_quotas(single_chunk, 2) == [2]
+    assert compute_chunk_clip_quotas([], 5) == []
+
+
+def test_curate_highlights_strips_numeric_schema_bounds_and_clamps_subscore_overshoot() -> None:
+    """Groq strict schema must omit maximum/minimum and clamp sub-scores > 25 safely."""
+    import json
+    from types import SimpleNamespace
+
+    from src.llm.groq_provider import GroqProvider, TokenBucket
+
+    schema = build_strict_json_schema(LLMHighlightBatch)
+    clip_props = schema["properties"]["clips"]["items"]["properties"]
+    for score_field in ("virality_score", "hook", "flow", "emotion", "shareability"):
+        assert "minimum" not in clip_props[score_field]
+        assert "maximum" not in clip_props[score_field]
+    assert "minimum" not in clip_props["start_word_idx"]
+    assert "minimum" not in clip_props["end_word_idx"]
+
+    # Reproduce the real-world Groq overshoot payload (shareability=27, virality_score=100).
+    overshoot_payload = json.dumps(
+        {
+            "clips": [
+                {
+                    "start_word_idx": 0,
+                    "end_word_idx": 49,
+                    "virality_score": 100,
+                    "hook": 23,
+                    "flow": 20,
+                    "emotion": 18,
+                    "shareability": 27,
+                    "rationale": "Visual hook followed by surprising twist.",
+                    "hook_banner": "Two Cells, One Deadly Secret",
+                    "emphasis_words": ["cells", "mirror"],
+                    "broll_cues": [
+                        {"start_word_idx": 0, "end_word_idx": 7, "query": "cells split"}
+                    ],
+                    "title": "The Scariest Cell You Have Never Seen",
+                    "description": "Why mirror molecules matter.",
+                    "hashtags": ["#MirrorLife", "#Science"],
+                }
+            ]
+        }
+    )
+
+    class _FakeCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            clip_schema = kwargs["response_format"]["json_schema"]["schema"]["properties"]["clips"][
+                "items"
+            ]["properties"]
+            assert "maximum" not in clip_schema["shareability"]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=overshoot_payload))],
+                usage=SimpleNamespace(total_tokens=700),
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    provider = GroqProvider(
+        api_key="gsk-test-key",
+        client=fake_client,
+        rate_limiter=TokenBucket(time_fn=lambda: 0.0, sleep_fn=lambda _: None),
+    )
+
+    words = _make_words(60, step_sec=0.5, word_dur=0.45)
+    transcript = Transcript(source_id="overshoot", duration_sec=30.0, words=words)
+    clips = curate_highlights(transcript, provider=provider)
+
+    assert len(clips) == 1
+    assert clips[0].virality_score == 99.0
+    assert clips[0].breakdown is not None
+    assert clips[0].breakdown.shareability == 25
+    assert clips[0].breakdown.hook == 23
+
+
+def test_pipeline_analyze_voiceless_multimodal_modes_and_imported_audio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import patch
+
+    from src.config import PathsConfig
+    from src.pipeline import analyze
+
+    local_video = tmp_path / "silent_screen.mp4"
+    local_video.write_bytes(b"video-only-bytes")
+    silent_mp3 = tmp_path / "silent_16k.mp3"
+    silent_mp3.write_bytes(b"mp3-silent-bytes")
+    imported_wav = tmp_path / "voiceover.wav"
+    imported_wav.write_bytes(b"wav-bytes")
+
+    settings = AppSettings(
+        _env_file=None,
+        groq_api_key="test-groq",
+        gemini_api_key="test-gemini",
+        paths=PathsConfig(downloads=tmp_path / "dl", final=tmp_path / "final"),
+    )
+
+    ingest_voiceless = SimpleNamespace(
+        source_id="silent_screen",
+        source_url="",
+        source_path=str(local_video),
+        audio_path=silent_mp3,
+        title="Silent Demo",
+        duration_sec=45.0,
+        analysis_start_sec=0.0,
+        analysis_end_sec=None,
+        analyzed_duration_sec=45.0,
+        heatmap_peaks=[],
+        vocal_peaks=[],
+        has_audio=False,
+    )
+    empty_transcript = Transcript(source_id="silent_screen", duration_sec=45.0, words=[])
+
+    vision_calls: list[dict[str, Any]] = []
+    fake_vision_clip = ClipCandidate(
+        clip_id="clip-01",
+        start=5.0,
+        end=30.0,
+        hook_banner="WATCH THIS DEMO",
+        title="Silent Product Reveal",
+        virality_score=87.0,
+        curation_mode="multimodal_vision",
+    )
+
+    def fake_curate_visual_shorts(
+        media_path: Path,
+        duration_sec: float,
+        *,
+        analyze_start_sec: float = 0.0,
+        analyze_end_sec: float | None = None,
+        custom_prompt: str | None = None,
+        max_clips: int | None = None,
+        imported_transcript: Transcript | None = None,
+        settings: AppSettings | None = None,
+        multimodal_client: Any | None = None,
+    ) -> tuple[list[ClipCandidate], str]:
+        vision_calls.append(
+            {
+                "media_path": media_path,
+                "duration_sec": duration_sec,
+                "analyze_start_sec": analyze_start_sec,
+                "analyze_end_sec": analyze_end_sec,
+                "custom_prompt": custom_prompt,
+                "max_clips": max_clips,
+                "imported_transcript": imported_transcript,
+                "settings": settings,
+                "multimodal_client": multimodal_client,
+            }
+        )
+        return [fake_vision_clip], "multimodal_vision"
+
+    fake_mm_module = ModuleType("src.multimodal_vision")
+    fake_mm_module.curate_visual_shorts = fake_curate_visual_shorts  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "src.multimodal_vision", fake_mm_module)
+
+    imported_words = [
+        WordToken(word="Look", start=0.4, end=0.8),
+        WordToken(word="at", start=0.9, end=1.1),
+        WordToken(word="this", start=1.2, end=1.6),
+        WordToken(word="feature", start=1.7, end=2.3),
+        WordToken(word="live", start=2.4, end=2.9),
+    ]
+    imported_tr = Transcript(source_id="voiceover", duration_sec=20.0, words=imported_words)
+    mock_mm_client = object()
+
+    # 1. Voiceless auto mode + imported_audio_path -> calls curate_visual_shorts + aligns words
+    with (
+        patch("src.pipeline.fetch_audio_and_signals", return_value=ingest_voiceless),
+        patch("src.pipeline.transcribe_audio", return_value=empty_transcript) as m_transcribe,
+        patch(
+            "src.pipeline.transcribe_imported_audio",
+            return_value=(imported_tr, 20.0),
+        ) as m_imp,
+        patch("src.pipeline.fetch_visual_analysis_proxy", return_value=local_video) as m_proxy,
+        patch("src.pipeline.curate_highlights") as m_curate_speech,
+    ):
+        res = analyze(
+            str(local_video),
+            custom_prompt="product demo",
+            settings=settings,
+            job_id="job-voiceless",
+            work_dir=tmp_path / "w1",
+            max_clips=3,
+            imported_audio_path=imported_wav,
+            custom_audio_mode="mix",
+            custom_audio_volume=1.2,
+            multimodal_client=mock_mm_client,
+        )
+
+    assert m_transcribe.call_args.kwargs["has_audio"] is False
+    assert m_imp.call_count == 1
+    assert m_proxy.call_count == 1
+    m_curate_speech.assert_not_called()
+    assert len(vision_calls) == 1
+    assert vision_calls[0]["media_path"] == local_video
+    assert vision_calls[0]["duration_sec"] == 45.0
+    assert vision_calls[0]["max_clips"] == 3
+    assert vision_calls[0]["imported_transcript"] == imported_tr
+    assert vision_calls[0]["multimodal_client"] is mock_mm_client
+
+    assert res.has_voice is False
+    assert res.curation_mode == "multimodal_vision"
+    assert res.imported_audio_path == str(imported_wav.resolve())
+    assert res.imported_audio_duration_sec == 20.0
+    assert len(res.candidates) == 1
+    cand = res.candidates[0]
+    assert cand.curation_mode == "multimodal_vision"
+    assert cand.custom_audio_path == str(imported_wav.resolve())
+    assert cand.custom_audio_name == "voiceover.wav"
+    assert cand.custom_audio_mode == "mix"
+    assert cand.custom_audio_volume == 1.2
+    assert cand.custom_audio_words == imported_words
+    assert cand.words[0].start == pytest.approx(5.4)
+    assert cand.words[-1].end == pytest.approx(7.9)
+
+    # 2. Voiceless + multimodal_mode="off" -> skips proxy & vision, returns empty candidates cleanly
+    vision_calls.clear()
+    with (
+        patch("src.pipeline.fetch_audio_and_signals", return_value=ingest_voiceless),
+        patch("src.pipeline.transcribe_audio", return_value=empty_transcript),
+        patch("src.pipeline.fetch_visual_analysis_proxy") as m_proxy_off,
+    ):
+        res_off = analyze(
+            str(local_video),
+            settings=settings,
+            job_id="job-off",
+            work_dir=tmp_path / "w2",
+            multimodal_mode="off",
+        )
+    m_proxy_off.assert_not_called()
+    assert vision_calls == []
+    assert res_off.has_voice is False
+    assert res_off.candidates == []
+
+    # 3. Voiced video + multimodal_mode="always" -> routes to curate_visual_shorts instead of speech
+    ingest_voiced = SimpleNamespace(
+        source_id="voiced",
+        source_url="https://youtube.com/watch?v=voiced1",
+        source_path="",
+        audio_path=silent_mp3,
+        title="Voiced Clip",
+        duration_sec=60.0,
+        analysis_start_sec=10.0,
+        analysis_end_sec=40.0,
+        analyzed_duration_sec=30.0,
+        heatmap_peaks=[],
+        vocal_peaks=[],
+        has_audio=True,
+    )
+    voiced_words = [WordToken(word=f"w{i}", start=10.0 + i, end=10.5 + i) for i in range(6)]
+    voiced_tr = Transcript(source_id="voiced", duration_sec=40.0, words=voiced_words)
+    proxy_360 = tmp_path / "proxy360.mp4"
+    proxy_360.write_bytes(b"360p")
+
+    with (
+        patch("src.pipeline.fetch_audio_and_signals", return_value=ingest_voiced),
+        patch("src.pipeline.transcribe_audio", return_value=voiced_tr),
+        patch("src.pipeline.fetch_visual_analysis_proxy", return_value=proxy_360) as m_proxy_always,
+        patch("src.pipeline.curate_highlights") as m_curate_never,
+    ):
+        res_always = analyze(
+            "https://youtube.com/watch?v=voiced1",
+            settings=settings,
+            job_id="job-always",
+            work_dir=tmp_path / "w3",
+            analyze_start_sec=10.0,
+            analyze_end_sec=40.0,
+            multimodal_mode="always",
+        )
+    m_curate_never.assert_not_called()
+    assert m_proxy_always.call_args.kwargs["start_sec"] == 10.0
+    assert m_proxy_always.call_args.kwargs["end_sec"] == 40.0
+    assert len(vision_calls) == 1
+    assert vision_calls[0]["analyze_start_sec"] == 10.0
+    assert vision_calls[0]["analyze_end_sec"] == 40.0
+    assert res_always.has_voice is True
+    assert res_always.curation_mode == "multimodal_vision"
+
+    # 4. Short video (< 6s) with 2 spoken words counts as has_voice=True in auto mode
+    ingest_short = SimpleNamespace(
+        source_id="short",
+        source_url="",
+        source_path=str(local_video),
+        audio_path=silent_mp3,
+        title="Short",
+        duration_sec=4.0,
+        analysis_start_sec=0.0,
+        analysis_end_sec=None,
+        analyzed_duration_sec=4.0,
+        heatmap_peaks=[],
+        vocal_peaks=[],
+        has_audio=True,
+    )
+    short_tr = Transcript(
+        source_id="short",
+        duration_sec=4.0,
+        words=[
+            WordToken(word="Hi", start=0.2, end=0.5),
+            WordToken(word="there", start=0.6, end=1.0),
+        ],
+    )
+    with (
+        patch("src.pipeline.fetch_audio_and_signals", return_value=ingest_short),
+        patch("src.pipeline.transcribe_audio", return_value=short_tr),
+        patch("src.pipeline.curate_highlights", return_value=[]) as m_curate_short,
+        patch("src.pipeline.fetch_visual_analysis_proxy") as m_proxy_short,
+    ):
+        res_short = analyze(
+            str(local_video),
+            settings=settings,
+            job_id="job-short",
+            work_dir=tmp_path / "w4",
+            llm_provider=FakeLLMProvider([]),
+        )
+    m_proxy_short.assert_not_called()
+    m_curate_short.assert_called_once()
+    assert res_short.has_voice is True
+    assert res_short.curation_mode == "speech"
+
+    # 5. Long video (>= 6s) with < min_speech_words (3 < 4) routes to multimodal vision
+    vision_calls.clear()
+    sparse_tr = Transcript(
+        source_id="silent_screen",
+        duration_sec=45.0,
+        words=[
+            WordToken(word="um", start=10.0, end=10.3),
+            WordToken(word="thanks", start=22.0, end=22.4),
+            WordToken(word="music", start=35.0, end=35.4),
+        ],
+    )
+    ingest_sparse = SimpleNamespace(
+        source_id="silent_screen",
+        source_url="",
+        source_path=str(local_video),
+        audio_path=silent_mp3,
+        title="Sparse Hallucination Demo",
+        duration_sec=45.0,
+        analysis_start_sec=0.0,
+        analysis_end_sec=None,
+        analyzed_duration_sec=45.0,
+        heatmap_peaks=[],
+        vocal_peaks=[],
+        has_audio=True,
+    )
+    with (
+        patch("src.pipeline.fetch_audio_and_signals", return_value=ingest_sparse),
+        patch("src.pipeline.transcribe_audio", return_value=sparse_tr),
+        patch("src.pipeline.fetch_visual_analysis_proxy", return_value=local_video),
+        patch("src.pipeline.curate_highlights") as m_curate_sparse,
+    ):
+        res_sparse = analyze(
+            str(local_video),
+            settings=settings,
+            job_id="job-sparse",
+            work_dir=tmp_path / "w5",
+            multimodal_client=mock_mm_client,
+        )
+    m_curate_sparse.assert_not_called()
+    assert len(vision_calls) == 1
+    assert res_sparse.has_voice is False
+    assert res_sparse.curation_mode == "multimodal_vision"
+
 

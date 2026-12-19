@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.ass_builder import (
     FontConfig,
     resolve_aspect_dimensions,
+    resolve_ass_layout,
     resolve_font_config,
     write_ass_file,
 )
@@ -35,6 +36,8 @@ from src.contracts import (
     AspectRatio,
     BrandKit,
     BRollCue,
+    CustomAudioMode,
+    ExportQuality,
     KeepInterval,
     LayoutPlan,
     RenderRequest,
@@ -49,13 +52,14 @@ from src.ffmpeg_utils import (
     resolve_ffprobe_binary,
 )
 from src.hw_encoder import EncoderSelection, probe_h264_encoder
-from src.jumpcut import detect_keep_intervals
+from src.jumpcut import detect_keep_intervals, is_filler_word
 from src.reframer import (
     build_crop_filter_chain,
     build_layout_filter_complex,
     compute_retention_split_dimensions,
     write_sendcmd_script,
 )
+from src.sfx_synth import ensure_sfx_pack
 from src.timeline import TimelineMapper
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,12 @@ _DEFAULT_PUNCH_HOLD_SEC = 0.85
 _DEFAULT_PUNCH_COOLDOWN_SEC = 2.0
 _DEFAULT_PERIODIC_PUNCH_INTERVAL_SEC = 7.0
 _DEFAULT_PERIODIC_PUNCH_HOLD_SEC = 1.0
+_HOOK_SFX_START_SEC = 0.05
+_SEAMLESS_LOOP_TAIL_SEC = 0.06
+_SEAMLESS_LOOP_FADE_SEC = 0.025
+_PROGRESS_BAR_COLOR = "0xf59e0b"
+_PROGRESS_BAR_ALPHA = 0.92
+_VALID_EXPORT_QUALITIES: frozenset[str] = frozenset({"1080p30", "1080p60", "4k30"})
 
 PROFANITY_WORDS: frozenset[str] = frozenset(
     {
@@ -157,8 +167,14 @@ class FiltergraphBuildResult(_FrozenRenderModel):
     retention_background_path: str | None = None
     punch_zoom_intervals: list[tuple[float, float]] = Field(default_factory=list)
     profanity_bleep_intervals: list[tuple[float, float]] = Field(default_factory=list)
+    sfx_events: list[tuple[str, float]] = Field(default_factory=list)
+    color_polish_enabled: bool = False
+    progress_bar_enabled: bool = False
+    seamless_loop_enabled: bool = False
+    export_quality: ExportQuality = "1080p30"
     intro_path: str | None = None
     outro_path: str | None = None
+    custom_audio_path: str | None = None
 
 
 def _sanitize_filename_part(raw: str, default: str = "clip") -> str:
@@ -420,6 +436,19 @@ def resolve_brand_clip_path(
     return None
 
 
+def resolve_custom_audio_path(custom_audio_path: Path | str | None) -> Path | None:
+    """Validate and resolve an optional attached custom audio track path on disk."""
+    if custom_audio_path is None:
+        return None
+    raw = str(custom_audio_path).strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if not candidate.is_file():
+        raise FileNotFoundError(f"Custom audio file not found: {candidate}")
+    return candidate.resolve()
+
+
 def _strip_word_token(word: str) -> str:
     return word.strip(_STRIP_PUNCT_CHARS).casefold()
 
@@ -526,11 +555,56 @@ def escape_ffmpeg_drawtext_text(text: str) -> str:
     return cleaned.replace("\\", "\\\\").replace(":", r"\:").replace("'", r"'\\\''")
 
 
+def tighten_keep_intervals_for_loop(
+    keep_intervals: Sequence[KeepInterval],
+    words: Sequence[WordToken],
+    *,
+    max_tail_sec: float = _SEAMLESS_LOOP_TAIL_SEC,
+    jump_cuts_enabled: bool = True,
+) -> list[KeepInterval]:
+    """Clamp trailing silence after the last spoken word to ``<= max_tail_sec``."""
+    intervals = list(keep_intervals)
+    if not intervals or not words:
+        return intervals
+
+    non_filler_ends: list[float] = []
+    any_word_ends: list[float] = []
+    for token in words:
+        for seg in intervals:
+            is_point = token.start == token.end and seg.start <= token.start <= seg.end
+            ov_s = max(token.start, seg.start)
+            ov_e = min(token.end, seg.end)
+            if is_point or ov_e > ov_s + _MIN_INTERVAL_SEC:
+                spoken_end = min(token.end, seg.end)
+                any_word_ends.append(spoken_end)
+                if not (jump_cuts_enabled and is_filler_word(token)):
+                    non_filler_ends.append(spoken_end)
+
+    candidate_ends = non_filler_ends if non_filler_ends else any_word_ends
+    if not candidate_ends:
+        return intervals
+
+    last_word_end = max(candidate_ends)
+    target_end = round(last_word_end + max(0.0, float(max_tail_sec)), 6)
+    if intervals[-1].end <= target_end + _MIN_INTERVAL_SEC:
+        return intervals
+
+    tightened: list[KeepInterval] = []
+    for seg in intervals:
+        if seg.start >= target_end - _MIN_INTERVAL_SEC:
+            continue
+        clamped_end = min(seg.end, target_end)
+        if clamped_end - seg.start > _MIN_INTERVAL_SEC:
+            tightened.append(KeepInterval(start=seg.start, end=round(clamped_end, 6)))
+    return tightened if tightened else intervals
+
+
 def resolve_keep_intervals(
     request: RenderRequest,
     *,
     source_duration: float | None = None,
     settings: AppSettings | None = None,
+    seamless_loop_enabled: bool | None = None,
 ) -> list[KeepInterval]:
     """Resolve non-empty source-clip ``KeepInterval`` spans for a ``RenderRequest``."""
     jump_cuts_enabled = (
@@ -538,13 +612,37 @@ def resolve_keep_intervals(
         if "jump_cuts_enabled" in request.model_fields_set or settings is None
         else settings.highlight.jump_cuts_enabled
     )
+    eff_seamless_loop = (
+        bool(seamless_loop_enabled)
+        if seamless_loop_enabled is not None
+        else _resolve_bool_from_request(request, "seamless_loop_enabled")
+    )
+    eff_custom_audio_path = _resolve_custom_audio_path_from_request(request)
+    source_words = request.words if request.words else request.clip.words
 
-    if request.keep_intervals:
+    if eff_custom_audio_path is not None:
+        # Lock video continuously to [clip.start, clip.end] so 0.0s-anchored attached audio
+        # and its .ass subtitles never drift from silence-based video chopping.
+        if request.clip.end > request.clip.start:
+            raw_intervals = [KeepInterval(start=request.clip.start, end=request.clip.end)]
+        elif source_duration is not None and source_duration > 0.0:
+            raw_intervals = [KeepInterval(start=0.0, end=source_duration)]
+        elif request.keep_intervals:
+            raw_intervals = [
+                KeepInterval(
+                    start=request.keep_intervals[0].start,
+                    end=request.keep_intervals[-1].end,
+                )
+            ]
+        else:
+            raise RenderError(
+                "Unable to determine keep_intervals: clip span is empty and source duration is 0."
+            )
+    elif request.keep_intervals:
         raw_intervals = list(request.keep_intervals)
     elif jump_cuts_enabled and request.clip.keep_intervals:
         raw_intervals = list(request.clip.keep_intervals)
     else:
-        source_words = request.words if request.words else request.clip.words
         clip_start = request.clip.start
         fallback_end = (
             source_duration if source_duration is not None and source_duration > 0.0 else None
@@ -582,6 +680,16 @@ def resolve_keep_intervals(
 
     mapper = TimelineMapper(raw_intervals)
     kept = list(mapper.kept_intervals)
+    if eff_seamless_loop and source_words and eff_custom_audio_path is None:
+        tightened = tighten_keep_intervals_for_loop(
+            kept,
+            source_words,
+            max_tail_sec=_SEAMLESS_LOOP_TAIL_SEC,
+            jump_cuts_enabled=jump_cuts_enabled,
+        )
+        mapper = TimelineMapper(tightened)
+        kept = list(mapper.kept_intervals)
+
     if not kept or mapper.output_duration <= 0.0:
         raise RenderError("Resolved keep_intervals produce zero output duration.")
     return kept
@@ -618,6 +726,159 @@ def _resolve_bool_from_request(request: RenderRequest, field_name: str) -> bool:
     if field_name in request.model_fields_set:
         return bool(getattr(request, field_name))
     return bool(getattr(request.clip, field_name))
+
+
+def _resolve_export_quality_from_request(request: RenderRequest) -> ExportQuality:
+    if "export_quality" in request.model_fields_set:
+        return request.export_quality
+    if (
+        "export_quality" in request.clip.model_fields_set
+        or request.clip.export_quality != "1080p30"
+    ):
+        return request.clip.export_quality
+    return request.export_quality
+
+
+def _resolve_custom_audio_path_from_request(request: RenderRequest) -> str | None:
+    if "custom_audio_path" in request.model_fields_set:
+        cleaned = (request.custom_audio_path or "").strip()
+        return cleaned or None
+    clip_path = (request.clip.custom_audio_path or "").strip()
+    return clip_path or None
+
+
+def _resolve_custom_audio_mode_from_request(request: RenderRequest) -> CustomAudioMode:
+    if "custom_audio_mode" in request.model_fields_set:
+        return request.custom_audio_mode
+    if (
+        "custom_audio_mode" in request.clip.model_fields_set
+        or request.clip.custom_audio_mode != "replace"
+    ):
+        return request.clip.custom_audio_mode
+    return request.custom_audio_mode
+
+
+def _resolve_custom_audio_volume_from_request(request: RenderRequest) -> float:
+    if "custom_audio_volume" in request.model_fields_set:
+        return float(request.custom_audio_volume)
+    if (
+        "custom_audio_volume" in request.clip.model_fields_set
+        or abs(float(request.clip.custom_audio_volume) - 1.0) > 1e-6
+    ):
+        return float(request.clip.custom_audio_volume)
+    return float(request.custom_audio_volume)
+
+
+def resolve_export_dimensions_and_fps(
+    export_quality: ExportQuality = "1080p30",
+    *,
+    aspect_ratio: AspectRatio = "9:16",
+    base_width: int | None = None,
+    base_height: int | None = None,
+    base_fps: int = 30,
+) -> tuple[int, int, int]:
+    """Resolve target ``(width, height, fps)`` for ``export_quality`` and ``aspect_ratio``."""
+    if export_quality not in _VALID_EXPORT_QUALITIES:
+        raise ValueError(
+            f"Unsupported export_quality {export_quality!r}; expected one of "
+            f"{sorted(_VALID_EXPORT_QUALITIES)}."
+        )
+    aspect_w, aspect_h = resolve_aspect_dimensions(aspect_ratio)
+    if export_quality == "4k30":
+        return aspect_w * 2, aspect_h * 2, 30
+
+    eff_w = ensure_even(base_width, minimum=2) if base_width is not None else aspect_w
+    eff_h = ensure_even(base_height, minimum=2) if base_height is not None else aspect_h
+    if export_quality == "1080p60":
+        return eff_w, eff_h, 60
+    return eff_w, eff_h, max(1, int(base_fps))
+
+
+def _scale_brand_kit_for_canvas(
+    kit: BrandKit,
+    *,
+    target_width: int,
+    target_height: int,
+    aspect_ratio: AspectRatio,
+) -> BrandKit:
+    """Proportionally scale ``BrandKit`` typography, margins, outline, and shadow for 4K."""
+    del target_height  # Width ratio cleanly captures 1080p->4K scale across all aspect ratios.
+    base_w, _ = resolve_aspect_dimensions(aspect_ratio)
+    scale = target_width / float(base_w)
+    if abs(scale - 1.0) < 1e-3:
+        return kit
+
+    _, _, base_cap_mv, base_hook_mv = resolve_ass_layout(aspect_ratio, brand_kit=kit)
+    scaled_cap_mv = max(0, int(round(base_cap_mv * scale)))
+    scaled_hook_mv = max(0, int(round(base_hook_mv * scale)))
+    # Bypass ass_builder's 1080p default-margin sentinels (420 / 220) when PlayResY != 1920.
+    if scaled_cap_mv == 420:
+        scaled_cap_mv = 421
+    if scaled_hook_mv == 220:
+        scaled_hook_mv = 221
+
+    return kit.model_copy(
+        update={
+            "font_size": max(1, int(round(kit.font_size * scale))),
+            "outline_width": max(0, int(round(kit.outline_width * scale))),
+            "shadow": max(0, int(round(kit.shadow * scale))),
+            "margin_l": max(0, int(round(kit.margin_l * scale))),
+            "margin_r": max(0, int(round(kit.margin_r * scale))),
+            "margin_v": scaled_cap_mv,
+            "hook_font_size": max(1, int(round(kit.hook_font_size * scale))),
+            "hook_margin_v": scaled_hook_mv,
+        }
+    )
+
+
+def compute_micro_sfx_events(
+    *,
+    output_duration: float,
+    mapper: TimelineMapper,
+    hook_banner_enabled: bool = False,
+    hook_banner_text: str = "",
+    broll_cues: Sequence[BRollCue] = (),
+    punch_zoom_intervals: Sequence[tuple[float, float]] = (),
+) -> list[tuple[str, float]]:
+    """Compute post-jump-cut ``(sfx_name, trigger_sec)`` cues for Hook, B-roll, and zooms."""
+    events: list[tuple[str, float]] = []
+    if (
+        hook_banner_enabled
+        and (hook_banner_text or "").strip()
+        and output_duration > _HOOK_SFX_START_SEC + _MIN_INTERVAL_SEC
+    ):
+        events.append(("pop", _HOOK_SFX_START_SEC))
+
+    for cue in broll_cues:
+        raw_path = (cue.asset_path or "").strip()
+        if not raw_path:
+            continue
+        asset_path = Path(raw_path)
+        if not asset_path.is_file() or asset_path.stat().st_size <= 0:
+            continue
+        mapped = mapper.map_interval(cue.start, cue.end)
+        if mapped is None or mapped[1] - mapped[0] <= _MIN_INTERVAL_SEC:
+            continue
+        mapped_start = mapper.map_time(cue.start)
+        trigger_t = mapped_start if mapped_start is not None else mapped[0]
+        if 0.0 <= trigger_t < output_duration - _MIN_INTERVAL_SEC:
+            events.append(("whoosh", round(float(trigger_t), 6)))
+
+    for pz_start, _pz_end in punch_zoom_intervals:
+        trigger_t = float(pz_start)
+        if 0.0 <= trigger_t < output_duration - _MIN_INTERVAL_SEC:
+            events.append(("tick_zoom", round(trigger_t, 6)))
+
+    seen: set[tuple[str, int]] = set()
+    deduped: list[tuple[str, float]] = []
+    for name, ts in sorted(events, key=lambda item: (item[1], item[0])):
+        delay_ms = max(0, int(round(ts * 1000.0)))
+        key = (name, delay_ms)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((name, ts))
+    return deduped
 
 
 def _resolve_frame_aspect(target_width: int, target_height: int) -> AspectRatio:
@@ -927,22 +1188,35 @@ def _build_watermark_filters(
     brand_kit: BrandKit,
     watermark_file: Path | None,
     font_config: FontConfig | None,
+    scale: float = 1.0,
     output_label: str = "vout",
 ) -> tuple[list[str], list[str], int]:
     """Build optional top-right image or drawtext watermark filter steps."""
     filters: list[str] = []
     extra_args: list[str] = []
     opacity = max(0.0, min(1.0, float(brand_kit.watermark_opacity)))
+    eff_scale = max(0.5, float(scale))
+    pad = max(16, int(round(40.0 * eff_scale)))
 
     if watermark_file is not None:
         wm_idx = next_input_idx
         next_input_idx += 1
         extra_args.extend(["-i", str(watermark_file)])
-        if opacity < _OPAQUE_ALPHA_THRESHOLD:
-            filters.append(f"[{wm_idx}:v]format=rgba,colorchannelmixer=aa={opacity:.3f}[vwm]")
-            filters.append(f"[{curr_v}][vwm]overlay=W-w-40:40[{output_label}]")
+        scale_chain = (
+            f"scale=trunc(iw*{eff_scale:.3f}/2)*2:trunc(ih*{eff_scale:.3f}/2)*2:flags=lanczos,"
+            if abs(eff_scale - 1.0) >= 1e-3
+            else ""
+        )
+        if opacity < _OPAQUE_ALPHA_THRESHOLD or scale_chain:
+            alpha_part = (
+                f",colorchannelmixer=aa={opacity:.3f}"
+                if opacity < _OPAQUE_ALPHA_THRESHOLD
+                else ""
+            )
+            filters.append(f"[{wm_idx}:v]{scale_chain}format=rgba{alpha_part}[vwm]")
+            filters.append(f"[{curr_v}][vwm]overlay=W-w-{pad}:{pad}[{output_label}]")
         else:
-            filters.append(f"[{curr_v}][{wm_idx}:v]overlay=W-w-40:40[{output_label}]")
+            filters.append(f"[{curr_v}][{wm_idx}:v]overlay=W-w-{pad}:{pad}[{output_label}]")
         return filters, extra_args, next_input_idx
 
     raw_text = (brand_kit.watermark_text or "").strip()
@@ -958,9 +1232,11 @@ def _build_watermark_filters(
         elif font_config is not None and font_config.resolved_font:
             font_opt = f"font='{escape_ffmpeg_drawtext_text(font_config.resolved_font)}':"
 
+        wm_fontsize = max(12, int(round(36.0 * eff_scale)))
         filters.append(
             f"[{curr_v}]drawtext={font_opt}text='{escaped_text}':expansion=none:"
-            f"fontsize=36:fontcolor=white@{opacity:.3f}:x=w-tw-40:y=40[{output_label}]"
+            f"fontsize={wm_fontsize}:fontcolor=white@{opacity:.3f}:"
+            f"x=w-tw-{pad}:y={pad}[{output_label}]"
         )
     return filters, extra_args, next_input_idx
 
@@ -975,13 +1251,49 @@ def _build_audio_filters(
     duck_threshold: float,
     duck_ratio: float,
     profanity_intervals: Sequence[tuple[float, float]] = (),
+    sfx_inputs: Sequence[tuple[str, Path, float]] = (),
+    seamless_loop_enabled: bool = False,
+    custom_audio_file: Path | None = None,
+    custom_audio_mode: CustomAudioMode = "replace",
+    custom_audio_volume: float = 1.0,
     output_label: str = "aout",
 ) -> tuple[list[str], list[str], int]:
-    """Build broadcast voice mastering, optional profanity bleeping, and music ducking."""
+    """Build voice mastering, custom audio attach/mix, bleep, music ducking, SFX, and fade."""
     filters: list[str] = []
     extra_args: list[str] = []
     bleep_expr = "+".join(f"between(t,{s:.6f},{e:.6f})" for s, e in profanity_intervals)
 
+    has_post_audio = bool(sfx_inputs) or bool(seamless_loop_enabled)
+    base_label = f"{output_label}_base" if has_post_audio else output_label
+
+    has_voice = False
+    if custom_audio_file is not None:
+        ca_idx = next_input_idx
+        next_input_idx += 1
+        extra_args.extend(["-i", str(custom_audio_file)])
+        filters.append(
+            f"[{ca_idx}:a]atrim=start=0:end={output_duration:.6f},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"apad=whole_dur={output_duration:.6f},atrim=0:{output_duration:.6f},"
+            f"highpass=f=80,afftdn=nf=-25,"
+            f"acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11,volume={float(custom_audio_volume):.3f}[acustom]"
+        )
+        if custom_audio_mode == "mix" and has_audio:
+            filters.append(
+                "[acut]aformat=sample_rates=48000:channel_layouts=stereo,"
+                "highpass=f=80,afftdn=nf=-25,"
+                "acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
+                "loudnorm=I=-14:TP=-1.5:LRA=11,volume=0.35[acut_mix]"
+            )
+            filters.append(
+                "[acut_mix][acustom]amix=inputs=2:duration=first:normalize=0[avoice]"
+            )
+        else:
+            filters.append("[acustom]anull[avoice]")
+        has_voice = True
+
+    music_chain = ""
     if music_file is not None:
         music_idx = next_input_idx
         next_input_idx += 1
@@ -991,56 +1303,55 @@ def _build_audio_filters(
             f"asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,"
             f"volume={music_volume:.3f}"
         )
-        if not has_audio:
-            filters.append(f"{music_chain}[{output_label}]")
-            return filters, extra_args, next_input_idx
 
+    if custom_audio_file is None and has_audio:
         filters.append(
             "[acut]aformat=sample_rates=48000:channel_layouts=stereo,"
             "highpass=f=80,afftdn=nf=-25,"
             "acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
             "loudnorm=I=-14:TP=-1.5:LRA=11[avoice]"
         )
+        has_voice = True
+
+    if music_file is not None:
+        if not has_voice:
+            filters.append(f"{music_chain}[{base_label}]")
+        else:
+            if bleep_expr:
+                filters.append(
+                    "[avoice]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
+                    "asetnsamples=n=1024:p=0,asplit=2[av_sc][av_pre]"
+                )
+                filters.append(f"[av_pre]volume=0:enable='{bleep_expr}':eval=frame[av_muted]")
+                filters.append(
+                    f"sine=frequency=1000:sample_rate=48000:duration={output_duration:.6f},"
+                    f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                    f"volume='if({bleep_expr},0.20,0)':eval=frame[ableep]"
+                )
+                filters.append(
+                    "[av_muted][ableep]amix=inputs=2:duration=first:normalize=0[av_mix]"
+                )
+            else:
+                filters.append("[avoice]asplit=2[av_sc][av_mix]")
+
+            filters.append(f"{music_chain}[amusic]")
+            filters.append(
+                f"[amusic][av_sc]sidechaincompress=threshold={duck_threshold:g}:"
+                f"ratio={duck_ratio:g}:attack=20:release=250[aducked]"
+            )
+            if bleep_expr:
+                filters.append(
+                    f"[av_mix][aducked]amix=inputs=2:duration=first:normalize=0[{base_label}]"
+                )
+            else:
+                filters.append(
+                    f"[av_mix][aducked]amix=inputs=2:duration=first:"
+                    f"dropout_transition=2[{base_label}]"
+                )
+    elif has_voice:
         if bleep_expr:
             filters.append(
                 "[avoice]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
-                "asetnsamples=n=1024:p=0,asplit=2[av_sc][av_pre]"
-            )
-            filters.append(f"[av_pre]volume=0:enable='{bleep_expr}':eval=frame[av_muted]")
-            filters.append(
-                f"sine=frequency=1000:sample_rate=48000:duration={output_duration:.6f},"
-                f"aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"volume='if({bleep_expr},0.20,0)':eval=frame[ableep]"
-            )
-            filters.append("[av_muted][ableep]amix=inputs=2:duration=first:normalize=0[av_mix]")
-        else:
-            filters.append("[avoice]asplit=2[av_sc][av_mix]")
-
-        filters.append(f"{music_chain}[amusic]")
-        filters.append(
-            f"[amusic][av_sc]sidechaincompress=threshold={duck_threshold:g}:"
-            f"ratio={duck_ratio:g}:attack=20:release=250[aducked]"
-        )
-        if bleep_expr:
-            filters.append(
-                f"[av_mix][aducked]amix=inputs=2:duration=first:normalize=0[{output_label}]"
-            )
-        else:
-            filters.append(
-                f"[av_mix][aducked]amix=inputs=2:duration=first:dropout_transition=2[{output_label}]"
-            )
-        return filters, extra_args, next_input_idx
-
-    if has_audio:
-        filters.append(
-            "[acut]aformat=sample_rates=48000:channel_layouts=stereo,"
-            "highpass=f=80,afftdn=nf=-25,"
-            "acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
-            "loudnorm=I=-14:TP=-1.5:LRA=11[avoice]"
-        )
-        if bleep_expr:
-            filters.append(
-                f"[avoice]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
                 f"asetnsamples=n=1024:p=0,volume=0:enable='{bleep_expr}':eval=frame[av_muted]"
             )
             filters.append(
@@ -1049,15 +1360,48 @@ def _build_audio_filters(
                 f"volume='if({bleep_expr},0.20,0)':eval=frame[ableep]"
             )
             filters.append(
-                f"[av_muted][ableep]amix=inputs=2:duration=first:normalize=0[{output_label}]"
+                f"[av_muted][ableep]amix=inputs=2:duration=first:normalize=0[{base_label}]"
             )
         else:
-            filters.append(f"[avoice]anull[{output_label}]")
+            filters.append(f"[avoice]anull[{base_label}]")
     else:
         filters.append(
             f"anullsrc=channel_layout=stereo:sample_rate=48000,"
-            f"atrim=duration={output_duration:.6f}[{output_label}]"
+            f"atrim=duration={output_duration:.6f}[{base_label}]"
         )
+
+    if has_post_audio:
+        if sfx_inputs:
+            sfx_labels: list[str] = []
+            for idx, (_sfx_name, sfx_path, trigger_sec) in enumerate(sfx_inputs):
+                sfx_idx = next_input_idx
+                next_input_idx += 1
+                extra_args.extend(["-i", str(sfx_path)])
+                delay_ms = max(0, int(round(float(trigger_sec) * 1000.0)))
+                lbl = f"asfx_{idx}"
+                filters.append(
+                    f"[{sfx_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                    f"adelay={delay_ms}|{delay_ms},volume=-16dB[{lbl}]"
+                )
+                sfx_labels.append(f"[{lbl}]")
+
+            sfx_out_label = f"{output_label}_sfx" if seamless_loop_enabled else output_label
+            amix_inputs = f"[{base_label}]{''.join(sfx_labels)}"
+            filters.append(
+                f"{amix_inputs}amix=inputs={1 + len(sfx_labels)}:"
+                f"duration=first:normalize=0[{sfx_out_label}]"
+            )
+        else:
+            sfx_out_label = base_label
+
+        if seamless_loop_enabled:
+            fade_d = min(_SEAMLESS_LOOP_FADE_SEC, max(0.001, float(output_duration) / 2.0))
+            fade_out_st = max(0.0, float(output_duration) - fade_d)
+            filters.append(
+                f"[{sfx_out_label}]afade=t=in:st=0:d={fade_d:.6f},"
+                f"afade=t=out:st={fade_out_st:.6f}:d={fade_d:.6f}[{output_label}]"
+            )
+
     return filters, extra_args, next_input_idx
 
 
@@ -1134,16 +1478,58 @@ def build_single_pass_filtergraph(
     retention_background_path: Path | str | None = None,
     punch_zoom_enabled: bool = False,
     profanity_bleep_enabled: bool = False,
+    micro_sfx_enabled: bool = False,
+    color_polish_enabled: bool = False,
+    progress_bar_enabled: bool = False,
+    seamless_loop_enabled: bool = False,
+    export_quality: ExportQuality = "1080p30",
+    hook_banner_text: str | None = None,
+    sfx_dir: Path | str | None = None,
     words: Sequence[WordToken] = (),
     emphasis_words: Sequence[str] = (),
     intro_path: Path | str | None = None,
     intro_info: MediaProbeInfo | None = None,
     outro_path: Path | str | None = None,
     outro_info: MediaProbeInfo | None = None,
+    custom_audio_path: Path | str | None = None,
+    custom_audio_mode: CustomAudioMode = "replace",
+    custom_audio_volume: float = 1.0,
     settings: AppSettings | None = None,
 ) -> FiltergraphBuildResult:
     """Assemble the complete single-pass FFmpeg ``filter_complex`` graph and extra inputs."""
-    mapper = timeline_mapper if timeline_mapper is not None else TimelineMapper(keep_intervals)
+    if export_quality not in _VALID_EXPORT_QUALITIES:
+        raise ValueError(
+            f"Unsupported export_quality {export_quality!r}; expected one of "
+            f"{sorted(_VALID_EXPORT_QUALITIES)}."
+        )
+    if custom_audio_mode not in ("replace", "mix"):
+        raise ValueError(
+            f"custom_audio_mode must be 'replace' or 'mix', got {custom_audio_mode!r}"
+        )
+    if (
+        isinstance(custom_audio_volume, bool)
+        or not math.isfinite(custom_audio_volume)
+        or not 0.0 <= float(custom_audio_volume) <= 2.0
+    ):
+        raise ValueError(
+            f"custom_audio_volume must be in [0.0, 2.0], got {custom_audio_volume!r}"
+        )
+
+    resolved_custom_audio = resolve_custom_audio_path(custom_audio_path)
+
+    effective_keeps = list(keep_intervals)
+    if (
+        timeline_mapper is None
+        and seamless_loop_enabled
+        and words
+        and resolved_custom_audio is None
+    ):
+        effective_keeps = tighten_keep_intervals_for_loop(
+            effective_keeps,
+            words,
+            max_tail_sec=_SEAMLESS_LOOP_TAIL_SEC,
+        )
+    mapper = timeline_mapper if timeline_mapper is not None else TimelineMapper(effective_keeps)
     kept = list(mapper.kept_intervals)
     if not kept or mapper.output_duration <= 0.0:
         raise ValueError("keep_intervals must contain at least one positive-duration interval.")
@@ -1152,16 +1538,32 @@ def build_single_pass_filtergraph(
         eff_w = ensure_even(target_width, minimum=2)
         eff_h = ensure_even(target_height, minimum=2)
         eff_ratio = aspect_ratio or _resolve_frame_aspect(eff_w, eff_h)
-    elif aspect_ratio is not None:
-        eff_w, eff_h = resolve_aspect_dimensions(aspect_ratio)
-        eff_ratio = aspect_ratio
-    elif layout_plan is not None:
-        eff_w = ensure_even(layout_plan.target_width, minimum=2)
-        eff_h = ensure_even(layout_plan.target_height, minimum=2)
-        eff_ratio = layout_plan.aspect_ratio
+        eff_fps = 60 if export_quality == "1080p60" else max(1, int(fps))
     else:
-        eff_w, eff_h = 1080, 1920
-        eff_ratio = "9:16"
+        base_ratio = aspect_ratio or (
+            layout_plan.aspect_ratio if layout_plan is not None else "9:16"
+        )
+        base_w = (
+            layout_plan.target_width
+            if layout_plan is not None and base_ratio == "9:16"
+            else None
+        )
+        base_h = (
+            layout_plan.target_height
+            if layout_plan is not None and base_ratio == "9:16"
+            else None
+        )
+        eff_w, eff_h, eff_fps = resolve_export_dimensions_and_fps(
+            export_quality,
+            aspect_ratio=base_ratio,
+            base_width=base_w,
+            base_height=base_h,
+            base_fps=fps,
+        )
+        eff_ratio = base_ratio
+
+    aspect_base_w, _ = resolve_aspect_dimensions(eff_ratio)
+    canvas_scale = max(0.5, eff_w / float(aspect_base_w))
 
     kit = brand_kit or BrandKit()
     valid_broll = _filter_overlapping_broll(broll_cues, mapper)
@@ -1190,6 +1592,19 @@ def build_single_pass_filtergraph(
     if is_retention_split and resolved_bg_path is None:
         raise RenderError("retention_split layout requires a retention_background video clip.")
 
+    eff_layout_plan = _normalize_layout_plan_for_render(
+        layout_plan,
+        target_width=eff_w,
+        target_height=eff_h,
+        aspect_ratio=eff_ratio,
+        is_retention_split=is_retention_split,
+        retention_background=(
+            str(resolved_bg_path)
+            if resolved_bg_path is not None
+            else (layout_plan.retention_background if layout_plan is not None else None)
+        ),
+    )
+
     resolved_intro_path: Path | None = None
     if intro_path is not None:
         cand = Path(intro_path)
@@ -1209,24 +1624,45 @@ def build_single_pass_filtergraph(
     punch_intervals = (
         compute_punch_zoom_intervals(words, emphasis_words, mapper) if punch_zoom_enabled else []
     )
+    has_any_voice = has_audio or resolved_custom_audio is not None
     profanity_intervals = (
         extract_profanity_intervals(words, mapper)
-        if profanity_bleep_enabled and has_audio
+        if profanity_bleep_enabled and has_any_voice
         else []
     )
+
+    sfx_events: list[tuple[str, float]] = []
+    sfx_audio_inputs: list[tuple[str, Path, float]] = []
+    if micro_sfx_enabled:
+        sfx_events = compute_micro_sfx_events(
+            output_duration=mapper.output_duration,
+            mapper=mapper,
+            hook_banner_enabled=kit.hook_banner_enabled,
+            hook_banner_text=hook_banner_text or "",
+            broll_cues=[cue for cue, _, _, _ in valid_broll],
+            punch_zoom_intervals=punch_intervals,
+        )
+        if sfx_events:
+            sfx_pack = ensure_sfx_pack(sfx_dir)
+            sfx_audio_inputs = [
+                (name, sfx_pack[name], trigger_t) for name, trigger_t in sfx_events
+            ]
 
     filters: list[str] = []
     extra_input_args: list[str] = []
     next_input_idx = 1
 
-    # 1. Jump-cut trim/atrim + concat
+    # 1. Jump-cut trim/atrim + concat (omit [0:a]/[acut] when custom audio replaces source audio)
+    use_source_audio = has_audio and not (
+        resolved_custom_audio is not None and custom_audio_mode == "replace"
+    )
     seg_count = len(kept)
     concat_inputs: list[str] = []
     for idx, seg in enumerate(kept):
         filters.append(
             f"[0:v]trim=start={seg.start:.6f}:end={seg.end:.6f},setpts=PTS-STARTPTS[vseg_{idx}]"
         )
-        if has_audio:
+        if use_source_audio:
             filters.append(
                 f"[0:a]atrim=start={seg.start:.6f}:end={seg.end:.6f},"
                 f"asetpts=PTS-STARTPTS[aseg_{idx}]"
@@ -1235,7 +1671,7 @@ def build_single_pass_filtergraph(
         else:
             concat_inputs.append(f"[vseg_{idx}]")
 
-    if has_audio:
+    if use_source_audio:
         filters.append(f"{''.join(concat_inputs)}concat=n={seg_count}:v=1:a=1[vcut][acut]")
     else:
         filters.append(f"{''.join(concat_inputs)}concat=n={seg_count}:v=1:a=0[vcut]")
@@ -1251,8 +1687,8 @@ def build_single_pass_filtergraph(
                 target_width=eff_w,
                 target_height=eff_h,
                 output_duration=mapper.output_duration,
-                fps=fps,
-                layout_plan=layout_plan,
+                fps=eff_fps,
+                layout_plan=eff_layout_plan,
                 sendcmd_path=sendcmd_path,
                 aspect_ratio=eff_ratio,
             )
@@ -1260,7 +1696,7 @@ def build_single_pass_filtergraph(
     else:
         filters.append(
             _build_framing_stage(
-                layout_plan,
+                eff_layout_plan,
                 target_width=eff_w,
                 target_height=eff_h,
                 sendcmd_path=sendcmd_path,
@@ -1268,14 +1704,43 @@ def build_single_pass_filtergraph(
             )
         )
 
-    has_post_scale = bool(punch_intervals) or bool(valid_broll) or has_captions or has_watermark
+    has_post_scale = (
+        bool(color_polish_enabled)
+        or bool(punch_intervals)
+        or bool(valid_broll)
+        or has_captions
+        or has_watermark
+        or bool(progress_bar_enabled)
+    )
     base_label = "vbase" if has_post_scale else final_main_v
-    filters.append(f"[vframed]scale={eff_w}:{eff_h}:flags=lanczos,setsar=1[{base_label}]")
+    fps_chain = f",fps={eff_fps}" if eff_fps != 30 else ""
+    filters.append(f"[vframed]scale={eff_w}:{eff_h}:flags=lanczos,setsar=1{fps_chain}[{base_label}]")
     curr_v = base_label
+
+    # 2a. Optional Studio Color Polish (applied BEFORE punch-zoom, B-roll, captions, and overlays)
+    if color_polish_enabled:
+        has_after_cp = (
+            bool(punch_intervals)
+            or bool(valid_broll)
+            or has_captions
+            or has_watermark
+            or bool(progress_bar_enabled)
+        )
+        next_v = "vpolish" if has_after_cp else final_main_v
+        filters.append(
+            f"[{curr_v}]eq=contrast=1.05:saturation=1.10:brightness=0.01,"
+            f"unsharp=3:3:0.35:3:3:0.0[{next_v}]"
+        )
+        curr_v = next_v
 
     # 2b. Optional Pattern-Interrupt Punch-In Zoom (constant dims via split+scale+crop+overlay)
     if punch_intervals:
-        has_after_pz = bool(valid_broll) or has_captions or has_watermark
+        has_after_pz = (
+            bool(valid_broll)
+            or has_captions
+            or has_watermark
+            or bool(progress_bar_enabled)
+        )
         next_v = "vpz_out" if has_after_pz else final_main_v
         pz_enable = "+".join(f"between(t,{s:.6f},{e:.6f})" for s, e in punch_intervals)
         filters.append(f"[{curr_v}]split=2[vpz_base][vpz_src]")
@@ -1307,7 +1772,12 @@ def build_single_pass_filtergraph(
             f"scale={eff_w}:{eff_h}:force_original_aspect_ratio=increase:"
             f"flags=lanczos,crop={eff_w}:{eff_h},setsar=1{alpha_chain}[broll_{idx}]"
         )
-        is_last_video = idx == len(valid_broll) - 1 and not has_captions and not has_watermark
+        is_last_video = (
+            idx == len(valid_broll) - 1
+            and not has_captions
+            and not has_watermark
+            and not progress_bar_enabled
+        )
         next_v = final_main_v if is_last_video else f"vbroll_{idx}"
         filters.append(
             f"[{curr_v}][broll_{idx}]overlay=0:0:"
@@ -1324,24 +1794,42 @@ def build_single_pass_filtergraph(
             and Path(font_config.font_dir).is_dir()
         ):
             ass_expr += f":fontsdir={escape_ffmpeg_filter_path(font_config.font_dir)}"
-        next_v = final_main_v if not has_watermark else "vcapped"
+        has_after_ass = has_watermark or bool(progress_bar_enabled)
+        next_v = "vcapped" if has_after_ass else final_main_v
         filters.append(f"[{curr_v}]{ass_expr}[{next_v}]")
         curr_v = next_v
 
     # 5. Optional Brand Kit watermark
     if has_watermark:
+        wm_out_label = "vwm_out" if progress_bar_enabled else final_main_v
         wm_filters, wm_args, next_input_idx = _build_watermark_filters(
             curr_v=curr_v,
             next_input_idx=next_input_idx,
             brand_kit=kit,
             watermark_file=watermark_file,
             font_config=font_config,
-            output_label=final_main_v,
+            scale=canvas_scale,
+            output_label=wm_out_label,
         )
         filters.extend(wm_filters)
         extra_input_args.extend(wm_args)
+        curr_v = wm_out_label
 
-    # 6. Voice mastering + optional profanity bleeping + optional music ducking
+    # 5b. Optional Retention Progress Bar along top edge (FFmpeg 6.1 & 8.1 smooth per-frame x)
+    if progress_bar_enabled:
+        bar_h = max(4, ensure_even(round(4.0 * canvas_scale), minimum=4))
+        safe_dur = max(0.05, float(mapper.output_duration))
+        filters.append(
+            f"color=c={_PROGRESS_BAR_COLOR}:s={eff_w}x{bar_h}:r=1:d=1.0,"
+            f"format=yuva420p,colorchannelmixer=aa={_PROGRESS_BAR_ALPHA:.2f}[vbar]"
+        )
+        filters.append(
+            f"[{curr_v}][vbar]overlay=x='-w+w*min(t/{safe_dur:.6f},1)':"
+            f"y=0:eof_action=repeat[{final_main_v}]"
+        )
+        curr_v = final_main_v
+
+    # 6. Voice mastering + profanity bleep + music ducking + micro-SFX + loop fade
     eff_music_vol = float(music_volume if music_volume is not None else kit.music_volume)
     audio_filters, audio_args, next_input_idx = _build_audio_filters(
         has_audio=has_audio,
@@ -1352,6 +1840,11 @@ def build_single_pass_filtergraph(
         duck_threshold=duck_threshold,
         duck_ratio=duck_ratio,
         profanity_intervals=profanity_intervals,
+        sfx_inputs=sfx_audio_inputs,
+        seamless_loop_enabled=seamless_loop_enabled,
+        custom_audio_file=resolved_custom_audio,
+        custom_audio_mode=custom_audio_mode,
+        custom_audio_volume=float(custom_audio_volume),
         output_label=final_main_a,
     )
     filters.extend(audio_filters)
@@ -1371,7 +1864,7 @@ def build_single_pass_filtergraph(
                 info=intro_info,
                 target_width=eff_w,
                 target_height=eff_h,
-                fps=fps,
+                fps=eff_fps,
                 filters=filters,
             )
             concat_segments.append(intro_pair)
@@ -1379,7 +1872,7 @@ def build_single_pass_filtergraph(
 
         filters.append(
             f"[vmain]scale={eff_w}:{eff_h}:flags=lanczos,setsar=1,"
-            f"fps={fps},format=yuv420p,setpts=PTS-STARTPTS[vmain_norm]"
+            f"fps={eff_fps},format=yuv420p,setpts=PTS-STARTPTS[vmain_norm]"
         )
         filters.append(
             "[amain]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,"
@@ -1397,7 +1890,7 @@ def build_single_pass_filtergraph(
                 info=outro_info,
                 target_width=eff_w,
                 target_height=eff_h,
-                fps=fps,
+                fps=eff_fps,
                 filters=filters,
             )
             concat_segments.append(outro_pair)
@@ -1423,8 +1916,16 @@ def build_single_pass_filtergraph(
         ),
         punch_zoom_intervals=punch_intervals,
         profanity_bleep_intervals=profanity_intervals,
+        sfx_events=sfx_events,
+        color_polish_enabled=bool(color_polish_enabled),
+        progress_bar_enabled=bool(progress_bar_enabled),
+        seamless_loop_enabled=bool(seamless_loop_enabled),
+        export_quality=export_quality,
         intro_path=str(resolved_intro_path) if resolved_intro_path is not None else None,
         outro_path=str(resolved_outro_path) if resolved_outro_path is not None else None,
+        custom_audio_path=(
+            str(resolved_custom_audio) if resolved_custom_audio is not None else None
+        ),
     )
 
 
@@ -1477,28 +1978,54 @@ def render_clip(
     resolved_ffmpeg = resolve_ffmpeg_binary(explicit=ffmpeg_bin)
     resolved_ffprobe = resolve_ffprobe_binary(explicit=ffprobe_bin)
 
-    source_info = probe_media_streams(source_path, ffprobe_bin=resolved_ffprobe)
-    keep_intervals = resolve_keep_intervals(
-        request,
-        source_duration=source_info.duration_sec,
-        settings=cfg,
+    eff_custom_audio_path = resolve_custom_audio_path(
+        _resolve_custom_audio_path_from_request(request)
     )
-    mapper = TimelineMapper(keep_intervals)
+    eff_custom_audio_mode = _resolve_custom_audio_mode_from_request(request)
+    eff_custom_audio_volume = _resolve_custom_audio_volume_from_request(request)
 
-    out_path = _resolve_output_path(request, settings=cfg, work_dir=work_dir)
+    source_info = probe_media_streams(source_path, ffprobe_bin=resolved_ffprobe)
     eff_aspect_ratio = _resolve_aspect_ratio_from_request(request)
     eff_retention_bg = _resolve_retention_bg_from_request(request)
     eff_punch_zoom = _resolve_bool_from_request(request, "punch_zoom_enabled")
     eff_profanity_bleep = _resolve_bool_from_request(request, "profanity_bleep_enabled")
+    eff_micro_sfx = _resolve_bool_from_request(request, "micro_sfx_enabled")
+    eff_color_polish = _resolve_bool_from_request(request, "color_polish_enabled")
+    eff_progress_bar = _resolve_bool_from_request(request, "progress_bar_enabled")
+    eff_seamless_loop = _resolve_bool_from_request(request, "seamless_loop_enabled")
+    eff_export_quality = _resolve_export_quality_from_request(request)
+
+    keep_intervals = resolve_keep_intervals(
+        request,
+        source_duration=source_info.duration_sec,
+        settings=cfg,
+        seamless_loop_enabled=eff_seamless_loop,
+    )
+    mapper = TimelineMapper(keep_intervals)
+
+    out_path = _resolve_output_path(request, settings=cfg, work_dir=work_dir)
 
     if eff_aspect_ratio != "9:16":
-        target_w, target_h = resolve_aspect_dimensions(eff_aspect_ratio)
+        base_w, base_h = resolve_aspect_dimensions(eff_aspect_ratio)
     elif request.layout_plan is not None:
-        target_w = ensure_even(request.layout_plan.target_width, minimum=2)
-        target_h = ensure_even(request.layout_plan.target_height, minimum=2)
+        base_w = ensure_even(request.layout_plan.target_width, minimum=2)
+        base_h = ensure_even(request.layout_plan.target_height, minimum=2)
     else:
-        target_w = ensure_even(cfg.render.target_width, minimum=2)
-        target_h = ensure_even(cfg.render.target_height, minimum=2)
+        base_w = ensure_even(cfg.render.target_width, minimum=2)
+        base_h = ensure_even(cfg.render.target_height, minimum=2)
+
+    base_fps = (
+        request.fps
+        if "fps" in request.model_fields_set or settings is None
+        else cfg.render.fps
+    )
+    target_w, target_h, effective_fps = resolve_export_dimensions_and_fps(
+        eff_export_quality,
+        aspect_ratio=eff_aspect_ratio,
+        base_width=base_w,
+        base_height=base_h,
+        base_fps=base_fps,
+    )
 
     is_retention_split = _is_retention_split_plan(request.layout_plan) or (
         eff_retention_bg is not None and not _is_special_layout(request.layout_plan)
@@ -1518,14 +2045,24 @@ def render_clip(
         retention_background=eff_retention_bg,
     )
 
-    effective_fps = (
-        request.fps
-        if "fps" in request.model_fields_set or settings is None
-        else cfg.render.fps
-    )
-
     kit = request.brand_kit
     source_words = request.words if request.words else request.clip.words
+    if not source_words and eff_custom_audio_path is not None and request.clip.custom_audio_words:
+        anchor = keep_intervals[0].start
+        clip_end_bound = keep_intervals[-1].end
+        source_words = [
+            w.model_copy(
+                update={
+                    "start": round(anchor + w.start, 6),
+                    "end": min(clip_end_bound, round(anchor + w.end, 6)),
+                }
+            )
+            for w in request.clip.custom_audio_words
+            if (
+                anchor + w.start < clip_end_bound
+                and min(clip_end_bound, anchor + w.end) > anchor + w.start
+            )
+        ]
     font_cfg = resolve_font_config(kit)
     watermark_font_cfg = (
         resolve_font_config(kit, text=kit.watermark_text)
@@ -1536,11 +2073,17 @@ def render_clip(
     captions_path: Path | None = None
     if request.burn_captions and (kit.captions_enabled or kit.hook_banner_enabled):
         captions_path = out_path.with_suffix(".ass")
+        ass_kit = _scale_brand_kit_for_canvas(
+            kit,
+            target_width=target_w,
+            target_height=target_h,
+            aspect_ratio=eff_aspect_ratio,
+        )
         # Pass source-clip words + TimelineMapper once so ass_builder avoids double-mapping.
         write_ass_file(
             captions_path,
             source_words,
-            brand_kit=kit,
+            brand_kit=ass_kit,
             clip=request.clip,
             timeline_mapper=mapper,
             clip_duration_sec=mapper.output_duration,
@@ -1628,12 +2171,21 @@ def render_clip(
             retention_background_path=bg_path,
             punch_zoom_enabled=eff_punch_zoom,
             profanity_bleep_enabled=eff_profanity_bleep,
+            micro_sfx_enabled=eff_micro_sfx,
+            color_polish_enabled=eff_color_polish,
+            progress_bar_enabled=eff_progress_bar,
+            seamless_loop_enabled=eff_seamless_loop,
+            export_quality=eff_export_quality,
+            hook_banner_text=request.clip.hook_banner,
             words=source_words,
             emphasis_words=request.clip.emphasis_words,
             intro_path=intro_path,
             intro_info=intro_info,
             outro_path=outro_path,
             outro_info=outro_info,
+            custom_audio_path=eff_custom_audio_path,
+            custom_audio_mode=eff_custom_audio_mode,
+            custom_audio_volume=eff_custom_audio_volume,
             settings=cfg,
         )
 
@@ -1725,6 +2277,7 @@ __all__ = [
     "PROFANITY_WORDS",
     "RenderError",
     "build_single_pass_filtergraph",
+    "compute_micro_sfx_events",
     "compute_punch_zoom_intervals",
     "escape_ffmpeg_drawtext_text",
     "extract_profanity_intervals",
@@ -1732,7 +2285,10 @@ __all__ = [
     "render_clip",
     "resolve_background_path",
     "resolve_brand_clip_path",
+    "resolve_custom_audio_path",
+    "resolve_export_dimensions_and_fps",
     "resolve_keep_intervals",
     "resolve_music_path",
     "resolve_watermark_path",
+    "tighten_keep_intervals_for_loop",
 ]

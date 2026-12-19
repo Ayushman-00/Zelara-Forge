@@ -9,6 +9,8 @@ import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from src.contracts import MultimodalMode
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
 DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
@@ -62,6 +64,42 @@ class IngestConfig(_FrozenConfig):
         return cleaned or None
 
 
+def _validate_positive_int_or_auto(value: Any, *, field_label: str) -> int | Literal["auto"]:
+    """Validate a setting that accepts an integer >= 1 or the literal ``'auto'``."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_label} must be an integer >= 1 or 'auto', not bool.")
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned == "auto":
+            return "auto"
+        raise ValueError(f"Unsupported {field_label} value {value!r}; expected 'auto' or int >= 1.")
+    if isinstance(value, int):
+        if value < 1:
+            raise ValueError(f"{field_label} must be >= 1, got {value}")
+        return value
+    raise TypeError(f"{field_label} must be int >= 1 or 'auto', got {type(value).__name__}")
+
+
+def _normalize_custom_vocabulary(value: Any) -> tuple[str, ...]:
+    """Normalize a sequence of custom vocabulary terms into a clean immutable tuple."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError("custom_vocabulary must be a list/tuple of strings, not a bare string.")
+    if not isinstance(value, (list, tuple, set)):
+        raise TypeError(
+            f"custom_vocabulary must be a list/tuple of strings, got {type(value).__name__}"
+        )
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError("custom_vocabulary entries must be strings.")
+        normalized = " ".join(item.split())
+        if normalized:
+            cleaned.append(normalized)
+    return tuple(cleaned)
+
+
 class TranscriptionConfig(_FrozenConfig):
     """Cloud transcription settings (strictly Groq whisper-large-v3-turbo)."""
 
@@ -70,6 +108,12 @@ class TranscriptionConfig(_FrozenConfig):
     response_format: Literal["verbose_json"] = "verbose_json"
     timestamp_granularities: list[str] = Field(default_factory=lambda: ["word", "segment"])
     language: str | None = None
+    custom_vocabulary: tuple[str, ...] = ()
+
+    @field_validator("custom_vocabulary", mode="before")
+    @classmethod
+    def _validate_custom_vocabulary(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_custom_vocabulary(value)
 
 
 class ScoringWeightsConfig(_FrozenConfig):
@@ -108,11 +152,51 @@ class LLMConfig(_FrozenConfig):
         return self
 
 
+class MultimodalConfig(_FrozenConfig):
+    """Multimodal visual curation settings for voiceless or vision-first videos."""
+
+    enabled: bool = True
+    provider: Literal["gemini"] = "gemini"
+    model: str = "gemini-3.5-flash"
+    mode: MultimodalMode = "auto"
+    max_keyframes: int = Field(default=16, ge=4, le=48)
+    frame_width: int = Field(default=320, ge=160, le=640)
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    max_output_tokens: int = Field(default=2048, gt=0)
+    min_speech_words: int = Field(default=4, ge=0)
+
+    @field_validator(
+        "max_keyframes",
+        "frame_width",
+        "temperature",
+        "max_output_tokens",
+        "min_speech_words",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Numeric multimodal config value must not be a boolean.")
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise TypeError("multimodal.model must be a string.")
+        cleaned = value.strip()
+        if not cleaned or "2.5-flash" in cleaned.lower():
+            raise ValueError(
+                "multimodal.model must specify a non-empty supported Gemini multimodal model."
+            )
+        return cleaned
+
+
 class HighlightConfig(_FrozenConfig):
     """Highlight selection and jump-cut sensitivity settings."""
 
-    max_candidates: int = Field(default=10, gt=0)
-    top_candidates: int = Field(default=5, gt=0)
+    max_candidates: int | Literal["auto"] = 10
+    top_candidates: int | Literal["auto"] = 5
     min_duration_sec: float = Field(default=20.0, gt=0.0)
     max_duration_sec: float = Field(default=75.0, gt=0.0)
     min_candidate_separation_sec: float = Field(default=20.0, ge=0.0)
@@ -121,6 +205,16 @@ class HighlightConfig(_FrozenConfig):
     jump_cuts_enabled: bool = True
     jump_cut_padding_sec: float = Field(default=0.12, ge=0.0)
     jump_cut_min_silence_sec: float = Field(default=0.50, gt=0.0)
+
+    @field_validator("max_candidates", mode="before")
+    @classmethod
+    def _validate_max_candidates(cls, value: Any) -> int | Literal["auto"]:
+        return _validate_positive_int_or_auto(value, field_label="highlight.max_candidates")
+
+    @field_validator("top_candidates", mode="before")
+    @classmethod
+    def _validate_top_candidates(cls, value: Any) -> int | Literal["auto"]:
+        return _validate_positive_int_or_auto(value, field_label="highlight.top_candidates")
 
 
 class TrackingConfig(_FrozenConfig):
@@ -142,9 +236,15 @@ class RenderConfig(_FrozenConfig):
     cpu_preset: str = "veryfast"
     cpu_threads: int = Field(default=4, gt=0)
     filter_threads: int = Field(default=2, gt=0)
+    max_parallel_jobs: int | Literal["auto"] = "auto"
     music_volume: float = Field(default=0.22, ge=0.0, le=1.0)
     duck_threshold: float = Field(default=0.03, gt=0.0, le=1.0)
     duck_ratio: float = Field(default=6.0, ge=1.0)
+
+    @field_validator("max_parallel_jobs", mode="before")
+    @classmethod
+    def _validate_max_parallel_jobs(cls, value: Any) -> int | Literal["auto"]:
+        return _validate_positive_int_or_auto(value, field_label="render.max_parallel_jobs")
 
 
 class CaptionsConfig(_FrozenConfig):
@@ -227,6 +327,7 @@ class AppSettings(BaseSettings):
     ingest: IngestConfig = Field(default_factory=IngestConfig)
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    multimodal: MultimodalConfig = Field(default_factory=MultimodalConfig)
     highlight: HighlightConfig = Field(default_factory=HighlightConfig)
     tracking: TrackingConfig = Field(default_factory=TrackingConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
@@ -316,6 +417,7 @@ __all__ = [
     "HighlightConfig",
     "IngestConfig",
     "LLMConfig",
+    "MultimodalConfig",
     "PROJECT_ROOT",
     "PathsConfig",
     "RenderConfig",

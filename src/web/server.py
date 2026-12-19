@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import mimetypes
 import os
 import re
 import subprocess
 import tempfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -27,6 +29,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
+from starlette.background import BackgroundTask
 
 import src.uploader as uploader_mod
 from src.ass_builder import (
@@ -36,7 +39,7 @@ from src.ass_builder import (
     load_brand_preset,
 )
 from src.config import AppSettings, load_settings
-from src.contracts import BrandKit
+from src.contracts import BrandKit, CustomAudioMode, ExportQuality, MultimodalMode
 from src.cover_extractor import CoverExtractionError
 from src.fcpxml_export import FCPXMLExportError
 from src.ffmpeg_utils import resolve_ffprobe_binary
@@ -49,10 +52,18 @@ from src.web.jobs import (
     JobManager,
     JobNotFoundError,
     JobValidationError,
+    NoRenderedClipsError,
+    normalize_analyze_window,
     normalize_cookies_from_browser,
+    normalize_custom_audio_mode,
+    normalize_custom_audio_volume,
+    normalize_custom_vocabulary,
+    normalize_max_clips,
+    normalize_multimodal_mode,
     sanitize_background_upload_filename,
     sanitize_brand_kit_name,
     sanitize_filename,
+    sanitize_imported_audio_filename,
     sanitize_music_upload_filename,
 )
 
@@ -107,9 +118,16 @@ class ClipPatchBody(BaseModel):
     retention_background: str | None = None
     punch_zoom_enabled: bool | None = None
     profanity_bleep_enabled: bool | None = None
+    micro_sfx_enabled: bool | None = None
+    color_polish_enabled: bool | None = None
+    progress_bar_enabled: bool | None = None
+    seamless_loop_enabled: bool | None = None
+    export_quality: ExportQuality | None = None
     preset: str | None = None
     music_file: str | None = None
     music_volume: float | None = Field(default=None, ge=0.0, le=0.5)
+    custom_audio_mode: CustomAudioMode | None = None
+    custom_audio_volume: float | None = Field(default=None, ge=0.0, le=2.0)
     selected: bool | None = None
 
 
@@ -285,28 +303,33 @@ def _normalize_optional_clip_ref(value: Any, field_name: str) -> str | None:
     return cleaned
 
 
-async def _save_media_library_upload(
-    request: Request,
+_AUDIO_MIME_BY_SUFFIX: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+}
+
+
+def _resolve_audio_media_type(path: Path) -> str:
+    """Resolve MIME media type for an imported audio file."""
+    suffix = path.suffix.lower()
+    if suffix in _AUDIO_MIME_BY_SUFFIX:
+        return _AUDIO_MIME_BY_SUFFIX[suffix]
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
+
+
+async def _stream_upload_to_target(
+    file_item: Any,
     *,
     target_dir: Path,
-    sanitizer: Callable[[str], str],
+    safe_name: str,
     media_label: str,
-) -> dict[str, Any]:
-    try:
-        form = await request.form()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
-
-    file_item = form.get("file")
-    raw_filename = str(getattr(file_item, "filename", "") or "")
-    if file_item is None or not hasattr(file_item, "read") or not raw_filename.strip():
-        raise HTTPException(status_code=400, detail="Upload requires a non-empty 'file' field.")
-
-    try:
-        safe_name = sanitizer(raw_filename)
-    except JobValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
+) -> Path:
+    """Stream an uploaded multipart file atomically into ``target_dir / safe_name``."""
     target_dir.mkdir(parents=True, exist_ok=True)
     target_root = target_dir.resolve()
     dest_path = (target_root / safe_name).resolve()
@@ -340,6 +363,37 @@ async def _save_media_library_upload(
         raise HTTPException(status_code=400, detail=f"Uploaded {media_label} file is empty.")
 
     os.replace(tmp_path, dest_path)
+    return dest_path
+
+
+async def _save_media_library_upload(
+    request: Request,
+    *,
+    target_dir: Path,
+    sanitizer: Callable[[str], str],
+    media_label: str,
+) -> dict[str, Any]:
+    try:
+        form = await request.form()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
+
+    file_item = form.get("file")
+    raw_filename = str(getattr(file_item, "filename", "") or "")
+    if file_item is None or not hasattr(file_item, "read") or not raw_filename.strip():
+        raise HTTPException(status_code=400, detail="Upload requires a non-empty 'file' field.")
+
+    try:
+        safe_name = sanitizer(raw_filename)
+    except JobValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    dest_path = await _stream_upload_to_target(
+        file_item,
+        target_dir=target_dir,
+        safe_name=safe_name,
+        media_label=media_label,
+    )
     duration_sec = await run_in_threadpool(_probe_audio_duration_safe, dest_path)
     return {
         "filename": safe_name,
@@ -348,15 +402,42 @@ async def _save_media_library_upload(
     }
 
 
+def _remove_file_quietly(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class _ParsedAnalyzeRequest:
+    job_id: str
+    source: str
+    source_url: str
+    source_path: str
+    custom_prompt: str | None
+    title: str
+    cookies_from_browser: str | None
+    max_clips: int | None
+    analyze_start_sec: float | None
+    analyze_end_sec: float | None
+    custom_vocabulary: list[str]
+    imported_audio_path: str | None = None
+    custom_audio_mode: CustomAudioMode = "replace"
+    custom_audio_volume: float = 1.0
+    multimodal_mode: MultimodalMode | None = None
+
+
+def _has_nonempty_upload(item: Any) -> bool:
+    return (
+        item is not None
+        and hasattr(item, "read")
+        and bool(str(getattr(item, "filename", "") or "").strip())
+    )
+
+
 async def _parse_analyze_request(
     request: Request,
     downloads_dir: Path,
-) -> tuple[str, str, str, str, str | None, str, str | None]:
-    """Parse JSON or multipart/form-data analyze request.
-
-    Returns ``(job_id, source, source_url, source_path, custom_prompt, title,
-    cookies_from_browser)``.
-    """
+) -> _ParsedAnalyzeRequest:
+    """Parse JSON or multipart/form-data analyze request."""
     content_type = (request.headers.get("content-type") or "").lower()
     job_id = f"job-{uuid4().hex[:12]}"
 
@@ -372,10 +453,32 @@ async def _parse_analyze_request(
         source_path = str(payload.get("source_path") or "").strip()
         raw_prompt = payload.get("custom_prompt")
         custom_prompt = str(raw_prompt).strip() or None if raw_prompt is not None else None
+        raw_audio_path = (
+            payload.get("audio_path")
+            if "audio_path" in payload
+            else payload.get("imported_audio_path")
+        )
+        imported_audio_path = _normalize_optional_clip_ref(raw_audio_path, "audio_path")
+        raw_audio_volume = (
+            payload.get("custom_audio_volume")
+            if "custom_audio_volume" in payload
+            else payload.get("audio_volume")
+        )
         try:
             cookies_from_browser = normalize_cookies_from_browser(
                 payload.get("cookies_from_browser")
             )
+            max_clips = normalize_max_clips(payload.get("max_clips"))
+            analyze_start_sec, analyze_end_sec = normalize_analyze_window(
+                payload.get("analyze_start_sec"),
+                payload.get("analyze_end_sec"),
+            )
+            custom_vocabulary = normalize_custom_vocabulary(payload.get("custom_vocabulary"))
+            custom_audio_mode = normalize_custom_audio_mode(
+                payload.get("custom_audio_mode") or payload.get("audio_mode")
+            )
+            custom_audio_volume = normalize_custom_audio_volume(raw_audio_volume)
+            multimodal_mode = normalize_multimodal_mode(payload.get("multimodal_mode"))
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -385,7 +488,23 @@ async def _parse_analyze_request(
                 status_code=400,
                 detail="Provide either 'source_url', 'source', or 'source_path'.",
             )
-        return job_id, source, source_url, source_path, custom_prompt, "", cookies_from_browser
+        return _ParsedAnalyzeRequest(
+            job_id=job_id,
+            source=source,
+            source_url=source_url,
+            source_path=source_path,
+            custom_prompt=custom_prompt,
+            title="",
+            cookies_from_browser=cookies_from_browser,
+            max_clips=max_clips,
+            analyze_start_sec=analyze_start_sec,
+            analyze_end_sec=analyze_end_sec,
+            custom_vocabulary=custom_vocabulary,
+            imported_audio_path=imported_audio_path,
+            custom_audio_mode=custom_audio_mode,
+            custom_audio_volume=custom_audio_volume,
+            multimodal_mode=multimodal_mode,
+        )
 
     try:
         form = await request.form()
@@ -396,57 +515,103 @@ async def _parse_analyze_request(
     source_path = str(form.get("source_path") or "").strip()
     raw_prompt = form.get("custom_prompt")
     custom_prompt = str(raw_prompt).strip() or None if raw_prompt is not None else None
+    raw_vocab_items = [
+        item for item in form.getlist("custom_vocabulary") if isinstance(item, str)
+    ]
+    raw_vocab: Any = (
+        raw_vocab_items
+        if len(raw_vocab_items) > 1
+        else (raw_vocab_items[0] if raw_vocab_items else None)
+    )
+    raw_audio_path = form.get("audio_path") or form.get("imported_audio_path")
+    imported_audio_path = _normalize_optional_clip_ref(raw_audio_path, "audio_path")
+    raw_audio_volume = form.get("custom_audio_volume")
+    if raw_audio_volume is None:
+        raw_audio_volume = form.get("audio_volume")
     try:
         cookies_from_browser = normalize_cookies_from_browser(form.get("cookies_from_browser"))
+        max_clips = normalize_max_clips(form.get("max_clips"))
+        analyze_start_sec, analyze_end_sec = normalize_analyze_window(
+            form.get("analyze_start_sec"),
+            form.get("analyze_end_sec"),
+        )
+        custom_vocabulary = normalize_custom_vocabulary(raw_vocab)
+        custom_audio_mode = normalize_custom_audio_mode(
+            form.get("custom_audio_mode") or form.get("audio_mode")
+        )
+        custom_audio_volume = normalize_custom_audio_volume(raw_audio_volume)
+        multimodal_mode = normalize_multimodal_mode(form.get("multimodal_mode"))
     except JobValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     file_item = form.get("file")
-    has_upload = (
-        file_item is not None
-        and hasattr(file_item, "read")
-        and bool(str(getattr(file_item, "filename", "") or "").strip())
-    )
-    if has_upload:
-        safe_name = sanitize_filename(getattr(file_item, "filename", None))
-        dest_dir = downloads_dir / job_id
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = dest_dir / safe_name
-        bytes_written = 0
-        try:
-            with dest_path.open("wb") as handle:
-                while True:
-                    chunk = await file_item.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    bytes_written += len(chunk)
-        finally:
-            close_fn = getattr(file_item, "close", None)
-            if callable(close_fn):
-                await close_fn()
-
-        if bytes_written <= 0:
-            dest_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail="Uploaded media file is empty.")
-
-        return (
-            job_id,
-            str(dest_path),
-            "",
-            str(dest_path),
-            custom_prompt,
-            Path(safe_name).stem,
-            cookies_from_browser,
-        )
-
+    has_upload = _has_nonempty_upload(file_item)
     source = source_url or source_path
-    if not source:
+    if not has_upload and not source:
         raise HTTPException(
             status_code=400,
             detail="Provide either 'source_url', 'source_path', or upload a media 'file'.",
         )
-    return job_id, source, source_url, source_path, custom_prompt, "", cookies_from_browser
+
+    audio_file_item = form.get("audio_file")
+    if _has_nonempty_upload(audio_file_item):
+        try:
+            safe_audio_name = sanitize_imported_audio_filename(
+                getattr(audio_file_item, "filename", None)
+            )
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved_audio_path = await _stream_upload_to_target(
+            audio_file_item,
+            target_dir=downloads_dir / job_id / "imported_audio",
+            safe_name=safe_audio_name,
+            media_label="imported audio",
+        )
+        imported_audio_path = str(saved_audio_path)
+
+    if has_upload:
+        safe_name = sanitize_filename(getattr(file_item, "filename", None))
+        dest_path = await _stream_upload_to_target(
+            file_item,
+            target_dir=downloads_dir / job_id,
+            safe_name=safe_name,
+            media_label="media",
+        )
+        return _ParsedAnalyzeRequest(
+            job_id=job_id,
+            source=str(dest_path),
+            source_url="",
+            source_path=str(dest_path),
+            custom_prompt=custom_prompt,
+            title=Path(safe_name).stem,
+            cookies_from_browser=cookies_from_browser,
+            max_clips=max_clips,
+            analyze_start_sec=analyze_start_sec,
+            analyze_end_sec=analyze_end_sec,
+            custom_vocabulary=custom_vocabulary,
+            imported_audio_path=imported_audio_path,
+            custom_audio_mode=custom_audio_mode,
+            custom_audio_volume=custom_audio_volume,
+            multimodal_mode=multimodal_mode,
+        )
+
+    return _ParsedAnalyzeRequest(
+        job_id=job_id,
+        source=source,
+        source_url=source_url,
+        source_path=source_path,
+        custom_prompt=custom_prompt,
+        title="",
+        cookies_from_browser=cookies_from_browser,
+        max_clips=max_clips,
+        analyze_start_sec=analyze_start_sec,
+        analyze_end_sec=analyze_end_sec,
+        custom_vocabulary=custom_vocabulary,
+        imported_audio_path=imported_audio_path,
+        custom_audio_mode=custom_audio_mode,
+        custom_audio_volume=custom_audio_volume,
+        multimodal_mode=multimodal_mode,
+    )
 
 
 def create_app(
@@ -515,30 +680,31 @@ def create_app(
             "has_groq_key": bool(cfg.groq_api_key.strip()),
             "has_pixabay_key": bool(cfg.pixabay_api_key.strip()),
             "has_gemini_key": bool(cfg.gemini_api_key.strip()),
+            "max_parallel_jobs": manager.max_parallel_jobs,
             "supported_languages": list(SUPPORTED_LANGUAGES),
             "presets": list_brand_presets(resolved_presets_dir),
         }
 
     @app.post("/api/analyze", status_code=202)
     async def api_analyze(request: Request) -> JSONResponse:
-        (
-            job_id,
-            source,
-            source_url,
-            source_path,
-            custom_prompt,
-            title,
-            cookies_from_browser,
-        ) = await _parse_analyze_request(request, manager.downloads_dir)
+        parsed = await _parse_analyze_request(request, manager.downloads_dir)
         try:
             record = manager.create_analyze_job(
-                job_id=job_id,
-                source=source,
-                source_url=source_url,
-                source_path=source_path,
-                title=title,
-                custom_prompt=custom_prompt,
-                cookies_from_browser=cookies_from_browser,
+                job_id=parsed.job_id,
+                source=parsed.source,
+                source_url=parsed.source_url,
+                source_path=parsed.source_path,
+                title=parsed.title,
+                custom_prompt=parsed.custom_prompt,
+                cookies_from_browser=parsed.cookies_from_browser,
+                max_clips=parsed.max_clips,
+                analyze_start_sec=parsed.analyze_start_sec,
+                analyze_end_sec=parsed.analyze_end_sec,
+                custom_vocabulary=parsed.custom_vocabulary,
+                imported_audio_path=parsed.imported_audio_path,
+                custom_audio_mode=parsed.custom_audio_mode,
+                custom_audio_volume=parsed.custom_audio_volume,
+                multimodal_mode=parsed.multimodal_mode,
             )
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -736,6 +902,53 @@ def create_app(
             "clip": clip_dict,
         }
 
+    @app.post("/api/jobs/{job_id}/clips/{clip_id}/hook-variants")
+    async def api_generate_hook_variants(
+        job_id: str,
+        clip_id: str,
+    ) -> dict[str, Any]:
+        try:
+            variants, clip_dict = await run_in_threadpool(
+                manager.generate_clip_hook_variants,
+                job_id,
+                clip_id,
+            )
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (LLMProviderError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "variants": variants,
+            "hook_variants": variants,
+            "clip": clip_dict,
+        }
+
+    @app.get("/api/jobs/{job_id}/export-zip")
+    async def api_export_job_zip(job_id: str) -> FileResponse:
+        try:
+            zip_path, filename = await run_in_threadpool(manager.build_export_zip, job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except NoRenderedClipsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return FileResponse(
+            path=zip_path,
+            media_type="application/zip",
+            filename=filename,
+            content_disposition_type="attachment",
+            background=BackgroundTask(_remove_file_quietly, zip_path),
+        )
+
     @app.post("/api/jobs/{job_id}/clips/{clip_id}/cover")
     async def api_extract_clip_cover(
         job_id: str,
@@ -796,6 +1009,170 @@ def create_app(
             media_type="image/jpeg",
             content_disposition_type="inline",
         )
+
+    @app.post("/api/jobs/{job_id}/clips/{clip_id}/audio")
+    async def api_attach_clip_audio(
+        job_id: str,
+        clip_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        try:
+            manager.get_clip_and_state(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        content_type = (request.headers.get("content-type") or "").lower()
+        saved_upload: Path | None = None
+        audio_name: str | None = None
+        audio_path: str | Path
+
+        if "application/json" in content_type:
+            try:
+                payload = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=400, detail="JSON body must be an object.")
+            raw_audio_path = _normalize_optional_clip_ref(payload.get("audio_path"), "audio_path")
+            if not raw_audio_path:
+                raise HTTPException(
+                    status_code=400,
+                    detail="JSON body requires a non-empty 'audio_path'.",
+                )
+            audio_path = raw_audio_path
+            raw_name = payload.get("audio_name")
+            if raw_name is not None:
+                if not isinstance(raw_name, str):
+                    raise HTTPException(
+                        status_code=400, detail="audio_name must be a string or null."
+                    )
+                audio_name = raw_name.strip() or None
+            raw_volume = (
+                payload.get("audio_volume")
+                if "audio_volume" in payload
+                else payload.get("custom_audio_volume")
+            )
+            raw_mode = payload.get("audio_mode") or payload.get("custom_audio_mode")
+            try:
+                audio_mode = normalize_custom_audio_mode(raw_mode)
+                audio_volume = normalize_custom_audio_volume(raw_volume)
+            except JobValidationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            try:
+                form = await request.form()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
+
+            file_item = form.get("file")
+            if not _has_nonempty_upload(file_item):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Audio upload requires a non-empty 'file' field.",
+                )
+            raw_volume = form.get("audio_volume")
+            if raw_volume is None:
+                raw_volume = form.get("custom_audio_volume")
+            raw_mode = form.get("audio_mode") or form.get("custom_audio_mode")
+            try:
+                audio_mode = normalize_custom_audio_mode(raw_mode)
+                audio_volume = normalize_custom_audio_volume(raw_volume)
+                safe_name = sanitize_imported_audio_filename(
+                    getattr(file_item, "filename", None)
+                )
+            except JobValidationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            safe_job_dir = Path(job_id).name
+            safe_clip_dir = Path(clip_id).name
+            clip_audio_dir = (
+                manager.downloads_dir / safe_job_dir / "clip_audio" / safe_clip_dir / "source"
+            )
+            saved_upload = await _stream_upload_to_target(
+                file_item,
+                target_dir=clip_audio_dir,
+                safe_name=safe_name,
+                media_label="imported audio",
+            )
+            audio_path = saved_upload
+            audio_name = safe_name
+
+        try:
+            clip_dict = await run_in_threadpool(
+                manager.attach_clip_audio,
+                job_id,
+                clip_id,
+                audio_path,
+                audio_name=audio_name,
+                audio_mode=audio_mode,
+                audio_volume=audio_volume,
+            )
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError) as exc:
+            if saved_upload is not None:
+                saved_upload.unlink(missing_ok=True)
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            if saved_upload is not None:
+                saved_upload.unlink(missing_ok=True)
+            status_code = 503 if "GROQ_API_KEY" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            if saved_upload is not None:
+                saved_upload.unlink(missing_ok=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "clip": clip_dict,
+            "job": manager.get_job(job_id).to_public_dict(),
+        }
+
+    @app.get("/api/jobs/{job_id}/clips/{clip_id}/audio")
+    def api_get_clip_audio(
+        job_id: str,
+        clip_id: str,
+        download: bool = False,
+    ) -> FileResponse:
+        try:
+            audio_path = manager.get_clip_audio_path(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError, JobValidationError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        media_type = _resolve_audio_media_type(audio_path)
+        if download:
+            return FileResponse(
+                path=audio_path,
+                media_type=media_type,
+                filename=audio_path.name,
+                content_disposition_type="attachment",
+            )
+        return FileResponse(
+            path=audio_path,
+            media_type=media_type,
+            content_disposition_type="inline",
+        )
+
+    @app.delete("/api/jobs/{job_id}/clips/{clip_id}/audio")
+    async def api_delete_clip_audio(
+        job_id: str,
+        clip_id: str,
+    ) -> dict[str, Any]:
+        try:
+            clip_dict = await run_in_threadpool(manager.remove_clip_audio, job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "clip": clip_dict,
+            "job": manager.get_job(job_id).to_public_dict(),
+        }
 
     @app.get("/api/music")
     async def api_list_music() -> dict[str, list[dict[str, Any]]]:

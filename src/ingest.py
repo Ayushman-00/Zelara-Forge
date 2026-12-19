@@ -15,13 +15,14 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.config import PROJECT_ROOT, AppSettings, IngestConfig, load_settings
 from src.contracts import HeatmapPeak, VocalPeak
 
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _LIGHTEST_AUDIO_FORMAT = "ba[abr<=64]/worstaudio"
+_VISUAL_PROXY_FORMAT = "worstvideo[height<=360]/bestvideo[height<=360]/worst[height<=360]"
 _INCOMPLETE_SUFFIXES = {".part", ".ytdl"}
 
 
@@ -40,8 +41,21 @@ class IngestResult(BaseModel):
     audio_path: Path
     title: str = ""
     duration_sec: float = Field(default=0.0, ge=0.0)
+    analysis_start_sec: float = Field(default=0.0, ge=0.0)
+    analysis_end_sec: float | None = Field(default=None, ge=0.0)
+    analyzed_duration_sec: float | None = Field(default=None, ge=0.0)
     heatmap_peaks: list[HeatmapPeak] = Field(default_factory=list)
     vocal_peaks: list[VocalPeak] = Field(default_factory=list)
+    has_audio: bool = True
+
+    @model_validator(mode="after")
+    def _validate_analysis_window(self) -> IngestResult:
+        if self.analysis_end_sec is not None and self.analysis_end_sec < self.analysis_start_sec:
+            raise ValueError(
+                f"analysis_end_sec ({self.analysis_end_sec}) must be >= "
+                f"analysis_start_sec ({self.analysis_start_sec})"
+            )
+        return self
 
 
 def is_remote_url(source: str) -> bool:
@@ -266,18 +280,84 @@ def probe_media_metadata(media_path: Path) -> tuple[str, float]:
     return title, max(0.0, duration)
 
 
-def transcode_to_whisper_mp3(
-    input_path: Path,
+def probe_has_audio_stream(media_path: Path) -> bool:
+    """Return True when ``media_path`` contains at least one audio stream via ``ffprobe``."""
+    path = Path(media_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Media file not found: {path}")
+    cmd = [
+        _resolve_binary("ffprobe"),
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "json",
+        str(path),
+    ]
+    proc = _run_subprocess(cmd, text=True)
+    try:
+        data = json.loads((proc.stdout or "").strip() or "{}")
+    except json.JSONDecodeError as exc:
+        raise IngestError(f"ffprobe returned invalid JSON for {path}") from exc
+    streams = data.get("streams") if isinstance(data, dict) else None
+    return isinstance(streams, list) and len(streams) > 0
+
+
+def _synthesize_silent_mp3(
     output_path: Path,
     ingest_cfg: IngestConfig,
+    duration_sec: float,
 ) -> Path:
-    """Transcode audio/video input to 16kHz mono 32kbps MP3 using FFmpeg."""
+    """Generate a valid silent 16kHz mono 32kbps MP3 via FFmpeg ``anullsrc``."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    bounded_dur = max(1.0, float(duration_sec) if math.isfinite(duration_sec) else 1.0)
+    channel_layout = "mono" if ingest_cfg.audio_channels == 1 else "stereo"
     cmd = [
         _resolve_binary("ffmpeg"),
         "-y",
         "-v",
         "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"anullsrc=r={ingest_cfg.audio_sample_rate}:cl={channel_layout}:d={bounded_dur:.3f}",
+        "-ar",
+        str(ingest_cfg.audio_sample_rate),
+        "-ac",
+        str(ingest_cfg.audio_channels),
+        "-b:a",
+        ingest_cfg.audio_bitrate,
+        str(output_path),
+    ]
+    _run_subprocess(cmd, text=True)
+    return _require_non_empty_file(output_path, "silent MP3 audio")
+
+
+def transcode_to_whisper_mp3(
+    input_path: Path,
+    output_path: Path,
+    ingest_cfg: IngestConfig,
+    *,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> Path:
+    """Transcode audio/video input (or optional ``[start_sec, end_sec]``) to 16kHz mono MP3."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    trim_args: list[str] = []
+    if start_sec is not None and (start_sec > 0.0 or end_sec is not None):
+        trim_args.extend(["-ss", f"{float(start_sec):.3f}"])
+    if end_sec is not None:
+        trim_args.extend(["-to", f"{float(end_sec):.3f}"])
+
+    cmd = [
+        _resolve_binary("ffmpeg"),
+        "-y",
+        "-v",
+        "error",
+        *trim_args,
         "-i",
         str(input_path),
         "-vn",
@@ -432,12 +512,20 @@ def _download_lightest_audio(
     stem: str,
     *,
     ingest_cfg: IngestConfig | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
 ) -> Path:
-    """Download the lightest audio-only stream with ``yt-dlp`` into ``work_dir``."""
+    """Download the lightest audio-only stream (or trimmed section) with ``yt-dlp``."""
     raw_prefix = f"{stem}_raw."
     for stale in work_dir.glob(f"{raw_prefix}*"):
         if stale.is_file():
             stale.unlink(missing_ok=True)
+
+    section_args: list[str] = []
+    if start_sec is not None or end_sec is not None:
+        eff_start = max(0.0, float(start_sec or 0.0))
+        end_spec = f"{float(end_sec):.3f}" if end_sec is not None else "inf"
+        section_args = ["--download-sections", f"*{eff_start:.3f}-{end_spec}", "--force-overwrites"]
 
     raw_template = work_dir / f"{stem}_raw.%(ext)s"
     cmd = [
@@ -446,6 +534,7 @@ def _download_lightest_audio(
         *_build_ytdlp_cookie_args(ingest_cfg),
         "-f",
         _LIGHTEST_AUDIO_FORMAT,
+        *section_args,
         "-o",
         str(raw_template),
         url,
@@ -462,12 +551,137 @@ def _download_lightest_audio(
     return candidates[0]
 
 
+def _validate_analysis_bounds(
+    analyze_start_sec: float | None,
+    analyze_end_sec: float | None,
+) -> tuple[float, float | None, bool]:
+    """Validate optional ``analyze_start_sec`` / ``analyze_end_sec`` bounds."""
+    is_trimmed = analyze_start_sec is not None or analyze_end_sec is not None
+
+    if analyze_start_sec is not None:
+        if (
+            isinstance(analyze_start_sec, bool)
+            or not math.isfinite(analyze_start_sec)
+            or analyze_start_sec < 0.0
+        ):
+            raise ValueError(
+                f"analyze_start_sec must be finite and >= 0, got {analyze_start_sec!r}"
+            )
+    if analyze_end_sec is not None:
+        if (
+            isinstance(analyze_end_sec, bool)
+            or not math.isfinite(analyze_end_sec)
+            or analyze_end_sec <= 0.0
+        ):
+            raise ValueError(
+                f"analyze_end_sec must be finite and > 0, got {analyze_end_sec!r}"
+            )
+
+    eff_start = float(analyze_start_sec) if analyze_start_sec is not None else 0.0
+    eff_end = float(analyze_end_sec) if analyze_end_sec is not None else None
+    if eff_end is not None and eff_end <= eff_start:
+        raise ValueError(
+            f"analyze_end_sec ({eff_end}) must be > analyze_start_sec ({eff_start})"
+        )
+    return eff_start, eff_end, is_trimmed
+
+
+def _resolve_trimmed_window(
+    eff_start: float,
+    eff_end: float | None,
+    source_duration_sec: float,
+    is_trimmed: bool,
+) -> tuple[float, float | None]:
+    """Clamp optional trim end against known ``source_duration_sec`` and verify bounds."""
+    if not is_trimmed:
+        return 0.0, None
+    if source_duration_sec > 0.0:
+        if eff_start >= source_duration_sec:
+            raise ValueError(
+                f"analyze_start_sec ({eff_start}) must be < source duration_sec "
+                f"({source_duration_sec})"
+            )
+        if eff_end is not None:
+            clamped_end = min(eff_end, source_duration_sec)
+            if clamped_end <= eff_start:
+                raise ValueError(
+                    f"analyze_end_sec ({clamped_end}) must be > analyze_start_sec ({eff_start})"
+                )
+            return eff_start, clamped_end
+        return eff_start, source_duration_sec
+    return eff_start, eff_end
+
+
+def _offset_vocal_peaks(peaks: list[VocalPeak], offset_sec: float) -> list[VocalPeak]:
+    """Shift extracted relative ``VocalPeak`` intervals into original source-clip time."""
+    if offset_sec <= 0.0:
+        return peaks
+    return [
+        peak.model_copy(
+            update={
+                "start": round(peak.start + offset_sec, 6),
+                "end": round(peak.end + offset_sec, 6),
+            }
+        )
+        for peak in peaks
+    ]
+
+
+def _meta_has_audio_stream(meta: Mapping[str, Any]) -> bool | None:
+    """Inspect ``yt-dlp`` metadata JSON for audio stream availability.
+
+    Returns ``False`` when format metadata explicitly reports zero audio streams,
+    ``True`` when an audio stream is present, or ``None`` when format info is absent.
+    """
+    raw_formats = meta.get("formats")
+    if isinstance(raw_formats, list) and raw_formats:
+        format_dicts = [fmt for fmt in raw_formats if isinstance(fmt, Mapping)]
+        if format_dicts:
+            for fmt in format_dicts:
+                acodec = fmt.get("acodec")
+                vcodec = fmt.get("vcodec")
+                acodec_norm = str(acodec).strip().lower() if acodec is not None else ""
+                vcodec_norm = str(vcodec).strip().lower() if vcodec is not None else ""
+                if acodec_norm and acodec_norm != "none":
+                    return True
+                if acodec is None and vcodec_norm == "none":
+                    return True
+            return False
+
+    if "acodec" in meta:
+        top_acodec = str(meta.get("acodec") or "").strip().lower()
+        if top_acodec == "none":
+            return False
+        if top_acodec:
+            return True
+    return None
+
+
+def _is_missing_audio_format_error(exc: IngestError) -> bool:
+    """Return True when ``yt-dlp`` failed specifically due to lacking an audio-only stream."""
+    msg = str(exc).lower()
+    markers = (
+        "requested format is not available",
+        "no audio",
+        "does not have an audio",
+        "does not contain any audio",
+        "no such format",
+        "only images are available",
+    )
+    return any(marker in msg for marker in markers)
+
+
 def fetch_audio_and_signals(
     source: str,
     work_dir: Path,
     settings: AppSettings | None = None,
+    analyze_start_sec: float | None = None,
+    analyze_end_sec: float | None = None,
 ) -> IngestResult:
     """Ingest 16kHz mono 32kbps MP3 audio and extract heatmap/vocal signals in source-clip time."""
+    eff_start, eff_end, is_trimmed = _validate_analysis_bounds(
+        analyze_start_sec, analyze_end_sec
+    )
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     cfg = settings if settings is not None else load_settings()
@@ -477,20 +691,63 @@ def fetch_audio_and_signals(
     if kind == "local":
         local_path = Path(resolved)
         title, duration_sec = probe_media_metadata(local_path)
+        eff_start, resolved_end = _resolve_trimmed_window(
+            eff_start, eff_end, duration_sec, is_trimmed
+        )
         stem = _sanitize_stem(local_path.stem) or "audio"
         audio_path = work_dir / f"{stem}_16k.{cfg.ingest.audio_format}"
         if audio_path.resolve() == local_path:
             audio_path = work_dir / f"{stem}_ingest_16k.{cfg.ingest.audio_format}"
 
-        transcode_to_whisper_mp3(local_path, audio_path, cfg.ingest)
-        if duration_sec <= 0.0:
-            _, duration_sec = probe_media_metadata(audio_path)
+        has_audio = probe_has_audio_stream(local_path)
+        if has_audio:
+            transcode_to_whisper_mp3(
+                local_path,
+                audio_path,
+                cfg.ingest,
+                start_sec=eff_start if is_trimmed else None,
+                end_sec=resolved_end if is_trimmed else None,
+            )
+            if is_trimmed:
+                if resolved_end is not None:
+                    analyzed_duration = max(0.0, resolved_end - eff_start)
+                else:
+                    _, analyzed_duration = probe_media_metadata(audio_path)
+                    resolved_end = (
+                        eff_start + analyzed_duration if analyzed_duration > 0.0 else None
+                    )
+            else:
+                if duration_sec <= 0.0:
+                    _, duration_sec = probe_media_metadata(audio_path)
+                analyzed_duration = duration_sec
 
-        vocal_peaks = extract_vocal_peaks(
-            audio_path,
-            sample_rate=cfg.ingest.audio_sample_rate,
-            duration_sec=duration_sec if duration_sec > 0.0 else None,
-        )
+            vocal_peaks = extract_vocal_peaks(
+                audio_path,
+                sample_rate=cfg.ingest.audio_sample_rate,
+                duration_sec=analyzed_duration if analyzed_duration > 0.0 else None,
+            )
+            vocal_peaks = _offset_vocal_peaks(vocal_peaks, eff_start)
+        else:
+            if is_trimmed:
+                if resolved_end is not None:
+                    analyzed_duration = max(0.0, resolved_end - eff_start)
+                elif duration_sec > eff_start:
+                    analyzed_duration = max(0.0, duration_sec - eff_start)
+                else:
+                    analyzed_duration = 1.0
+            else:
+                analyzed_duration = duration_sec
+
+            _synthesize_silent_mp3(
+                audio_path,
+                cfg.ingest,
+                analyzed_duration if analyzed_duration > 0.0 else 1.0,
+            )
+            if not is_trimmed and duration_sec <= 0.0:
+                _, duration_sec = probe_media_metadata(audio_path)
+                analyzed_duration = duration_sec
+            vocal_peaks = []
+
         return IngestResult(
             source_id=local_path.stem,
             source_url="",
@@ -498,8 +755,12 @@ def fetch_audio_and_signals(
             audio_path=audio_path,
             title=title,
             duration_sec=duration_sec,
+            analysis_start_sec=eff_start,
+            analysis_end_sec=resolved_end,
+            analyzed_duration_sec=analyzed_duration,
             heatmap_peaks=[],
             vocal_peaks=vocal_peaks,
+            has_audio=has_audio,
         )
 
     meta = fetch_youtube_metadata(resolved, ingest_cfg=cfg.ingest)
@@ -508,28 +769,95 @@ def fetch_audio_and_signals(
     title = str(meta.get("title") or meta.get("fulltitle") or stem)
     duration_sec = _parse_finite_float(meta.get("duration")) or 0.0
     duration_sec = max(0.0, duration_sec)
+    eff_start, resolved_end = _resolve_trimmed_window(
+        eff_start, eff_end, duration_sec, is_trimmed
+    )
+
+    if is_trimmed:
+        if resolved_end is not None:
+            pre_analyzed_dur = max(0.0, resolved_end - eff_start)
+        elif duration_sec > eff_start:
+            pre_analyzed_dur = max(0.0, duration_sec - eff_start)
+        else:
+            pre_analyzed_dur = 1.0
+    else:
+        pre_analyzed_dur = duration_sec
 
     audio_path = work_dir / f"{stem}.{cfg.ingest.audio_format}"
+    meta_audio = _meta_has_audio_stream(meta)
+    has_audio = True
     raw_audio_path: Path | None = None
-    try:
-        raw_audio_path = _download_lightest_audio(
-            resolved, work_dir, stem, ingest_cfg=cfg.ingest
-        )
-        transcode_to_whisper_mp3(raw_audio_path, audio_path, cfg.ingest)
-    finally:
-        if raw_audio_path is not None and raw_audio_path != audio_path:
-            raw_audio_path.unlink(missing_ok=True)
 
-    if duration_sec <= 0.0:
-        _, duration_sec = probe_media_metadata(audio_path)
+    if meta_audio is False:
+        has_audio = False
+        _synthesize_silent_mp3(
+            audio_path,
+            cfg.ingest,
+            pre_analyzed_dur if pre_analyzed_dur > 0.0 else 1.0,
+        )
+    else:
+        try:
+            raw_audio_path = _download_lightest_audio(
+                resolved,
+                work_dir,
+                stem,
+                ingest_cfg=cfg.ingest,
+                start_sec=eff_start if is_trimmed else None,
+                end_sec=resolved_end if is_trimmed else None,
+            )
+            if probe_has_audio_stream(raw_audio_path):
+                transcode_to_whisper_mp3(raw_audio_path, audio_path, cfg.ingest)
+            else:
+                has_audio = False
+                _synthesize_silent_mp3(
+                    audio_path,
+                    cfg.ingest,
+                    pre_analyzed_dur if pre_analyzed_dur > 0.0 else 1.0,
+                )
+        except IngestError as exc:
+            if _is_missing_audio_format_error(exc):
+                has_audio = False
+                _synthesize_silent_mp3(
+                    audio_path,
+                    cfg.ingest,
+                    pre_analyzed_dur if pre_analyzed_dur > 0.0 else 1.0,
+                )
+            else:
+                raise
+        finally:
+            if raw_audio_path is not None and raw_audio_path != audio_path:
+                raw_audio_path.unlink(missing_ok=True)
+
+    if is_trimmed:
+        if resolved_end is not None:
+            analyzed_duration = max(0.0, resolved_end - eff_start)
+        else:
+            _, analyzed_duration = probe_media_metadata(audio_path)
+            resolved_end = eff_start + analyzed_duration if analyzed_duration > 0.0 else None
+    else:
+        if duration_sec <= 0.0:
+            _, duration_sec = probe_media_metadata(audio_path)
+        analyzed_duration = duration_sec
 
     dur_bound = duration_sec if duration_sec > 0.0 else None
     heatmap_peaks = parse_heatmap_peaks(meta.get("heatmap"), duration_sec=dur_bound)
-    vocal_peaks = extract_vocal_peaks(
-        audio_path,
-        sample_rate=cfg.ingest.audio_sample_rate,
-        duration_sec=dur_bound,
-    )
+    if is_trimmed:
+        heatmap_peaks = [
+            peak
+            for peak in heatmap_peaks
+            if peak.end > eff_start and (resolved_end is None or peak.start < resolved_end)
+        ]
+
+    if has_audio:
+        vocal_peaks = extract_vocal_peaks(
+            audio_path,
+            sample_rate=cfg.ingest.audio_sample_rate,
+            duration_sec=analyzed_duration if analyzed_duration > 0.0 else None,
+        )
+        vocal_peaks = _offset_vocal_peaks(vocal_peaks, eff_start)
+    else:
+        vocal_peaks = []
+
     return IngestResult(
         source_id=raw_id or stem,
         source_url=resolved,
@@ -537,9 +865,69 @@ def fetch_audio_and_signals(
         audio_path=audio_path,
         title=title,
         duration_sec=duration_sec,
+        analysis_start_sec=eff_start,
+        analysis_end_sec=resolved_end,
+        analyzed_duration_sec=analyzed_duration,
         heatmap_peaks=heatmap_peaks,
         vocal_peaks=vocal_peaks,
+        has_audio=has_audio,
     )
+
+
+def fetch_visual_analysis_proxy(
+    source: str,
+    work_dir: Path,
+    *,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    settings: AppSettings | None = None,
+) -> Path:
+    """Return local media directly or download a <=360p visual proxy for remote URLs."""
+    eff_start, eff_end, is_trimmed = _validate_analysis_bounds(start_sec, end_sec)
+    kind, resolved = _resolve_source(source)
+    if kind == "local":
+        return Path(resolved)
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cfg = settings if settings is not None else load_settings()
+    stem = _url_hash_stem(resolved)
+    proxy_prefix = f"{stem}_proxy360."
+    for stale in work_dir.glob(f"{proxy_prefix}*"):
+        if stale.is_file():
+            stale.unlink(missing_ok=True)
+
+    section_args: list[str] = []
+    if is_trimmed:
+        end_spec = f"{float(eff_end):.3f}" if eff_end is not None else "inf"
+        section_args = [
+            "--download-sections",
+            f"*{eff_start:.3f}-{end_spec}",
+            "--force-overwrites",
+        ]
+
+    proxy_template = work_dir / f"{stem}_proxy360.%(ext)s"
+    cmd = [
+        _resolve_binary("yt-dlp"),
+        "--no-playlist",
+        *_build_ytdlp_cookie_args(cfg.ingest),
+        "-f",
+        _VISUAL_PROXY_FORMAT,
+        *section_args,
+        "-o",
+        str(proxy_template),
+        resolved,
+    ]
+    _run_subprocess(cmd, text=True)
+
+    candidates = [
+        p
+        for p in sorted(work_dir.glob(f"{proxy_prefix}*"))
+        if p.is_file() and p.suffix.lower() not in _INCOMPLETE_SUFFIXES and p.stat().st_size > 0
+    ]
+    if not candidates:
+        raise IngestError(f"yt-dlp did not produce a visual proxy file for {resolved}")
+    return candidates[0]
 
 
 def download_clip_section(
@@ -613,9 +1001,11 @@ __all__ = [
     "download_clip_section",
     "extract_vocal_peaks",
     "fetch_audio_and_signals",
+    "fetch_visual_analysis_proxy",
     "fetch_youtube_metadata",
     "is_remote_url",
     "parse_heatmap_peaks",
+    "probe_has_audio_stream",
     "probe_media_metadata",
     "transcode_to_whisper_mp3",
 ]

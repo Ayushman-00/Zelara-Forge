@@ -14,14 +14,17 @@ from pydantic import ValidationError
 from src.config import AppSettings, TranscriptionConfig
 from src.contracts import Transcript
 from src.transcribe import (
+    SUPPORTED_IMPORTED_AUDIO_EXTENSIONS,
     AudioChunk,
     SilenceSpan,
+    build_whisper_prompt,
     detect_silences,
     merge_chunk_transcripts,
     plan_silence_chunks,
     probe_audio_info,
     split_audio_chunks,
     transcribe_audio,
+    transcribe_imported_audio,
 )
 
 
@@ -447,3 +450,292 @@ def test_merge_chunk_transcripts_clamps_boundary_jitter_and_nested_words() -> No
     assert merged.segments[1].end == pytest.approx(10.4)
     assert [seg.id for seg in merged.segments] == [0, 1]
     assert merged.duration_sec == pytest.approx(20.0)
+
+
+def test_build_whisper_prompt_normalizes_dedupes_and_caps_length() -> None:
+    assert build_whisper_prompt(None) is None
+    assert build_whisper_prompt([]) is None
+    assert build_whisper_prompt(["   ", "\t\n"]) is None
+
+    prompt = build_whisper_prompt(
+        ["  Zelara   Forge  ", "zelara forge", "FFmpeg", "ffmpeg", "Groq", ""]
+    )
+    assert prompt == "Zelara Forge, FFmpeg, Groq"
+
+    assert build_whisper_prompt("  Whisper, Groq, whisper ") == "Whisper, Groq"
+
+    many_terms = [f"TechnicalTerm_{i:03d}" for i in range(100)]
+    capped = build_whisper_prompt(many_terms)
+    assert capped is not None
+    assert len(capped) <= 800
+    assert not capped.endswith(",")
+
+
+def test_transcribe_audio_custom_vocabulary_prompt_and_omission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audio_file = tmp_path / "vocab.mp3"
+    audio_file.write_bytes(b"ID3-synthetic-vocab-mp3")
+
+    fake_response = SimpleNamespace(
+        text="Zelara uses Groq",
+        language="en",
+        duration=2.0,
+        segments=[{"id": 0, "start": 0.1, "end": 1.9, "text": "Zelara uses Groq"}],
+        words=[
+            {"word": "Zelara", "start": 0.1, "end": 0.6},
+            {"word": "uses", "start": 0.7, "end": 1.1},
+            {"word": "Groq", "start": 1.2, "end": 1.9},
+        ],
+    )
+    fake_client = _RecordingGroqClient([fake_response, fake_response, fake_response])
+    monkeypatch.setattr(groq, "Groq", lambda *, api_key: fake_client)
+
+    # Empty vocab -> prompt kwarg omitted
+    transcribe_audio(audio_file, "gsk_vocab")
+    assert "prompt" not in fake_client.calls[0]
+
+    # Settings vocabulary fallback
+    settings = AppSettings(
+        _env_file=None,
+        transcription=TranscriptionConfig(
+            custom_vocabulary=("Zelara Forge", "FFmpeg", "zelara forge")
+        ),
+    )
+    transcribe_audio(audio_file, "gsk_vocab", settings=settings)
+    assert fake_client.calls[1]["prompt"] == "Zelara Forge, FFmpeg"
+
+    # Explicit custom_vocabulary kwarg overrides settings
+    transcribe_audio(
+        audio_file,
+        "gsk_vocab",
+        settings=settings,
+        custom_vocabulary=["MediaPipe", "Groq", "mediapipe"],
+    )
+    assert fake_client.calls[2]["prompt"] == "MediaPipe, Groq"
+
+
+def test_transcribe_audio_timestamp_offset_single_and_multi_chunk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Single chunk with offset
+    single_mp3 = tmp_path / "trimmed_single.mp3"
+    single_mp3.write_bytes(b"ID3-trimmed")
+    single_resp = SimpleNamespace(
+        text="hello offset",
+        language="en",
+        duration=4.0,
+        segments=[{"id": 0, "start": 0.5, "end": 3.5, "text": "hello offset"}],
+        words=[
+            {"word": "hello", "start": 0.5, "end": 1.2},
+            {"word": "offset", "start": 1.5, "end": 3.5},
+        ],
+    )
+    single_client = _RecordingGroqClient([single_resp])
+    monkeypatch.setattr(groq, "Groq", lambda *, api_key: single_client)
+
+    tr_single = transcribe_audio(
+        single_mp3,
+        "gsk_offset",
+        timestamp_offset_sec=1200.0,
+        custom_vocabulary=["Groq"],
+    )
+    assert single_client.calls[0]["prompt"] == "Groq"
+    assert tr_single.words[0].start == pytest.approx(1200.5)
+    assert tr_single.words[1].end == pytest.approx(1203.5)
+    assert tr_single.segments[0].start == pytest.approx(1200.5)
+    assert tr_single.segments[0].end == pytest.approx(1203.5)
+    assert tr_single.duration_sec == pytest.approx(1204.0)
+
+    # 2. Real FFmpeg multi-chunk with offset + custom_vocabulary
+    mp3_path = _generate_mp3_with_silences(tmp_path / "offset_multi.mp3")
+    chunk_responses = [
+        SimpleNamespace(
+            text="part one",
+            language="en",
+            duration=3.5,
+            segments=[{"id": 0, "start": 0.2, "end": 2.9, "text": "part one"}],
+            words=[
+                {"word": "part", "start": 0.2, "end": 1.0},
+                {"word": "one", "start": 1.1, "end": 2.9},
+            ],
+        ),
+        SimpleNamespace(
+            text="part two",
+            language="en",
+            duration=4.0,
+            segments=[{"id": 0, "start": 0.5, "end": 3.4, "text": "part two"}],
+            words=[
+                {"word": "part", "start": 0.5, "end": 1.5},
+                {"word": "two", "start": 1.6, "end": 3.4},
+            ],
+        ),
+        SimpleNamespace(
+            text="part three",
+            language="en",
+            duration=3.5,
+            segments=[{"id": 0, "start": 0.5, "end": 3.2, "text": "part three"}],
+            words=[
+                {"word": "part", "start": 0.5, "end": 1.4},
+                {"word": "three", "start": 1.5, "end": 3.2},
+            ],
+        ),
+    ]
+    multi_client = _RecordingGroqClient(chunk_responses)
+    monkeypatch.setattr(groq, "Groq", lambda *, api_key: multi_client)
+
+    tr_multi = transcribe_audio(
+        mp3_path,
+        "gsk_offset_multi",
+        max_file_bytes=20_000,
+        target_chunk_bytes=18_000,
+        timestamp_offset_sec=1800.0,
+        custom_vocabulary=["Zelara", "Whisper"],
+    )
+    assert len(multi_client.calls) == 3
+    assert all(call["prompt"] == "Zelara, Whisper" for call in multi_client.calls)
+    assert tr_multi.words[0].start == pytest.approx(1800.2, abs=0.05)
+    assert tr_multi.words[2].start == pytest.approx(1804.0, abs=0.1)
+    assert tr_multi.words[4].start == pytest.approx(1808.0, abs=0.1)
+    assert tr_multi.segments[1].start == pytest.approx(1804.0, abs=0.1)
+    assert tr_multi.segments[2].start == pytest.approx(1808.0, abs=0.1)
+    assert tr_multi.duration_sec == pytest.approx(1811.0, abs=0.3)
+
+    for bad_offset in (-0.5, float("nan"), True):
+        with pytest.raises(ValueError):
+            transcribe_audio(
+                single_mp3,
+                "gsk_offset",
+                timestamp_offset_sec=bad_offset,  # type: ignore[arg-type]
+            )
+
+
+def test_transcribe_audio_has_audio_false_skips_groq_and_returns_empty_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    silent_mp3 = tmp_path / "silent_16k.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono:d=2.5",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-b:a",
+            "32k",
+            str(silent_mp3),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    def _fail_groq(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Groq client must not be instantiated when has_audio=False")
+
+    monkeypatch.setattr(groq, "Groq", _fail_groq)
+
+    transcript = transcribe_audio(
+        silent_mp3,
+        "",
+        source_id="silent-src",
+        language="fr",
+        timestamp_offset_sec=10.0,
+        has_audio=False,
+    )
+    assert transcript.source_id == "silent-src"
+    assert transcript.language == "fr"
+    assert transcript.duration_sec == pytest.approx(12.5, abs=0.2)
+    assert transcript.segments == []
+    assert transcript.words == []
+    assert transcript.text == ""
+
+
+def test_transcribe_imported_audio_transcodes_probes_duration_and_runs_groq(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert ".wav" in SUPPORTED_IMPORTED_AUDIO_EXTENSIONS
+    assert ".flac" in SUPPORTED_IMPORTED_AUDIO_EXTENSIONS
+
+    wav_src = tmp_path / "narration.wav"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=3.0",
+            "-ac",
+            "2",
+            str(wav_src),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    fake_response = SimpleNamespace(
+        text="Imported narration track",
+        language="en",
+        duration=3.0,
+        segments=[{"id": 0, "start": 0.1, "end": 2.9, "text": "Imported narration track"}],
+        words=[
+            {"word": "Imported", "start": 0.1, "end": 0.9},
+            {"word": "narration", "start": 1.0, "end": 1.9},
+            {"word": "track", "start": 2.0, "end": 2.9},
+        ],
+    )
+    fake_client = _RecordingGroqClient([fake_response, fake_response])
+    monkeypatch.setattr(groq, "Groq", lambda *, api_key: fake_client)
+
+    work_dir = tmp_path / "imp_work"
+    transcript, duration_sec = transcribe_imported_audio(
+        wav_src,
+        "gsk_imported",
+        work_dir=work_dir,
+        custom_vocabulary=["Zelara", "Studio"],
+    )
+
+    assert duration_sec == pytest.approx(3.0, abs=0.25)
+    assert transcript.source_id == "narration"
+    assert transcript.text == "Imported narration track"
+    assert [w.word for w in transcript.words] == ["Imported", "narration", "track"]
+    assert len(fake_client.calls) == 1
+    assert fake_client.calls[0]["model"] == "whisper-large-v3-turbo"
+    assert fake_client.calls[0]["prompt"] == "Zelara, Studio"
+
+    transcoded_mp3 = work_dir / "narration_imported_16k.mp3"
+    assert transcoded_mp3.is_file()
+    mp3_dur, _, _ = probe_audio_info(transcoded_mp3)
+    assert mp3_dur == pytest.approx(duration_sec)
+
+    # Without work_dir, transcoding uses a temporary directory cleanly.
+    transcript_tmp, dur_tmp = transcribe_imported_audio(wav_src, "gsk_imported")
+    assert dur_tmp == pytest.approx(3.0, abs=0.25)
+    assert transcript_tmp.text == "Imported narration track"
+
+    bad_ext = tmp_path / "video.mp4"
+    bad_ext.write_bytes(b"mp4")
+    with pytest.raises(ValueError, match="Unsupported imported audio format"):
+        transcribe_imported_audio(bad_ext, "gsk_imported")
+    with pytest.raises(FileNotFoundError):
+        transcribe_imported_audio(tmp_path / "missing.wav", "gsk_imported")
+    with pytest.raises(ValueError, match="GROQ_API_KEY"):
+        transcribe_imported_audio(wav_src, "   ")
+

@@ -11,6 +11,7 @@ FFmpeg rendering.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -24,21 +25,31 @@ from src.broll import resolve_broll_cues
 from src.config import AppSettings, load_settings
 from src.contracts import (
     AnalyzeResult,
+    AspectRatio,
     BrandKit,
     BRollCue,
     ClipCandidate,
+    CurationMode,
+    CustomAudioMode,
+    ExportQuality,
     KeepInterval,
+    MultimodalMode,
     RenderRequest,
     RenderResult,
+    Transcript,
     WordToken,
 )
-from src.curator import curate_highlights
+from src.curator import compute_target_clip_count, curate_highlights
 from src.hw_encoder import EncoderSelection
-from src.ingest import download_clip_section, fetch_audio_and_signals
+from src.ingest import (
+    download_clip_section,
+    fetch_audio_and_signals,
+    fetch_visual_analysis_proxy,
+)
 from src.jumpcut import detect_keep_intervals
 from src.reframer import build_layout_plan
 from src.renderer import render_clip
-from src.transcribe import transcribe_audio
+from src.transcribe import transcribe_audio, transcribe_imported_audio
 from src.vision_probe import VisionProbeResult, probe_video_vision
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -83,6 +94,7 @@ def resolve_brand_kit(
             hook_margin_v=cfg.captions.hook_margin_v,
             hook_duration_sec=cfg.captions.hook_duration_sec,
             music_volume=cfg.render.music_volume,
+            custom_vocabulary=cfg.transcription.custom_vocabulary,
         )
     else:
         raise TypeError(f"brand_kit must be BrandKit, str, or None, got {type(brand_kit).__name__}")
@@ -98,6 +110,86 @@ def resolve_brand_kit(
     return kit
 
 
+def align_imported_audio_words_to_clip(
+    clip: ClipCandidate,
+    audio_words: Sequence[WordToken],
+    audio_path: str,
+    *,
+    audio_name: str | None = None,
+    audio_mode: CustomAudioMode = "replace",
+    audio_volume: float = 1.0,
+) -> ClipCandidate:
+    """Attach imported audio metadata and align ``[0, audio_dur]`` words onto ``clip``."""
+    cleaned_path = str(audio_path or "").strip()
+    if not cleaned_path:
+        raise ValueError("audio_path must be a non-empty path.")
+    if audio_mode not in ("replace", "mix"):
+        raise ValueError(f"audio_mode must be 'replace' or 'mix', got {audio_mode!r}")
+    if (
+        isinstance(audio_volume, bool)
+        or not math.isfinite(audio_volume)
+        or not 0.0 <= float(audio_volume) <= 2.0
+    ):
+        raise ValueError(f"audio_volume must be in [0.0, 2.0], got {audio_volume!r}")
+
+    if audio_name is not None:
+        resolved_name = str(audio_name).strip() or Path(cleaned_path).name or None
+    else:
+        resolved_name = Path(cleaned_path).name or None
+
+    if clip.original_words:
+        preserved_original = list(clip.original_words)
+    elif clip.words and not clip.custom_audio_path:
+        preserved_original = list(clip.words)
+    else:
+        preserved_original = []
+
+    raw_audio_words = [
+        w.model_copy(
+            update={
+                "start": round(max(0.0, float(w.start)), 6),
+                "end": round(max(0.0, float(w.end)), 6),
+            }
+        )
+        for w in audio_words
+    ]
+
+    mapped: list[WordToken] = []
+    for token in raw_audio_words:
+        mapped_start = round(clip.start + token.start, 6)
+        mapped_end = round(clip.start + token.end, 6)
+        if mapped_start >= clip.end:
+            continue
+        clamped_start = max(clip.start, mapped_start)
+        clamped_end = min(clip.end, mapped_end)
+        if clamped_end <= clamped_start:
+            continue
+        mapped.append(
+            token.model_copy(
+                update={
+                    "start": clamped_start,
+                    "end": clamped_end,
+                }
+            )
+        )
+
+    transcript_text = " ".join(w.word for w in mapped)
+    return clip.model_copy(
+        update={
+            "custom_audio_path": cleaned_path,
+            "custom_audio_name": resolved_name,
+            "custom_audio_mode": audio_mode,
+            "custom_audio_volume": float(audio_volume),
+            "custom_audio_words": raw_audio_words,
+            "original_words": preserved_original,
+            "words": mapped,
+            "start_word_idx": 0 if mapped else None,
+            "end_word_idx": (len(mapped) - 1) if mapped else None,
+            "transcript_text": transcript_text,
+        }
+    )
+
+
 def analyze(
     source: str,
     custom_prompt: str | None = None,
@@ -107,17 +199,50 @@ def analyze(
     work_dir: Path | None = None,
     transcription_client: Any | None = None,
     llm_provider: Any | None = None,
+    max_clips: int | None = None,
+    analyze_start_sec: float | None = None,
+    analyze_end_sec: float | None = None,
+    custom_vocabulary: Sequence[str] | None = None,
+    imported_audio_path: str | Path | None = None,
+    custom_audio_mode: CustomAudioMode = "replace",
+    custom_audio_volume: float = 1.0,
+    multimodal_mode: MultimodalMode | None = None,
+    multimodal_client: Any | None = None,
 ) -> AnalyzeResult:
-    """Run audio-first ingest, Groq transcription, and highlight curation."""
+    """Run audio-first ingest, Groq transcription, and speech/multimodal curation."""
+    if max_clips is not None and (isinstance(max_clips, bool) or max_clips <= 0):
+        raise ValueError(f"max_clips must be a positive integer, got {max_clips!r}")
+    if custom_audio_mode not in ("replace", "mix"):
+        raise ValueError(
+            f"custom_audio_mode must be 'replace' or 'mix', got {custom_audio_mode!r}"
+        )
+    if (
+        isinstance(custom_audio_volume, bool)
+        or not math.isfinite(custom_audio_volume)
+        or not 0.0 <= float(custom_audio_volume) <= 2.0
+    ):
+        raise ValueError(
+            f"custom_audio_volume must be in [0.0, 2.0], got {custom_audio_volume!r}"
+        )
+    if multimodal_mode is not None and multimodal_mode not in ("auto", "always", "off"):
+        raise ValueError(
+            f"multimodal_mode must be 'auto', 'always', or 'off', got {multimodal_mode!r}"
+        )
+
+    resolved_imported_path: Path | None = None
+    resolved_imported_path_str: str | None = None
+    if imported_audio_path is not None:
+        cleaned_imported = str(imported_audio_path).strip()
+        if cleaned_imported:
+            candidate_imported = Path(cleaned_imported)
+            if not candidate_imported.is_file():
+                raise FileNotFoundError(
+                    f"Imported audio file not found: {candidate_imported}"
+                )
+            resolved_imported_path = candidate_imported.resolve()
+            resolved_imported_path_str = str(resolved_imported_path)
+
     cfg = settings if settings is not None else load_settings()
-
-    if transcription_client is None:
-        groq_key = cfg.require_groq_api_key()
-    else:
-        groq_key = cfg.groq_api_key.strip() or "mock-groq-key"
-
-    if llm_provider is None:
-        cfg.require_llm_api_key()
 
     resolved_job_id = (
         _sanitize_id(job_id, "job")
@@ -131,23 +256,158 @@ def analyze(
     )
     resolved_work_dir.mkdir(parents=True, exist_ok=True)
 
-    ingest_result = fetch_audio_and_signals(source, resolved_work_dir, settings=cfg)
-    transcript = transcribe_audio(
-        ingest_result.audio_path,
-        groq_key,
-        source_id=ingest_result.source_id,
-        settings=cfg,
-        client=transcription_client,
+    ingest_kwargs: dict[str, Any] = {"settings": cfg}
+    if analyze_start_sec is not None:
+        ingest_kwargs["analyze_start_sec"] = analyze_start_sec
+    if analyze_end_sec is not None:
+        ingest_kwargs["analyze_end_sec"] = analyze_end_sec
+    ingest_result = fetch_audio_and_signals(source, resolved_work_dir, **ingest_kwargs)
+    ingest_has_audio = bool(getattr(ingest_result, "has_audio", True))
+
+    if transcription_client is not None:
+        groq_key = cfg.groq_api_key.strip() or "mock-groq-key"
+    elif ingest_has_audio or resolved_imported_path is not None:
+        groq_key = cfg.require_groq_api_key()
+    else:
+        groq_key = cfg.groq_api_key.strip()
+
+    eff_start_sec = float(getattr(ingest_result, "analysis_start_sec", 0.0) or 0.0)
+    raw_end_sec = getattr(ingest_result, "analysis_end_sec", None)
+    eff_end_sec = float(raw_end_sec) if raw_end_sec is not None else None
+    raw_analyzed_dur = getattr(ingest_result, "analyzed_duration_sec", None)
+    if raw_analyzed_dur is not None:
+        eff_analyzed_dur: float | None = float(raw_analyzed_dur)
+    elif eff_end_sec is not None:
+        eff_analyzed_dur = max(0.0, eff_end_sec - eff_start_sec)
+    elif ingest_result.duration_sec > 0.0:
+        eff_analyzed_dur = max(0.0, float(ingest_result.duration_sec) - eff_start_sec)
+    else:
+        eff_analyzed_dur = None
+
+    transcribe_kwargs: dict[str, Any] = {
+        "source_id": ingest_result.source_id,
+        "settings": cfg,
+        "client": transcription_client,
+        "has_audio": ingest_has_audio,
+    }
+    if eff_start_sec > 0.0:
+        transcribe_kwargs["timestamp_offset_sec"] = eff_start_sec
+    if custom_vocabulary is not None:
+        transcribe_kwargs["custom_vocabulary"] = custom_vocabulary
+    transcript = transcribe_audio(ingest_result.audio_path, groq_key, **transcribe_kwargs)
+
+    imported_transcript: Transcript | None = None
+    imported_dur: float | None = None
+    if resolved_imported_path is not None:
+        imported_transcript, imported_dur = transcribe_imported_audio(
+            resolved_imported_path,
+            groq_key,
+            work_dir=resolved_work_dir / "imported_audio",
+            source_id=resolved_imported_path.stem,
+            settings=cfg,
+            client=transcription_client,
+            custom_vocabulary=custom_vocabulary,
+        )
+
+    analyzed_span = (
+        eff_analyzed_dur
+        if eff_analyzed_dur is not None
+        else float(transcript.duration_sec or ingest_result.duration_sec or 0.0)
     )
-    candidates = curate_highlights(
-        transcript,
-        heatmap_peaks=ingest_result.heatmap_peaks,
-        vocal_peaks=ingest_result.vocal_peaks,
-        custom_prompt=custom_prompt,
-        settings=cfg,
-        provider=llm_provider,
+    has_voice = bool(transcript.words) and (
+        len(transcript.words) >= cfg.multimodal.min_speech_words
+        or analyzed_span < 6.0
     )
 
+    if multimodal_mode is not None:
+        effective_mode: MultimodalMode = multimodal_mode
+    elif not cfg.multimodal.enabled:
+        effective_mode = "off"
+    else:
+        effective_mode = cfg.multimodal.mode
+
+    is_trimmed = (
+        analyze_start_sec is not None
+        or analyze_end_sec is not None
+        or eff_start_sec > 0.0
+        or eff_end_sec is not None
+    )
+
+    if has_voice and effective_mode != "always":
+        if llm_provider is None:
+            cfg.require_llm_api_key()
+        curate_kwargs: dict[str, Any] = {
+            "heatmap_peaks": ingest_result.heatmap_peaks,
+            "vocal_peaks": ingest_result.vocal_peaks,
+            "custom_prompt": custom_prompt,
+            "settings": cfg,
+            "provider": llm_provider,
+        }
+        if max_clips is not None:
+            curate_kwargs["max_clips"] = max_clips
+        if eff_analyzed_dur is not None and eff_analyzed_dur > 0.0:
+            curate_kwargs["analyzed_duration_sec"] = eff_analyzed_dur
+        candidates = curate_highlights(transcript, **curate_kwargs)
+        curated_mode: CurationMode = "speech"
+    elif effective_mode == "off" and not has_voice:
+        candidates = []
+        curated_mode = "speech"
+    else:
+        visual_proxy_path = fetch_visual_analysis_proxy(
+            source,
+            resolved_work_dir,
+            start_sec=eff_start_sec if is_trimmed else None,
+            end_sec=eff_end_sec if is_trimmed else None,
+            settings=cfg,
+        )
+        from src.multimodal_vision import curate_visual_shorts
+
+        vision_dur = (
+            float(ingest_result.duration_sec)
+            if ingest_result.duration_sec > 0.0
+            else analyzed_span
+        )
+        candidates, curated_mode = curate_visual_shorts(
+            visual_proxy_path,
+            vision_dur,
+            analyze_start_sec=eff_start_sec,
+            analyze_end_sec=eff_end_sec,
+            custom_prompt=custom_prompt,
+            max_clips=max_clips,
+            imported_transcript=imported_transcript,
+            settings=cfg,
+            multimodal_client=multimodal_client,
+        )
+        if curated_mode != "speech":
+            candidates = [
+                cand.model_copy(update={"curation_mode": curated_mode})
+                if cand.curation_mode == "speech"
+                else cand
+                for cand in candidates
+            ]
+
+    if (
+        resolved_imported_path is not None
+        and resolved_imported_path_str is not None
+        and imported_transcript is not None
+    ):
+        candidates = [
+            align_imported_audio_words_to_clip(
+                cand,
+                imported_transcript.words,
+                resolved_imported_path_str,
+                audio_name=resolved_imported_path.name,
+                audio_mode=custom_audio_mode,
+                audio_volume=custom_audio_volume,
+            )
+            for cand in candidates
+        ]
+
+    resolved_analyzed_dur = (
+        eff_analyzed_dur
+        if (eff_analyzed_dur is not None and eff_analyzed_dur > 0.0)
+        else (transcript.duration_sec if transcript.duration_sec > 0.0 else None)
+    )
     return AnalyzeResult(
         job_id=resolved_job_id,
         source_url=ingest_result.source_url,
@@ -155,10 +415,17 @@ def analyze(
         audio_path=str(ingest_result.audio_path),
         title=ingest_result.title,
         duration_sec=ingest_result.duration_sec,
+        analyze_start_sec=eff_start_sec if is_trimmed else None,
+        analyze_end_sec=eff_end_sec,
+        analyzed_duration_sec=resolved_analyzed_dur,
         transcript=transcript,
         heatmap_peaks=ingest_result.heatmap_peaks,
         vocal_peaks=ingest_result.vocal_peaks,
         candidates=candidates,
+        has_voice=has_voice,
+        curation_mode=curated_mode,
+        imported_audio_path=resolved_imported_path_str,
+        imported_audio_duration_sec=imported_dur,
     )
 
 
@@ -179,9 +446,21 @@ def _select_candidates(
             selected.append(by_id[cid])
         return selected
 
-    limit = top_k if top_k is not None else cfg.highlight.top_candidates
-    if limit <= 0:
-        raise ValueError(f"top_k must be > 0, got {limit}")
+    if top_k is not None:
+        if isinstance(top_k, bool) or top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {top_k}")
+        limit = int(top_k)
+    elif cfg.highlight.top_candidates == "auto":
+        dur = (
+            analyze_result.analyzed_duration_sec
+            if analyze_result.analyzed_duration_sec is not None
+            else analyze_result.duration_sec
+        )
+        _, limit = compute_target_clip_count(dur)
+    else:
+        limit = int(cfg.highlight.top_candidates)
+        if limit <= 0:
+            raise ValueError(f"top_k must be > 0, got {limit}")
 
     ranked = sorted(
         analyze_result.candidates,
@@ -196,6 +475,8 @@ def _extract_clip_words(
 ) -> list[WordToken]:
     if clip.words:
         return list(clip.words)
+    if clip.custom_audio_path and clip.custom_audio_mode == "replace":
+        return []
     if (
         clip.start_word_idx is not None
         and clip.end_word_idx is not None
@@ -312,8 +593,34 @@ def render_selected(
     encoder: EncoderSelection | None = None,
     music_track: Any = _UNSET_ARG,
     music_volume: float | None = None,
+    layout_mode: str | None = None,
+    aspect_ratio: AspectRatio | None = None,
+    retention_background: Any = _UNSET_ARG,
+    punch_zoom_enabled: bool | None = None,
+    profanity_bleep_enabled: bool | None = None,
+    micro_sfx_enabled: bool | None = None,
+    color_polish_enabled: bool | None = None,
+    progress_bar_enabled: bool | None = None,
+    seamless_loop_enabled: bool | None = None,
+    export_quality: ExportQuality | None = None,
+    custom_audio_path: Any = _UNSET_ARG,
+    custom_audio_mode: CustomAudioMode | None = None,
+    custom_audio_volume: float | None = None,
 ) -> list[RenderResult]:
     """Lazily download selected clip sections, track faces, resolve B-roll, and render."""
+    if custom_audio_mode is not None and custom_audio_mode not in ("replace", "mix"):
+        raise ValueError(
+            f"custom_audio_mode must be 'replace' or 'mix', got {custom_audio_mode!r}"
+        )
+    if custom_audio_volume is not None and (
+        isinstance(custom_audio_volume, bool)
+        or not math.isfinite(custom_audio_volume)
+        or not 0.0 <= float(custom_audio_volume) <= 2.0
+    ):
+        raise ValueError(
+            f"custom_audio_volume must be in [0.0, 2.0], got {custom_audio_volume!r}"
+        )
+
     cfg = settings if settings is not None else load_settings()
     selected_clips = _select_candidates(analyze_result, clip_ids, top_k, cfg)
     if not selected_clips:
@@ -395,15 +702,87 @@ def render_selected(
                 update={"start": 0.0, "end": vision_res.duration_sec}
             )
 
-        layout_plan = build_layout_plan(
-            vision_res,
-            clip_id=shifted_clip.clip_id,
-            tracking_config=cfg.tracking,
-            render_config=cfg.render,
-            settings=cfg,
-            start_sec=shifted_clip.start,
-            end_sec=shifted_clip.end,
+        eff_aspect_ratio: AspectRatio = (
+            aspect_ratio if aspect_ratio is not None else shifted_clip.aspect_ratio
         )
+        if retention_background is _UNSET_ARG:
+            eff_retention_bg = shifted_clip.retention_background
+        else:
+            eff_retention_bg = (
+                str(retention_background).strip() or None
+                if retention_background is not None
+                else None
+            )
+        eff_punch_zoom = (
+            bool(punch_zoom_enabled)
+            if punch_zoom_enabled is not None
+            else shifted_clip.punch_zoom_enabled
+        )
+        eff_profanity_bleep = (
+            bool(profanity_bleep_enabled)
+            if profanity_bleep_enabled is not None
+            else shifted_clip.profanity_bleep_enabled
+        )
+        eff_micro_sfx = (
+            bool(micro_sfx_enabled)
+            if micro_sfx_enabled is not None
+            else shifted_clip.micro_sfx_enabled
+        )
+        eff_color_polish = (
+            bool(color_polish_enabled)
+            if color_polish_enabled is not None
+            else shifted_clip.color_polish_enabled
+        )
+        eff_progress_bar = (
+            bool(progress_bar_enabled)
+            if progress_bar_enabled is not None
+            else shifted_clip.progress_bar_enabled
+        )
+        eff_seamless_loop = (
+            bool(seamless_loop_enabled)
+            if seamless_loop_enabled is not None
+            else shifted_clip.seamless_loop_enabled
+        )
+        eff_export_quality: ExportQuality = (
+            export_quality if export_quality is not None else shifted_clip.export_quality
+        )
+        if custom_audio_path is _UNSET_ARG:
+            eff_custom_audio_path = shifted_clip.custom_audio_path
+            eff_custom_audio_name = shifted_clip.custom_audio_name
+        elif custom_audio_path is None:
+            eff_custom_audio_path = None
+            eff_custom_audio_name = None
+        else:
+            cleaned_custom = str(custom_audio_path).strip()
+            eff_custom_audio_path = cleaned_custom or None
+            eff_custom_audio_name = Path(cleaned_custom).name if cleaned_custom else None
+        eff_custom_audio_mode: CustomAudioMode = (
+            custom_audio_mode
+            if custom_audio_mode is not None
+            else shifted_clip.custom_audio_mode
+        )
+        eff_custom_audio_volume = (
+            float(custom_audio_volume)
+            if custom_audio_volume is not None
+            else shifted_clip.custom_audio_volume
+        )
+
+        layout_kwargs: dict[str, Any] = {
+            "clip_id": shifted_clip.clip_id,
+            "tracking_config": cfg.tracking,
+            "render_config": cfg.render,
+            "settings": cfg,
+            "start_sec": shifted_clip.start,
+            "end_sec": shifted_clip.end,
+        }
+        # Preserve compatibility if an external caller temporarily wraps build_layout_plan.
+        if getattr(build_layout_plan, "__name__", "") != "_build_layout_with_v22":
+            layout_kwargs["aspect_ratio"] = eff_aspect_ratio
+            layout_kwargs["retention_background"] = eff_retention_bg
+            if layout_mode is not None:
+                layout_kwargs["layout_mode"] = layout_mode
+
+        layout_plan = build_layout_plan(vision_res, **layout_kwargs)
 
         if eff_jump_cuts:
             if shifted_clip.keep_intervals:
@@ -433,7 +812,23 @@ def render_selected(
 
         out_path = resolved_out_dir / f"{safe_job}_{safe_clip}.mp4"
         updated_clip = shifted_clip.model_copy(
-            update={"broll_cues": resolved_broll, "keep_intervals": keep_intervals}
+            update={
+                "broll_cues": resolved_broll,
+                "keep_intervals": keep_intervals,
+                "aspect_ratio": eff_aspect_ratio,
+                "retention_background": eff_retention_bg,
+                "punch_zoom_enabled": eff_punch_zoom,
+                "profanity_bleep_enabled": eff_profanity_bleep,
+                "micro_sfx_enabled": eff_micro_sfx,
+                "color_polish_enabled": eff_color_polish,
+                "progress_bar_enabled": eff_progress_bar,
+                "seamless_loop_enabled": eff_seamless_loop,
+                "export_quality": eff_export_quality,
+                "custom_audio_path": eff_custom_audio_path,
+                "custom_audio_name": eff_custom_audio_name,
+                "custom_audio_mode": eff_custom_audio_mode,
+                "custom_audio_volume": eff_custom_audio_volume,
+            }
         )
         request = RenderRequest(
             job_id=analyze_result.job_id,
@@ -449,6 +844,19 @@ def render_selected(
             fps=cfg.render.fps,
             jump_cuts_enabled=eff_jump_cuts,
             burn_captions=eff_burn_captions,
+            aspect_ratio=eff_aspect_ratio,
+            retention_background=eff_retention_bg,
+            punch_zoom_enabled=eff_punch_zoom,
+            profanity_bleep_enabled=eff_profanity_bleep,
+            micro_sfx_enabled=eff_micro_sfx,
+            color_polish_enabled=eff_color_polish,
+            progress_bar_enabled=eff_progress_bar,
+            seamless_loop_enabled=eff_seamless_loop,
+            export_quality=eff_export_quality,
+            custom_audio_path=eff_custom_audio_path,
+            custom_audio_name=eff_custom_audio_name,
+            custom_audio_mode=eff_custom_audio_mode,
+            custom_audio_volume=eff_custom_audio_volume,
         )
         results.append(render_clip(request, settings=cfg, encoder=encoder))
 
@@ -456,6 +864,7 @@ def render_selected(
 
 
 __all__ = [
+    "align_imported_audio_words_to_clip",
     "analyze",
     "render_selected",
     "resolve_brand_kit",

@@ -15,7 +15,22 @@ _PER_MESSAGE_OVERHEAD_TOKENS = 4
 _REQUEST_PRIMING_OVERHEAD_TOKENS = 3
 
 # Keys stripped from schema nodes when building Groq strict-mode JSON schemas.
-_STRIPPED_SCHEMA_KEYS = frozenset({"title", "default", "$schema", "$defs", "definitions"})
+# Strip numeric range bounds (`minimum`/`maximum`/...) because Groq strict-mode post-validates
+# them instead of constraining token generation, causing HTTP 400 `json_validate_failed` on
+# minor LLM score overshoot; Pydantic validators clamp/validate bounds locally after parsing.
+_STRIPPED_SCHEMA_KEYS = frozenset(
+    {
+        "title",
+        "default",
+        "$schema",
+        "$defs",
+        "definitions",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    }
+)
 
 
 class LLMConfigError(ValueError):
@@ -191,8 +206,10 @@ def build_strict_json_schema(response_model: type[BaseModel]) -> dict[str, Any]:
     - All ``$defs`` / ``$ref`` references are dereferenced inline (non-recursive models).
     - Every object node anywhere in the schema sets ``"additionalProperties": False`` and
       lists all keys of its ``"properties"`` map in ``"required"``.
-    - Unsupported strict-mode metadata keys (``"title"``, ``"default"``, ``"$defs"``)
-      are removed from schema nodes without touching field names inside ``"properties"``.
+    - Unsupported or erratic strict-mode metadata keys (``"title"``, ``"default"``,
+      ``"$defs"``, ``"minimum"``, ``"maximum"``, ``"exclusiveMinimum"``,
+      ``"exclusiveMaximum"``) are removed from schema nodes without touching field names
+      inside ``"properties"``.
     """
     if not (isinstance(response_model, type) and issubclass(response_model, BaseModel)):
         raise TypeError(
