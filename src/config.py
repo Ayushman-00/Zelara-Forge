@@ -9,7 +9,7 @@ import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from src.contracts import MultimodalMode
+from src.contracts import MasteringMode, MultimodalMode
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
@@ -26,6 +26,9 @@ class PathsConfig(_FrozenConfig):
     """Filesystem directory layout for pipeline artifacts and credentials."""
 
     downloads: Path = Path("downloads")
+    raw: Path = Path("raw")
+    output: Path = Path("output")
+    library: Path = Path("library")
     clips: Path = Path("output/clips")
     final: Path = Path("output/final")
     logs: Path = Path("output/logs")
@@ -152,20 +155,53 @@ class LLMConfig(_FrozenConfig):
         return self
 
 
+class AudioConfig(_FrozenConfig):
+    """Single-pass audio mastering mode configuration."""
+
+    mastering_mode: MasteringMode = "fast"
+
+
 class MultimodalConfig(_FrozenConfig):
     """Multimodal visual curation settings for voiceless or vision-first videos."""
 
     enabled: bool = True
     provider: Literal["gemini"] = "gemini"
-    model: str = "gemini-3.5-flash"
+    vision_model: str = Field(
+        default="gemini-3.5-flash-lite",
+        validation_alias=AliasChoices("vision_model", "model"),
+    )
     mode: MultimodalMode = "auto"
+    rpm_limit: int | Literal["auto"] = "auto"
+    max_requests_per_video: int = Field(default=2, ge=1, le=10)
     max_keyframes: int = Field(default=16, ge=4, le=48)
     frame_width: int = Field(default=320, ge=160, le=640)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_output_tokens: int = Field(default=2048, gt=0)
     min_speech_words: int = Field(default=4, ge=0)
 
+    @property
+    def model(self) -> str:
+        """Backward-compatible alias returning ``vision_model``."""
+        return self.vision_model
+
+    def effective_rpm_limit(self) -> int:
+        """Resolve ``rpm_limit`` ('auto' -> 12 for flash-lite, 4 for 3.8-flash, 10 otherwise)."""
+        if isinstance(self.rpm_limit, int):
+            return self.rpm_limit
+        lowered = self.vision_model.lower()
+        if "flash-lite" in lowered:
+            return 12
+        if "3.8-flash" in lowered:
+            return 4
+        return 10
+
+    @field_validator("rpm_limit", mode="before")
+    @classmethod
+    def _validate_rpm_limit(cls, value: Any) -> int | Literal["auto"]:
+        return _validate_positive_int_or_auto(value, field_label="multimodal.rpm_limit")
+
     @field_validator(
+        "max_requests_per_video",
         "max_keyframes",
         "frame_width",
         "temperature",
@@ -179,15 +215,16 @@ class MultimodalConfig(_FrozenConfig):
             raise ValueError("Numeric multimodal config value must not be a boolean.")
         return value
 
-    @field_validator("model")
+    @field_validator("vision_model")
     @classmethod
     def _validate_model(cls, value: str) -> str:
         if not isinstance(value, str):
-            raise TypeError("multimodal.model must be a string.")
+            raise TypeError("multimodal.vision_model must be a string.")
         cleaned = value.strip()
         if not cleaned or "2.5-flash" in cleaned.lower():
             raise ValueError(
-                "multimodal.model must specify a non-empty supported Gemini multimodal model."
+                "multimodal.vision_model must specify a non-empty supported Gemini "
+                "multimodal model."
             )
         return cleaned
 
@@ -325,6 +362,7 @@ class AppSettings(BaseSettings):
 
     paths: PathsConfig = Field(default_factory=PathsConfig)
     ingest: IngestConfig = Field(default_factory=IngestConfig)
+    audio: AudioConfig = Field(default_factory=AudioConfig)
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     multimodal: MultimodalConfig = Field(default_factory=MultimodalConfig)
@@ -362,6 +400,9 @@ class AppSettings(BaseSettings):
         """Create configured working directories on disk."""
         for attr in (
             "downloads",
+            "raw",
+            "output",
+            "library",
             "clips",
             "final",
             "logs",
@@ -410,6 +451,7 @@ def load_settings(
 
 __all__ = [
     "AppSettings",
+    "AudioConfig",
     "BRollConfig",
     "CaptionsConfig",
     "DEFAULT_CONFIG_PATH",

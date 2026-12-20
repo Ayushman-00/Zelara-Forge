@@ -574,6 +574,7 @@ class TestPhase4PipelineAnalyzeAndRenderSelected:
             pixabay_api_key="test-pixabay-key",
             paths={
                 "downloads": spaced_root / "downloads",
+                "raw": spaced_root / "raw",
                 "clips": clips_dir,
                 "final": final_dir,
                 "logs": spaced_root / "logs",
@@ -989,3 +990,68 @@ class TestV22CreatorSuperSuiteE2E:
         assert db_classic > -26.0
         assert db_class > -26.0
         assert -46.0 < db_bleep < db_classic - 6.0
+
+
+def test_post_render_quality_gate_flags_black_silent_output_and_reports_av_durations(
+    tmp_path: Path,
+) -> None:
+    """Real FFmpeg render of a black + silent clip triggers black/silence warnings and durations."""
+    ffmpeg = resolve_ffmpeg_binary()
+    src_mp4 = tmp_path / "black_silent.mp4"
+    out_mp4 = tmp_path / "rendered_black_silent.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:r=30:d=2.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t",
+            "2.2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(src_mp4),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+    settings = load_settings()
+    encoder = probe_h264_encoder(render_config=settings.render, settings=settings)
+    req = RenderRequest(
+        job_id="job-qgate",
+        source_path=str(src_mp4),
+        clip=ClipCandidate(clip_id="bs1", start=0.0, end=2.0),
+        keep_intervals=[KeepInterval(start=0.0, end=2.0)],
+        brand_kit=BrandKit(captions_enabled=False, hook_banner_enabled=False),
+        output_path=str(out_mp4),
+        fps=30,
+        burn_captions=False,
+        collection="qa-check",
+    )
+
+    res = render_clip(req, settings=settings, encoder=encoder)
+    assert res.collection == "qa-check"
+    assert res.video_duration_sec is not None and res.video_duration_sec > 1.5
+    assert res.audio_duration_sec is not None and res.audio_duration_sec > 1.5
+    assert res.av_duration_delta_sec is not None
+    assert res.av_duration_delta_sec == round(res.audio_duration_sec - res.video_duration_sec, 6)
+    joined_warnings = " | ".join(res.quality_warnings).lower()
+    assert "black" in joined_warnings, f"Expected black frame warning, got {res.quality_warnings}"
+    assert "silent" in joined_warnings, f"Expected silence warning, got {res.quality_warnings}"

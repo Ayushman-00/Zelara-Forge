@@ -27,6 +27,7 @@ from src.vision_probe import (
     VisionProbeError,
     VisionProbeResult,
     build_shot_intervals,
+    clear_mediapipe_cache,
     compute_scaled_height,
     create_face_landmarker,
     detect_shots,
@@ -90,6 +91,12 @@ class _ChunkedBinaryPipe(io.BytesIO):
         if size is None or size < 0:
             return super().read()
         return super().read(min(size, self._max_read))
+
+    def readinto(self, b: Any) -> int:
+        chunk = self.read(len(b))
+        n = len(chunk)
+        b[:n] = chunk
+        return n
 
 
 class TestContractsAndMath:
@@ -418,10 +425,12 @@ class TestFaceExtractionAndPipeFraming:
             lambda _path, ffprobe_bin=None: (1280, 720, 2.0),
         )
 
+        clear_mediapipe_cache()
         frame_w, frame_h = 320, 180
-        num_frames = 5
         frame_bytes = frame_w * frame_h * 3
-        raw_stream = b"".join(bytes([idx % 255]) * frame_bytes for idx in range(num_frames))
+        # Frame 0-1 dark (10), Frame 2-4 bright (220) -> real shot cut at frame 2 (0.8s).
+        pixel_vals = [10, 12, 220, 222, 224]
+        raw_stream = b"".join(bytes([val]) * frame_bytes for val in pixel_vals)
 
         seen_calls: list[tuple[tuple[int, ...], mp.ImageFormat, int]] = []
         closed_flag = {"closed": False}
@@ -431,6 +440,9 @@ class TestFaceExtractionAndPipeFraming:
                 return self
 
             def __exit__(self, *_: Any) -> None:
+                closed_flag["closed"] = True
+
+            def close(self) -> None:
                 closed_flag["closed"] = True
 
             def detect_for_video(self, image: mp.Image, timestamp_ms: int) -> Any:
@@ -447,10 +459,13 @@ class TestFaceExtractionAndPipeFraming:
                     face_blendshapes=[[SimpleNamespace(category_name="jawOpen", score=jaw)]],
                 )
 
-        monkeypatch.setattr(
-            "src.vision_probe.create_face_landmarker",
-            lambda *args, **kwargs: _FakeLandmarker(),
-        )
+        create_count = {"n": 0}
+
+        def _fake_create(*args: Any, **kwargs: Any) -> _FakeLandmarker:
+            create_count["n"] += 1
+            return _FakeLandmarker()
+
+        monkeypatch.setattr("src.vision_probe.create_face_landmarker", _fake_create)
 
         recorded_cmds: list[list[str]] = []
 
@@ -458,7 +473,7 @@ class TestFaceExtractionAndPipeFraming:
             def __init__(self, cmd: list[str], **kwargs: Any) -> None:
                 recorded_cmds.append(cmd)
                 self.stdout = _ChunkedBinaryPipe(raw_stream, max_read=7777)
-                self.stderr = io.BytesIO(b"[Parsed_showinfo_2] n:0 pts_time:0.800\n")
+                self.stderr = io.BytesIO(b"")
                 self.returncode = 0
 
             def poll(self) -> int:
@@ -478,13 +493,17 @@ class TestFaceExtractionAndPipeFraming:
             ffmpeg_bin="ffmpeg",
         )
 
-        assert closed_flag["closed"] is True
+        # Cached across calls on same thread without closing.
+        assert closed_flag["closed"] is False
+        assert create_count["n"] == 1
         assert len(recorded_cmds) == 1
         cmd = recorded_cmds[0]
         assert "rawvideo" in cmd
         assert "rgb24" in cmd
         assert "pipe:1" in cmd
+        assert "-filter_complex" not in cmd
         assert any("fps=2.5,scale=320:180" in arg for arg in cmd)
+        assert not any("showinfo" in arg for arg in cmd)
 
         assert result.source_width == 1280
         assert result.source_height == 720
@@ -503,6 +522,26 @@ class TestFaceExtractionAndPipeFraming:
         assert result.frames[2].timestamp == pytest.approx(0.8)
         assert result.frames[0].faces[0].jaw_open == pytest.approx(0.05)
         assert result.frames[2].faces[0].jaw_open == pytest.approx(0.65)
+
+        # Second call reuses cached landmarker with strictly increasing mp timestamps.
+        probe_video_vision(
+            video,
+            tracking_config=TrackingConfig(pipe_width=320, sample_fps=2.5),
+            ffmpeg_bin="ffmpeg",
+        )
+        assert create_count["n"] == 1
+        assert seen_calls[5][2] > seen_calls[4][2]
+
+        # clear_mediapipe_cache closes cached instance and forces recreation on next call.
+        clear_mediapipe_cache()
+        assert closed_flag["closed"] is True
+        probe_video_vision(
+            video,
+            tracking_config=TrackingConfig(pipe_width=320, sample_fps=2.5),
+            ffmpeg_bin="ffmpeg",
+        )
+        assert create_count["n"] == 2
+        clear_mediapipe_cache()
 
     def test_probe_video_vision_raises_on_ffmpeg_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -541,9 +580,11 @@ class TestFaceExtractionAndPipeFraming:
             def kill(self) -> None:
                 return None
 
+        clear_mediapipe_cache()
         monkeypatch.setattr(subprocess, "Popen", _FailPopen)
         with pytest.raises(VisionProbeError, match="ffmpeg vision probe failed"):
             probe_video_vision(video, ffmpeg_bin="ffmpeg")
+        clear_mediapipe_cache()
 
     def test_extract_faces_handles_empty_and_missing_blendshapes(self) -> None:
         empty_res = SimpleNamespace(face_landmarks=[], face_blendshapes=[])
@@ -602,8 +643,10 @@ class TestFaceExtractionAndPipeFraming:
             def kill(self) -> None:
                 return None
 
+        clear_mediapipe_cache()
         monkeypatch.setattr(subprocess, "Popen", _OkPopen)
         result = probe_video_vision(video, ffmpeg_bin="ffmpeg")
+        clear_mediapipe_cache()
         assert result.duration_sec == pytest.approx(2.0)
         assert result.shots == [ShotInterval(shot_index=0, start=0.0, end=2.0)]
 

@@ -39,7 +39,13 @@ from src.ass_builder import (
     load_brand_preset,
 )
 from src.config import AppSettings, load_settings
-from src.contracts import BrandKit, CustomAudioMode, ExportQuality, MultimodalMode
+from src.contracts import (
+    BrandKit,
+    CustomAudioMode,
+    ExportQuality,
+    MultimodalMode,
+    VisionCurationMode,
+)
 from src.cover_extractor import CoverExtractionError
 from src.fcpxml_export import FCPXMLExportError
 from src.ffmpeg_utils import resolve_ffprobe_binary
@@ -54,18 +60,34 @@ from src.web.jobs import (
     JobValidationError,
     NoRenderedClipsError,
     normalize_analyze_window,
+    normalize_collection_slug,
     normalize_cookies_from_browser,
     normalize_custom_audio_mode,
     normalize_custom_audio_volume,
     normalize_custom_vocabulary,
     normalize_max_clips,
     normalize_multimodal_mode,
+    normalize_vision_curation_mode,
     sanitize_background_upload_filename,
     sanitize_brand_kit_name,
     sanitize_filename,
     sanitize_imported_audio_filename,
     sanitize_music_upload_filename,
 )
+from src.web.storage import (
+    DEFAULT_COLLECTION,
+    CollectionExistsError,
+    CollectionNotFoundError,
+    StorageLockedError,
+    StorageValidationError,
+    clear_raw_storage,
+    create_collection,
+    delete_collection,
+    get_storage_breakdown,
+    list_collections,
+    purge_all_storage,
+)
+from src.web.ui_schema import build_ui_schema
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -112,7 +134,7 @@ class ClipPatchBody(BaseModel):
     broll_enabled: bool | None = None
     captions_enabled: bool | None = None
     layout_mode: Literal[
-        "auto", "single", "split", "screenshare", "retention_split"
+        "auto", "fit_blur_bg", "single", "split", "screenshare", "retention_split"
     ] | None = None
     aspect_ratio: Literal["9:16", "1:1", "4:5"] | None = None
     retention_background: str | None = None
@@ -149,6 +171,12 @@ class RenderTriggerBody(BaseModel):
     """Optional clip selection payload accepted by ``POST /api/jobs/{job_id}/render``."""
 
     clip_ids: list[str] | None = None
+
+
+class CreateCollectionBody(BaseModel):
+    """Request payload accepted by ``POST /api/collections``."""
+
+    slug: str
 
 
 class UploadTriggerBody(BaseModel):
@@ -423,6 +451,8 @@ class _ParsedAnalyzeRequest:
     custom_audio_mode: CustomAudioMode = "replace"
     custom_audio_volume: float = 1.0
     multimodal_mode: MultimodalMode | None = None
+    vision_curation_mode: VisionCurationMode = "auto"
+    collection: str = DEFAULT_COLLECTION
 
 
 def _has_nonempty_upload(item: Any) -> bool:
@@ -479,6 +509,10 @@ async def _parse_analyze_request(
             )
             custom_audio_volume = normalize_custom_audio_volume(raw_audio_volume)
             multimodal_mode = normalize_multimodal_mode(payload.get("multimodal_mode"))
+            vision_curation_mode = normalize_vision_curation_mode(
+                payload.get("vision_curation_mode")
+            )
+            collection = normalize_collection_slug(payload.get("collection"))
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -504,6 +538,8 @@ async def _parse_analyze_request(
             custom_audio_mode=custom_audio_mode,
             custom_audio_volume=custom_audio_volume,
             multimodal_mode=multimodal_mode,
+            vision_curation_mode=vision_curation_mode,
+            collection=collection,
         )
 
     try:
@@ -541,6 +577,8 @@ async def _parse_analyze_request(
         )
         custom_audio_volume = normalize_custom_audio_volume(raw_audio_volume)
         multimodal_mode = normalize_multimodal_mode(form.get("multimodal_mode"))
+        vision_curation_mode = normalize_vision_curation_mode(form.get("vision_curation_mode"))
+        collection = normalize_collection_slug(form.get("collection"))
     except JobValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -593,6 +631,8 @@ async def _parse_analyze_request(
             custom_audio_mode=custom_audio_mode,
             custom_audio_volume=custom_audio_volume,
             multimodal_mode=multimodal_mode,
+            vision_curation_mode=vision_curation_mode,
+            collection=collection,
         )
 
     return _ParsedAnalyzeRequest(
@@ -611,6 +651,8 @@ async def _parse_analyze_request(
         custom_audio_mode=custom_audio_mode,
         custom_audio_volume=custom_audio_volume,
         multimodal_mode=multimodal_mode,
+        vision_curation_mode=vision_curation_mode,
+        collection=collection,
     )
 
 
@@ -705,6 +747,8 @@ def create_app(
                 custom_audio_mode=parsed.custom_audio_mode,
                 custom_audio_volume=parsed.custom_audio_volume,
                 multimodal_mode=parsed.multimodal_mode,
+                vision_curation_mode=parsed.vision_curation_mode,
+                collection=parsed.collection,
             )
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -836,6 +880,31 @@ def create_app(
             path=video_path,
             media_type="video/mp4",
             content_disposition_type="inline",
+        )
+
+    @app.get("/api/jobs/{job_id}/clips/{clip_id}/raw-video")
+    def api_stream_clip_raw_video(job_id: str, clip_id: str) -> FileResponse:
+        try:
+            video_path = manager.get_clip_raw_video_path(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError, JobValidationError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            path=video_path,
+            media_type="video/mp4",
+            content_disposition_type="inline",
+        )
+
+    @app.get("/api/jobs/{job_id}/clips/{clip_id}/thumbnail")
+    def api_get_clip_thumbnail(job_id: str, clip_id: str) -> FileResponse:
+        try:
+            thumb_path = manager.get_clip_thumbnail_path(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError, FileNotFoundError, JobValidationError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            path=thumb_path,
+            media_type="image/jpeg",
+            content_disposition_type="inline",
+            headers={"Cache-Control": "public, max-age=3600"},
         )
 
     @app.get("/api/jobs/{job_id}/clips/{clip_id}/subtitles")
@@ -1374,6 +1443,73 @@ def create_app(
             "upload_result": result,
             "clip": updated_clip,
         }
+
+    @app.get("/api/ui-schema")
+    def api_ui_schema() -> dict[str, Any]:
+        return build_ui_schema(
+            cfg,
+            presets_dir=resolved_presets_dir,
+            max_parallel_jobs=manager.max_parallel_jobs,
+        )
+
+    @app.get("/api/storage")
+    def api_storage() -> dict[str, Any]:
+        return get_storage_breakdown(
+            cfg,
+            ram_cache_count=manager.ram_cache_count,
+            ram_cache_limit=manager.ram_cache_limit,
+        )
+
+    @app.post("/api/storage/clear-raw")
+    def api_storage_clear_raw() -> JSONResponse:
+        try:
+            payload = clear_raw_storage(cfg, job_manager=manager)
+        except StorageLockedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "locked_files": exc.locked_files},
+            )
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post("/api/storage/purge-all")
+    def api_storage_purge_all() -> JSONResponse:
+        try:
+            payload = purge_all_storage(cfg, job_manager=manager)
+        except StorageLockedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "locked_files": exc.locked_files},
+            )
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.get("/api/collections")
+    def api_list_collections() -> dict[str, Any]:
+        return {"collections": list_collections(cfg)}
+
+    @app.post("/api/collections", status_code=201)
+    def api_create_collection(body: CreateCollectionBody) -> JSONResponse:
+        try:
+            item = create_collection(cfg, body.slug)
+        except StorageValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CollectionExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse(status_code=201, content=item)
+
+    @app.delete("/api/collections/{slug}")
+    def api_delete_collection(slug: str) -> JSONResponse:
+        try:
+            result = delete_collection(cfg, slug, job_manager=manager)
+        except StorageValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CollectionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except StorageLockedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "locked_files": exc.locked_files},
+            )
+        return JSONResponse(status_code=200, content=result)
 
     return app
 

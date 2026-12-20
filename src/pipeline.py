@@ -11,15 +11,23 @@ FFmpeg rendering.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
+import logging
 import math
+import os
 import re
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import httpx
+from pydantic import ValidationError
 
+import src.ingest as _ingest_module
 from src.ass_builder import load_brand_preset
 from src.broll import resolve_broll_cues
 from src.config import AppSettings, load_settings
@@ -36,7 +44,10 @@ from src.contracts import (
     MultimodalMode,
     RenderRequest,
     RenderResult,
+    ResolvedCurationMode,
+    SourceAudioKind,
     Transcript,
+    VisionCurationMode,
     WordToken,
 )
 from src.curator import compute_target_clip_count, curate_highlights
@@ -52,13 +63,146 @@ from src.renderer import render_clip
 from src.transcribe import transcribe_audio, transcribe_imported_audio
 from src.vision_probe import VisionProbeResult, probe_video_vision
 
+logger = logging.getLogger(__name__)
+
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _UNSET_ARG = object()
+_VISION_CACHE_SCHEMA_VERSION = 1
+_VALID_VISION_CURATION_MODES: frozenset[str] = frozenset(
+    {"auto", "offline_motion", "gemini_vision"}
+)
+_VALID_SOURCE_AUDIO_KINDS: frozenset[str] = frozenset(
+    {"speech", "non_speech_audio", "voiceless"}
+)
 
 
 def _sanitize_id(raw: str, default: str = "item") -> str:
     cleaned = _SAFE_ID_RE.sub("_", raw).strip("._-")
     return cleaned[:80] or default
+
+
+def _normalize_collection(collection: str | None) -> str:
+    cleaned = (collection or "").strip()
+    return cleaned or "default"
+
+
+def compute_vision_cache_key(section_hash: str, start: float, end: float) -> str:
+    """Return a deterministic SHA-256 cache key for a clip's ``VisionProbeResult``."""
+    payload = f"{section_hash}|{round(float(start), 2):.2f}|{round(float(end), 2):.2f}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def _compute_section_hash(
+    source_url: str,
+    local_source_path: Path | None,
+    start: float,
+    end: float,
+) -> str:
+    """Compute a deterministic hash identifying a clip section (local file or remote URL)."""
+    if local_source_path is not None and local_source_path.is_file():
+        resolved = local_source_path.resolve()
+        try:
+            st = resolved.stat()
+            sig = f"local|{resolved}|{st.st_size}|{st.st_mtime_ns}"
+        except OSError:
+            sig = f"local|{resolved}"
+        return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:32]
+
+    helper = getattr(_ingest_module, "compute_section_cache_key", None)
+    if callable(helper):
+        try:
+            key = helper(source_url, round(float(start), 2), round(float(end), 2))
+            if isinstance(key, str) and key.strip():
+                return key.strip()
+        except Exception:
+            pass
+    sig = f"url|{source_url.strip()}|{round(float(start), 2):.2f}|{round(float(end), 2):.2f}"
+    return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:32]
+
+
+def _load_cached_vision_probe(
+    cache_file: Path,
+    expected_section_hash: str,
+) -> VisionProbeResult | None:
+    """Load and validate a cached ``VisionProbeResult`` JSON; unlink and return None if corrupt."""
+    if not cache_file.is_file():
+        return None
+    try:
+        raw_text = cache_file.read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+        if not isinstance(payload, dict):
+            raise ValueError("Vision cache payload is not a JSON object.")
+        if payload.get("schema_version") != _VISION_CACHE_SCHEMA_VERSION:
+            raise ValueError("Vision cache schema_version mismatch.")
+        if payload.get("section_hash") != expected_section_hash:
+            raise ValueError("Vision cache section_hash mismatch.")
+        result_data = payload.get("result")
+        if not isinstance(result_data, dict):
+            raise ValueError("Vision cache missing result object.")
+        return VisionProbeResult.model_validate(result_data)
+    except (OSError, json.JSONDecodeError, ValidationError, ValueError, TypeError) as exc:
+        logger.warning("Invalidating corrupt vision cache %s: %s", cache_file, exc)
+        try:
+            cache_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def _save_cached_vision_probe(
+    cache_file: Path,
+    section_hash: str,
+    start: float,
+    end: float,
+    result: VisionProbeResult,
+) -> None:
+    """Atomically persist a ``VisionProbeResult`` JSON cache entry."""
+    envelope = {
+        "schema_version": _VISION_CACHE_SCHEMA_VERSION,
+        "section_hash": section_hash,
+        "start": round(float(start), 2),
+        "end": round(float(end), 2),
+        "result": result.model_dump(mode="json"),
+    }
+    serialized = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    tmp_path: Path | None = None
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache_file.parent,
+            prefix=f".{cache_file.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(serialized)
+        os.replace(tmp_path, cache_file)
+        tmp_path = None
+    except OSError as exc:
+        logger.warning("Failed to write vision cache %s: %s", cache_file, exc)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _resolve_curation_mode_label(
+    curated_mode: CurationMode,
+    explicit_vision_mode: VisionCurationMode,
+) -> ResolvedCurationMode:
+    if explicit_vision_mode == "offline_motion":
+        return "offline_motion"
+    if explicit_vision_mode == "gemini_vision":
+        return "gemini_vision"
+    if curated_mode == "visual_motion":
+        return "offline_motion"
+    if curated_mode == "multimodal_vision":
+        return "gemini_vision"
+    return "speech_groq"
 
 
 def resolve_brand_kit(
@@ -208,6 +352,8 @@ def analyze(
     custom_audio_volume: float = 1.0,
     multimodal_mode: MultimodalMode | None = None,
     multimodal_client: Any | None = None,
+    vision_curation_mode: VisionCurationMode = "auto",
+    collection: str = "default",
 ) -> AnalyzeResult:
     """Run audio-first ingest, Groq transcription, and speech/multimodal curation."""
     if max_clips is not None and (isinstance(max_clips, bool) or max_clips <= 0):
@@ -228,6 +374,12 @@ def analyze(
         raise ValueError(
             f"multimodal_mode must be 'auto', 'always', or 'off', got {multimodal_mode!r}"
         )
+    if vision_curation_mode not in _VALID_VISION_CURATION_MODES:
+        raise ValueError(
+            "vision_curation_mode must be 'auto', 'offline_motion', or 'gemini_vision', "
+            f"got {vision_curation_mode!r}"
+        )
+    resolved_collection = _normalize_collection(collection)
 
     resolved_imported_path: Path | None = None
     resolved_imported_path_str: str | None = None
@@ -263,10 +415,16 @@ def analyze(
         ingest_kwargs["analyze_end_sec"] = analyze_end_sec
     ingest_result = fetch_audio_and_signals(source, resolved_work_dir, **ingest_kwargs)
     ingest_has_audio = bool(getattr(ingest_result, "has_audio", True))
+    raw_audio_kind = getattr(ingest_result, "source_audio_kind", None)
+    if isinstance(raw_audio_kind, str) and raw_audio_kind in _VALID_SOURCE_AUDIO_KINDS:
+        source_audio_kind: SourceAudioKind = raw_audio_kind  # type: ignore[assignment]
+    else:
+        source_audio_kind = "speech" if ingest_has_audio else "voiceless"
 
+    should_transcribe_source = source_audio_kind == "speech" and ingest_has_audio
     if transcription_client is not None:
         groq_key = cfg.groq_api_key.strip() or "mock-groq-key"
-    elif ingest_has_audio or resolved_imported_path is not None:
+    elif should_transcribe_source or resolved_imported_path is not None:
         groq_key = cfg.require_groq_api_key()
     else:
         groq_key = cfg.groq_api_key.strip()
@@ -284,17 +442,23 @@ def analyze(
     else:
         eff_analyzed_dur = None
 
-    transcribe_kwargs: dict[str, Any] = {
-        "source_id": ingest_result.source_id,
-        "settings": cfg,
-        "client": transcription_client,
-        "has_audio": ingest_has_audio,
-    }
-    if eff_start_sec > 0.0:
-        transcribe_kwargs["timestamp_offset_sec"] = eff_start_sec
-    if custom_vocabulary is not None:
-        transcribe_kwargs["custom_vocabulary"] = custom_vocabulary
-    transcript = transcribe_audio(ingest_result.audio_path, groq_key, **transcribe_kwargs)
+    if should_transcribe_source:
+        transcribe_kwargs: dict[str, Any] = {
+            "source_id": ingest_result.source_id,
+            "settings": cfg,
+            "client": transcription_client,
+            "has_audio": ingest_has_audio,
+        }
+        if eff_start_sec > 0.0:
+            transcribe_kwargs["timestamp_offset_sec"] = eff_start_sec
+        if custom_vocabulary is not None:
+            transcribe_kwargs["custom_vocabulary"] = custom_vocabulary
+        transcript = transcribe_audio(ingest_result.audio_path, groq_key, **transcribe_kwargs)
+    else:
+        transcript = Transcript(
+            source_id=ingest_result.source_id,
+            duration_sec=float(ingest_result.duration_sec or 0.0),
+        )
 
     imported_transcript: Transcript | None = None
     imported_dur: float | None = None
@@ -314,9 +478,10 @@ def analyze(
         if eff_analyzed_dur is not None
         else float(transcript.duration_sec or ingest_result.duration_sec or 0.0)
     )
-    has_voice = bool(transcript.words) and (
-        len(transcript.words) >= cfg.multimodal.min_speech_words
-        or analyzed_span < 6.0
+    has_voice = (
+        source_audio_kind == "speech"
+        and bool(transcript.words)
+        and (len(transcript.words) >= cfg.multimodal.min_speech_words or analyzed_span < 6.0)
     )
 
     if multimodal_mode is not None:
@@ -333,7 +498,13 @@ def analyze(
         or eff_end_sec is not None
     )
 
-    if has_voice and effective_mode != "always":
+    resolved_curation_mode: ResolvedCurationMode | None
+    explicit_vision_requested = vision_curation_mode in ("offline_motion", "gemini_vision")
+    if (
+        has_voice
+        and effective_mode != "always"
+        and not explicit_vision_requested
+    ):
         if llm_provider is None:
             cfg.require_llm_api_key()
         curate_kwargs: dict[str, Any] = {
@@ -343,15 +514,31 @@ def analyze(
             "settings": cfg,
             "provider": llm_provider,
         }
+        vocal_rms_buckets = getattr(ingest_result, "rms_buckets", None) or None
+        if vocal_rms_buckets is not None:
+            try:
+                curate_sig = inspect.signature(curate_highlights).parameters
+            except (TypeError, ValueError):
+                curate_sig = {}
+            if "vocal_rms_buckets" in curate_sig:
+                curate_kwargs["vocal_rms_buckets"] = vocal_rms_buckets
         if max_clips is not None:
             curate_kwargs["max_clips"] = max_clips
         if eff_analyzed_dur is not None and eff_analyzed_dur > 0.0:
             curate_kwargs["analyzed_duration_sec"] = eff_analyzed_dur
         candidates = curate_highlights(transcript, **curate_kwargs)
         curated_mode: CurationMode = "speech"
-    elif effective_mode == "off" and not has_voice:
+        resolved_curation_mode = "speech_groq"
+        candidates = [
+            cand.model_copy(update={"resolved_curation_mode": "speech_groq"})
+            if cand.resolved_curation_mode is None
+            else cand
+            for cand in candidates
+        ]
+    elif effective_mode == "off" and not has_voice and not explicit_vision_requested:
         candidates = []
         curated_mode = "speech"
+        resolved_curation_mode = None
     else:
         visual_proxy_path = fetch_visual_analysis_proxy(
             source,
@@ -367,24 +554,55 @@ def analyze(
             if ingest_result.duration_sec > 0.0
             else analyzed_span
         )
+        visual_kwargs: dict[str, Any] = {
+            "analyze_start_sec": eff_start_sec,
+            "analyze_end_sec": eff_end_sec,
+            "custom_prompt": custom_prompt,
+            "max_clips": max_clips,
+            "imported_transcript": imported_transcript,
+            "settings": cfg,
+            "multimodal_client": multimodal_client,
+        }
+        try:
+            sig_params = inspect.signature(curate_visual_shorts).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        optional_visual_args: dict[str, Any] = {
+            "vision_curation_mode": vision_curation_mode,
+            "heatmap_peaks": ingest_result.heatmap_peaks,
+            "vocal_peaks": ingest_result.vocal_peaks,
+            "vocal_rms_buckets": getattr(ingest_result, "rms_buckets", None) or None,
+        }
+        for key, value in optional_visual_args.items():
+            if key in sig_params and value is not None:
+                visual_kwargs[key] = value
+
         candidates, curated_mode = curate_visual_shorts(
             visual_proxy_path,
             vision_dur,
-            analyze_start_sec=eff_start_sec,
-            analyze_end_sec=eff_end_sec,
-            custom_prompt=custom_prompt,
-            max_clips=max_clips,
-            imported_transcript=imported_transcript,
-            settings=cfg,
-            multimodal_client=multimodal_client,
+            **visual_kwargs,
         )
-        if curated_mode != "speech":
-            candidates = [
-                cand.model_copy(update={"curation_mode": curated_mode})
-                if cand.curation_mode == "speech"
-                else cand
-                for cand in candidates
-            ]
+        resolved_curation_mode = _resolve_curation_mode_label(
+            curated_mode,
+            vision_curation_mode,
+        )
+        candidates = [
+            cand.model_copy(
+                update={
+                    "curation_mode": (
+                        curated_mode
+                        if cand.curation_mode == "speech" and curated_mode != "speech"
+                        else cand.curation_mode
+                    ),
+                    "resolved_curation_mode": (
+                        cand.resolved_curation_mode
+                        if cand.resolved_curation_mode is not None
+                        else resolved_curation_mode
+                    ),
+                }
+            )
+            for cand in candidates
+        ]
 
     if (
         resolved_imported_path is not None
@@ -424,6 +642,10 @@ def analyze(
         candidates=candidates,
         has_voice=has_voice,
         curation_mode=curated_mode,
+        source_audio_kind=source_audio_kind,
+        vision_curation_mode=vision_curation_mode,
+        resolved_curation_mode=resolved_curation_mode,
+        collection=resolved_collection,
         imported_audio_path=resolved_imported_path_str,
         imported_audio_duration_sec=imported_dur,
     )
@@ -606,6 +828,7 @@ def render_selected(
     custom_audio_path: Any = _UNSET_ARG,
     custom_audio_mode: CustomAudioMode | None = None,
     custom_audio_volume: float | None = None,
+    collection: str | None = None,
 ) -> list[RenderResult]:
     """Lazily download selected clip sections, track faces, resolve B-roll, and render."""
     if custom_audio_mode is not None and custom_audio_mode not in ("replace", "mix"):
@@ -653,13 +876,25 @@ def render_selected(
         jump_cuts_enabled if jump_cuts_enabled is not None else cfg.highlight.jump_cuts_enabled
     )
     eff_burn_captions = True if burn_captions is None else bool(burn_captions)
+    eff_collection = _normalize_collection(
+        collection if collection is not None else analyze_result.collection
+    )
     safe_job = _sanitize_id(analyze_result.job_id, "job")
+    raw_dir = cfg.resolve_path(cfg.paths.raw)
+    vision_cache_dir = raw_dir / "vision_cache"
+    section_cache_dir = raw_dir / "section_cache"
 
-    vision_cache: dict[Path, VisionProbeResult] = {}
+    vision_cache: dict[str, VisionProbeResult] = {}
     results: list[RenderResult] = []
 
     for clip in selected_clips:
         safe_clip = _sanitize_id(clip.clip_id, "clip")
+        section_hash = _compute_section_hash(
+            analyze_result.source_url,
+            local_path if has_local_source else None,
+            clip.start,
+            clip.end,
+        )
         if has_local_source and local_path is not None:
             clip_source_path = local_path
             offset = 0.0
@@ -672,14 +907,20 @@ def render_selected(
             clips_dir = cfg.resolve_path(cfg.paths.clips)
             clips_dir.mkdir(parents=True, exist_ok=True)
             section_path = clips_dir / f"{safe_job}_{safe_clip}_section.mp4"
-            clip_source_path = download_clip_section(
-                source_url,
-                clip.start,
-                clip.end,
-                section_path,
-                pad_sec=0.0,
-                settings=cfg,
-            )
+            cached_section = section_cache_dir / f"{section_hash}.mp4"
+            if cached_section.is_file() and cached_section.stat().st_size > 0:
+                clip_source_path = cached_section
+            elif section_path.is_file() and section_path.stat().st_size > 0:
+                clip_source_path = section_path
+            else:
+                clip_source_path = download_clip_section(
+                    source_url,
+                    clip.start,
+                    clip.end,
+                    section_path,
+                    pad_sec=0.0,
+                    settings=cfg,
+                )
             offset = clip.start
 
         shifted_clip, shifted_words = _prepare_clip_for_source(
@@ -688,14 +929,35 @@ def render_selected(
             offset=offset,
         )
 
-        cache_key = clip_source_path.resolve()
-        if cache_key not in vision_cache:
-            vision_cache[cache_key] = probe_video_vision(
-                clip_source_path,
-                tracking_config=cfg.tracking,
-                settings=cfg,
+        if has_local_source:
+            vcache_key = compute_vision_cache_key(section_hash, 0.0, 0.0)
+        else:
+            vcache_key = compute_vision_cache_key(section_hash, clip.start, clip.end)
+        vcache_file = vision_cache_dir / f"{vcache_key}.json"
+
+        if vcache_key in vision_cache:
+            vision_res = vision_cache[vcache_key]
+        else:
+            cached_vision = _load_cached_vision_probe(
+                vcache_file,
+                expected_section_hash=section_hash,
             )
-        vision_res = vision_cache[cache_key]
+            if cached_vision is not None:
+                vision_res = cached_vision
+            else:
+                vision_res = probe_video_vision(
+                    clip_source_path,
+                    tracking_config=cfg.tracking,
+                    settings=cfg,
+                )
+                _save_cached_vision_probe(
+                    vcache_file,
+                    section_hash,
+                    0.0 if has_local_source else clip.start,
+                    0.0 if has_local_source else clip.end,
+                    vision_res,
+                )
+            vision_cache[vcache_key] = vision_res
 
         if shifted_clip.end <= shifted_clip.start and vision_res.duration_sec > 0.0:
             shifted_clip = shifted_clip.model_copy(
@@ -784,7 +1046,12 @@ def render_selected(
 
         layout_plan = build_layout_plan(vision_res, **layout_kwargs)
 
-        if eff_jump_cuts:
+        clip_jump_cuts = (
+            False
+            if (eff_custom_audio_path and eff_custom_audio_mode == "replace")
+            else eff_jump_cuts
+        )
+        if clip_jump_cuts:
             if shifted_clip.keep_intervals:
                 keep_intervals = list(shifted_clip.keep_intervals)
             elif shifted_words:
@@ -842,7 +1109,7 @@ def render_selected(
             brand_kit=resolved_kit,
             output_path=str(out_path),
             fps=cfg.render.fps,
-            jump_cuts_enabled=eff_jump_cuts,
+            jump_cuts_enabled=clip_jump_cuts,
             burn_captions=eff_burn_captions,
             aspect_ratio=eff_aspect_ratio,
             retention_background=eff_retention_bg,
@@ -857,6 +1124,7 @@ def render_selected(
             custom_audio_name=eff_custom_audio_name,
             custom_audio_mode=eff_custom_audio_mode,
             custom_audio_volume=eff_custom_audio_volume,
+            collection=eff_collection,
         )
         results.append(render_clip(request, settings=cfg, encoder=encoder))
 
@@ -866,6 +1134,7 @@ def render_selected(
 __all__ = [
     "align_imported_audio_words_to_clip",
     "analyze",
+    "compute_vision_cache_key",
     "render_selected",
     "resolve_brand_kit",
 ]

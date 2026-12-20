@@ -435,11 +435,55 @@ class TestFourModeClassifierAndMetadata:
             ],
         )
         plan = build_layout_plan(probe, clip_id="clip-empty")
-        assert plan.layout_mode == "single_crop"
-        assert plan.mode == "center"
+        assert plan.layout_mode == "fit_blur_bg"
+        assert plan.mode == "fit_blur_bg"
         assert plan.keyframes[0].center_x == 0.5
-        assert plan.keyframes[0].mode == "center"
+        assert plan.keyframes[0].mode == "fit_blur_bg"
         assert plan.keyframes[0].crop_x == center_x_to_crop_x(0.5, 3414, 1080)
+
+    def test_fit_blur_bg_rejects_low_confidence_split_and_renders(self, tmp_path: Path) -> None:
+        # Flat/circle false positives (low confidence or tiny area) must NOT trigger 2-up split.
+        fp_frames = [
+            FrameObservation(
+                frame_index=i,
+                timestamp=round(i * 0.4, 2),
+                faces=[
+                    _make_face(
+                        face_index=0,
+                        center_x=0.22,
+                        width=0.08,
+                        height=0.10,
+                        confidence=0.45,
+                    ),
+                    _make_face(
+                        face_index=1,
+                        center_x=0.78,
+                        width=0.08,
+                        height=0.10,
+                        confidence=0.45,
+                    ),
+                ],
+            )
+            for i in range(6)
+        ]
+        probe_fp = VisionProbeResult(
+            source_width=1280,
+            source_height=720,
+            duration_sec=2.4,
+            pipe_width=320,
+            pipe_height=180,
+            sample_fps=2.5,
+            shots=[ShotInterval(shot_index=0, start=0.0, end=2.4)],
+            frames=fp_frames,
+        )
+        plan_fp = build_layout_plan(probe_fp, clip_id="clip-graphic")
+        assert plan_fp.layout_mode == "fit_blur_bg"
+
+        fit_fc = build_layout_filter_complex(plan_fp, input_label="0:v", output_label="vout")
+        assert "boxblur=20:2" in fit_fc
+        out_mp4 = tmp_path / "fit_blur_out.mp4"
+        _run_ffmpeg_lavfi_filter(fit_fc, out_mp4, size="1280x720", duration=0.3)
+        assert _ffprobe_video_dims(out_mp4) == (1080, 1920)
 
     def test_active_speaker_cut_two_alternating_speakers(self) -> None:
         frames: list[FrameObservation] = []

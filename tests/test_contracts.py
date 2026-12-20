@@ -279,6 +279,9 @@ def test_v22_aspect_ratio_retention_split_and_creator_fields_roundtrip(tmp_path:
     settings = AppSettings(
         paths=PathsConfig(
             downloads=tmp_path / "downloads",
+            raw=tmp_path / "raw",
+            output=tmp_path / "output",
+            library=tmp_path / "library",
             clips=tmp_path / "clips",
             final=tmp_path / "final",
             logs=tmp_path / "logs",
@@ -475,7 +478,11 @@ def test_pipeline_analyze_and_render_selected_v23_wiring(tmp_path: Path) -> None
     settings = AppSettings(
         _env_file=None,
         groq_api_key="test-groq",
-        paths=PathsConfig(final=tmp_path / "final", downloads=tmp_path / "dl"),
+        paths=PathsConfig(
+            final=tmp_path / "final",
+            downloads=tmp_path / "dl",
+            raw=tmp_path / "raw",
+        ),
     )
 
     with (
@@ -654,7 +661,16 @@ def test_v24_contracts_multimodal_config_and_legacy_backward_compat() -> None:
     loaded = load_settings()
     assert loaded.multimodal.enabled is True
     assert loaded.multimodal.provider == "gemini"
-    assert loaded.multimodal.model == "gemini-3.5-flash"
+    assert loaded.multimodal.vision_model == "gemini-3.5-flash-lite"
+    assert loaded.multimodal.model == "gemini-3.5-flash-lite"
+    assert loaded.multimodal.rpm_limit == "auto"
+    assert loaded.multimodal.effective_rpm_limit() == 12
+    assert loaded.multimodal.max_requests_per_video == 2
+    assert loaded.audio.mastering_mode == "fast"
+    assert loaded.paths.raw == Path("raw")
+    assert loaded.paths.output == Path("output")
+    assert loaded.paths.library == Path("library")
+    assert MultimodalConfig(vision_model="gemini-3.8-flash").effective_rpm_limit() == 4
     assert loaded.multimodal.mode == "auto"
     assert loaded.multimodal.max_keyframes == 16
     assert loaded.multimodal.frame_width == 320
@@ -747,7 +763,7 @@ def test_align_imported_audio_words_and_render_selected_custom_audio_forwarding(
     settings = AppSettings(
         _env_file=None,
         groq_api_key="test-groq",
-        paths=PathsConfig(final=tmp_path / "final", clips=tmp_path / "clips"),
+        paths=PathsConfig(final=tmp_path / "final", clips=tmp_path / "clips", raw=tmp_path / "raw"),
     )
     analysis = AnalyzeResult(
         job_id="job-vo",

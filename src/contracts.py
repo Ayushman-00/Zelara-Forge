@@ -108,6 +108,36 @@ ExportQuality = Literal["1080p30", "1080p60", "4k30"]
 CustomAudioMode = Literal["replace", "mix"]
 MultimodalMode = Literal["auto", "always", "off"]
 CurationMode = Literal["speech", "multimodal_vision", "visual_motion", "imported_audio"]
+SourceAudioKind = Literal["speech", "non_speech_audio", "voiceless"]
+VisionCurationMode = Literal["auto", "offline_motion", "gemini_vision"]
+ResolvedCurationMode = Literal["speech_groq", "offline_motion", "gemini_vision"]
+MasteringMode = Literal["fast", "broadcast"]
+SignalKind = Literal[
+    "heatmap",
+    "vocal_peak",
+    "motion_burst",
+    "shot_density",
+    "face_expression",
+    "vision_ai",
+]
+
+
+def _normalize_string_tuple(value: object) -> tuple[str, ...]:
+    """Normalize a sequence of strings into a clean immutable tuple."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError("Expected a sequence of strings, not a bare string.")
+    if not isinstance(value, (list, tuple, set)):
+        raise TypeError(f"Expected a sequence of strings, got {type(value).__name__}")
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError("Sequence entries must be strings.")
+        normalized = " ".join(item.split())
+        if normalized:
+            cleaned.append(normalized)
+    return tuple(cleaned)
 
 
 class ClipCandidate(_TimeInterval):
@@ -151,6 +181,14 @@ class ClipCandidate(_TimeInterval):
     custom_audio_volume: float = Field(default=1.0, ge=0.0, le=2.0)
     custom_audio_words: list[WordToken] = Field(default_factory=list)
     curation_mode: CurationMode = "speech"
+    resolved_curation_mode: ResolvedCurationMode | None = None
+    signals_used: tuple[str, ...] = ()
+    signal_evidence: str | None = None
+
+    @field_validator("signals_used", mode="before")
+    @classmethod
+    def _normalize_signals_used(cls, value: object) -> tuple[str, ...]:
+        return _normalize_string_tuple(value)
 
     @model_validator(mode="after")
     def _validate_word_indices(self) -> ClipCandidate:
@@ -172,6 +210,7 @@ LayoutClassifierMode = Literal[
     "split_vertical_2speaker",
     "screenshare_pip",
     "retention_split",
+    "fit_blur_bg",
 ]
 
 
@@ -232,7 +271,7 @@ class LayoutKeyframe(_FrozenContract):
     timestamp: float = Field(ge=0.0, description="Timestamp in source-clip seconds.")
     center_x: float = Field(default=0.5, ge=0.0, le=1.0)
     center_y: float = Field(default=0.5, ge=0.0, le=1.0)
-    mode: Literal["single", "split", "wide", "center", "retention_split"] = "single"
+    mode: Literal["single", "split", "wide", "center", "retention_split", "fit_blur_bg"] = "single"
     crop_x: int | None = Field(default=None, ge=0)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     shot_index: int | None = Field(default=None, ge=0)
@@ -249,7 +288,9 @@ class LayoutPlan(_FrozenContract):
     target_width: int = Field(default=1080, gt=0)
     target_height: int = Field(default=1920, gt=0)
     aspect_ratio: AspectRatio = "9:16"
-    mode: Literal["single", "split", "wide", "center", "auto", "retention_split"] = "auto"
+    mode: Literal["single", "split", "wide", "center", "auto", "retention_split", "fit_blur_bg"] = (
+        "auto"
+    )
     keyframes: list[LayoutKeyframe] = Field(default_factory=list)
     layout_mode: LayoutClassifierMode | None = None
     retention_background: str | None = None
@@ -334,6 +375,10 @@ class AnalyzeResult(_FrozenContract):
     candidates: list[ClipCandidate] = Field(default_factory=list)
     has_voice: bool = True
     curation_mode: CurationMode = "speech"
+    source_audio_kind: SourceAudioKind = "speech"
+    vision_curation_mode: VisionCurationMode = "auto"
+    resolved_curation_mode: ResolvedCurationMode | None = None
+    collection: str = "default"
     imported_audio_path: str | None = None
     imported_audio_duration_sec: float | None = Field(default=None, ge=0.0)
 
@@ -380,6 +425,7 @@ class RenderRequest(_FrozenContract):
     custom_audio_name: str | None = None
     custom_audio_mode: CustomAudioMode = "replace"
     custom_audio_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    collection: str = "default"
 
 
 class RenderResult(_FrozenContract):
@@ -394,6 +440,16 @@ class RenderResult(_FrozenContract):
     cover_image_path: str | None = None
     render_time_sec: float = Field(default=0.0, ge=0.0)
     file_size_bytes: int = Field(default=0, ge=0)
+    quality_warnings: tuple[str, ...] = ()
+    collection: str = "default"
+    audio_duration_sec: float | None = Field(default=None, ge=0.0)
+    video_duration_sec: float | None = Field(default=None, ge=0.0)
+    av_duration_delta_sec: float | None = None
+
+    @field_validator("quality_warnings", mode="before")
+    @classmethod
+    def _normalize_quality_warnings(cls, value: object) -> tuple[str, ...]:
+        return _normalize_string_tuple(value)
 
 
 __all__ = [
@@ -411,15 +467,20 @@ __all__ = [
     "LayoutKeyframe",
     "LayoutPlan",
     "LayoutRegion",
+    "MasteringMode",
     "MultimodalMode",
     "RenderRequest",
     "RenderResult",
+    "ResolvedCurationMode",
     "ScreensharePiPMetadata",
     "ShotLayoutSegment",
+    "SignalKind",
+    "SourceAudioKind",
     "SplitScreenMetadata",
     "Transcript",
     "TranscriptSegment",
     "ViralityBreakdown",
+    "VisionCurationMode",
     "VocalPeak",
     "WordToken",
 ]

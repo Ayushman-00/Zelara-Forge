@@ -227,7 +227,7 @@ class TestNonFaceMotionTracking:
             }
         )
         static_plan = build_layout_plan(static_probe)
-        assert static_plan.mode == "center"
+        assert static_plan.mode == "fit_blur_bg"
         assert len(static_plan.keyframes) == 1
         assert static_plan.keyframes[0].center_x == 0.5
 

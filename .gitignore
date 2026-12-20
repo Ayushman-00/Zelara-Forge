@@ -41,3 +41,6 @@ music/*
 !music/.gitkeep
 backgrounds/*
 !backgrounds/.gitkeep
+
+# Runtime ephemeral caches (section, preview, vision, thumbnails)
+raw/

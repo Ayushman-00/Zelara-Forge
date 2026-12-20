@@ -332,12 +332,14 @@ class TestBuildSinglePassFiltergraph:
         assert "drawtext=" in fc
         assert "expansion=none" in fc
 
-        # Broadcast voice chain + sidechaincompress music ducking
+        # Fast default voice chain + sidechaincompress music ducking (zero afftdn/loudnorm stall)
         assert (
             "[acut]aformat=sample_rates=48000:channel_layouts=stereo,"
-            "highpass=f=80,afftdn=nf=-25,acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
-            "loudnorm=I=-14:TP=-1.5:LRA=11[avoice]"
+            "highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
+            "alimiter=limit=0.95[avoice]"
         ) in fc
+        assert "afftdn" not in fc
+        assert "loudnorm" not in fc
         assert "[avoice]asplit=2[av_sc][av_mix]" in fc
         assert "[2:a]atrim=start=0:end=5.000000,asetpts=PTS-STARTPTS" in fc
         assert "volume=0.220[amusic]" in fc
@@ -917,6 +919,7 @@ class TestPipelineAnalyzeAndRenderSelected:
             pixabay_api_key="test-pixabay-key",
             paths={
                 "downloads": tmp_path / "downloads",
+                "raw": tmp_path / "raw",
                 "clips": tmp_path / "clips",
                 "final": tmp_path / "final",
                 "logs": tmp_path / "logs",
@@ -1123,7 +1126,7 @@ class TestPipelineAnalyzeAndRenderSelected:
         local_video = tmp_path / "local_source.mp4"
         local_video.write_bytes(b"local-mp4")
         settings = AppSettings(
-            paths={"final": tmp_path / "final"},
+            paths={"final": tmp_path / "final", "raw": tmp_path / "raw"},
             render=RenderConfig(fps=30),
             tracking=TrackingConfig(),
         )
@@ -1484,7 +1487,7 @@ class TestFilterThreadsAndMusicOverrides:
         track = music_dir / "beat.mp3"
         track.write_bytes(b"mp3")
         settings = AppSettings(
-            paths={"final": tmp_path / "final", "music": music_dir},
+            paths={"final": tmp_path / "final", "music": music_dir, "raw": tmp_path / "raw"},
             render=RenderConfig(fps=30),
             tracking=TrackingConfig(),
         )
@@ -1543,3 +1546,350 @@ class TestFilterThreadsAndMusicOverrides:
         assert captured[0].brand_kit.music_volume == pytest.approx(0.14)
         assert captured[1].brand_kit.music_track is None
         assert captured[1].brand_kit.music_volume == pytest.approx(0.10)
+
+
+class TestPhase11RuntimeDefaultsAndCaches:
+    """Verify fast mastering, faststart/hwaccel flags, PID hook, sync lock, and vision cache."""
+
+    def test_fast_vs_broadcast_audio_mastering_chains(self) -> None:
+        from src.config import AudioConfig
+
+        keeps = [KeepInterval(start=0.0, end=3.0)]
+        fg_fast = build_single_pass_filtergraph(
+            keep_intervals=keeps,
+            has_audio=True,
+            settings=AppSettings(audio=AudioConfig(mastering_mode="fast")),
+        )
+        assert (
+            "highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
+            "alimiter=limit=0.95[avoice]"
+        ) in fg_fast.filter_complex
+        assert "afftdn" not in fg_fast.filter_complex
+        assert "loudnorm" not in fg_fast.filter_complex
+
+        fg_broadcast = build_single_pass_filtergraph(
+            keep_intervals=keeps,
+            has_audio=True,
+            settings=AppSettings(audio=AudioConfig(mastering_mode="broadcast")),
+        )
+        assert "afftdn=nf=-25" in fg_broadcast.filter_complex
+        assert "loudnorm=I=-14:TP=-1.5:LRA=11" in fg_broadcast.filter_complex
+
+    def test_movflags_faststart_and_hwaccel_auto_on_real_file_input(
+        self, tmp_path: Path
+    ) -> None:
+        from src.renderer import _is_real_file_input
+
+        src = tmp_path / "real.mp4"
+        src.write_bytes(b"fake-video-bytes")
+        assert _is_real_file_input(src) is True
+        assert _is_real_file_input("lavfi:testsrc=duration=1") is False
+        assert _is_real_file_input("testsrc=size=320x240") is False
+        assert _is_real_file_input("color=black:s=320x240") is False
+
+        req = RenderRequest(
+            job_id="job-faststart",
+            source_path=str(src),
+            clip=ClipCandidate(clip_id="c1", start=0.0, end=1.0),
+            brand_kit=BrandKit(captions_enabled=False, hook_banner_enabled=False),
+            output_path=str(tmp_path / "out.mp4"),
+            burn_captions=False,
+            collection="launch",
+        )
+        # Deliberately omit -movflags from encoder args to confirm render_clip appends it.
+        encoder = EncoderSelection(
+            codec="libx264",
+            is_hardware=False,
+            output_args=["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", "4"],
+        )
+        captured_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured_cmds.append(list(cmd))
+            Path(cmd[-1]).write_bytes(b"mp4")
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch(
+                "src.renderer.probe_media_streams",
+                side_effect=[
+                    MediaProbeInfo(
+                        width=1280, height=720, duration_sec=2.0, has_video=True, has_audio=True
+                    ),
+                    MediaProbeInfo(
+                        width=1080,
+                        height=1920,
+                        duration_sec=1.0,
+                        has_video=True,
+                        has_audio=True,
+                        video_duration_sec=1.000,
+                        audio_duration_sec=1.012,
+                    ),
+                ],
+            ),
+            patch("src.renderer.subprocess.run", side_effect=fake_run),
+        ):
+            res = render_clip(req, settings=AppSettings(), encoder=encoder, ffmpeg_bin="ffmpeg")
+
+        cmd = captured_cmds[0]
+        assert "-hwaccel" in cmd
+        assert cmd[cmd.index("-hwaccel") + 1] == "auto"
+        assert cmd.index("-hwaccel") < cmd.index("-i")
+        assert "-movflags" in cmd
+        assert cmd[cmd.index("-movflags") + 1] == "+faststart"
+        assert res.collection == "launch"
+        assert res.video_duration_sec == pytest.approx(1.0)
+        assert res.audio_duration_sec == pytest.approx(1.012)
+        assert res.av_duration_delta_sec == pytest.approx(0.012)
+
+    def test_active_pid_registry_hook_and_scoped_cancel(self) -> None:
+        from src.renderer import (
+            cancel_active_processes,
+            list_active_process_pids,
+            register_active_process,
+            unregister_active_process,
+        )
+
+        p_alpha = MagicMock()
+        p_alpha.pid = 999001
+        p_alpha.poll.return_value = None
+        p_alpha.stdin = None
+        p_alpha.stdout = MagicMock()
+        p_alpha.stderr = MagicMock()
+
+        p_beta = MagicMock()
+        p_beta.pid = 999002
+        p_beta.poll.return_value = None
+        p_beta.stdin = None
+        p_beta.stdout = MagicMock()
+        p_beta.stderr = MagicMock()
+
+        try:
+            register_active_process(p_alpha, scope="alpha")
+            register_active_process(p_beta, scope="beta")
+            assert 999001 in list_active_process_pids("alpha")
+            assert 999002 not in list_active_process_pids("alpha")
+
+            killed_alpha = cancel_active_processes("alpha")
+            assert killed_alpha == 1
+            p_alpha.kill.assert_called_once()
+            p_alpha.wait.assert_called_once()
+            p_alpha.stdout.close.assert_called_once()
+            p_alpha.stderr.close.assert_called_once()
+            assert 999001 not in list_active_process_pids()
+            assert 999002 in list_active_process_pids()
+
+            killed_rest = cancel_active_processes(None)
+            assert killed_rest == 1
+            p_beta.kill.assert_called_once()
+            assert list_active_process_pids() == []
+        finally:
+            unregister_active_process(999001)
+            unregister_active_process(999002)
+
+    def test_custom_audio_replace_forces_jump_cuts_disabled_in_pipeline(
+        self, tmp_path: Path
+    ) -> None:
+        local_video = tmp_path / "src.mp4"
+        local_video.write_bytes(b"mp4")
+        vo = tmp_path / "vo.wav"
+        vo.write_bytes(b"wav")
+
+        settings = AppSettings(
+            paths={"final": tmp_path / "final", "raw": tmp_path / "raw"},
+            highlight=HighlightConfig(jump_cuts_enabled=True),
+        )
+        words = [_word("One", 0.0, 0.4), _word("Two", 2.0, 2.4)]
+        clip = ClipCandidate(
+            clip_id="c1",
+            start=0.0,
+            end=3.0,
+            words=words,
+            custom_audio_path=str(vo),
+            custom_audio_mode="replace",
+        )
+        analysis = AnalyzeResult(
+            job_id="job-sync-lock",
+            source_path=str(local_video),
+            audio_path=str(tmp_path / "a.mp3"),
+            duration_sec=3.0,
+            transcript=Transcript(words=words, duration_sec=3.0),
+            candidates=[clip],
+            collection="vo-pack",
+        )
+        vision_stub = VisionProbeResult(
+            source_path=str(local_video),
+            source_width=1920,
+            source_height=1080,
+            duration_sec=3.0,
+            pipe_width=320,
+            pipe_height=180,
+            sample_fps=2.5,
+            shots=[ShotInterval(shot_index=0, start=0.0, end=3.0)],
+            frames=[],
+        )
+        captured: list[RenderRequest] = []
+
+        def fake_render(req: RenderRequest, **_: object) -> RenderResult:
+            captured.append(req)
+            return RenderResult(
+                job_id=req.job_id,
+                clip_id=req.clip.clip_id,
+                output_path=req.output_path,
+                duration_sec=3.0,
+                encoder_used="libx264",
+                collection=req.collection,
+                video_duration_sec=3.0,
+                audio_duration_sec=3.0,
+                av_duration_delta_sec=0.0,
+            )
+
+        with (
+            patch("src.pipeline.probe_video_vision", return_value=vision_stub),
+            patch("src.pipeline.render_clip", side_effect=fake_render),
+        ):
+            results = render_selected(
+                analysis,
+                settings=settings,
+                jump_cuts_enabled=True,
+                burn_captions=False,
+            )
+
+        assert len(captured) == 1
+        assert captured[0].jump_cuts_enabled is False
+        assert captured[0].keep_intervals == [KeepInterval(start=0.0, end=3.0)]
+        assert captured[0].collection == "vo-pack"
+        assert results[0].collection == "vo-pack"
+        assert results[0].av_duration_delta_sec == pytest.approx(0.0)
+
+    def test_vision_cache_hit_and_corrupt_json_invalidation(self, tmp_path: Path) -> None:
+        raw_dir = tmp_path / "raw"
+        clips_dir = tmp_path / "clips"
+        final_dir = tmp_path / "final"
+        settings = AppSettings(
+            paths={"raw": raw_dir, "clips": clips_dir, "final": final_dir},
+        )
+        url = "https://example.com/watch?v=cachetest"
+        clip = ClipCandidate(clip_id="c1", start=10.0, end=15.0)
+        analysis = AnalyzeResult(
+            job_id="job-vcache",
+            source_url=url,
+            audio_path=str(tmp_path / "a.mp3"),
+            duration_sec=30.0,
+            transcript=Transcript(duration_sec=30.0),
+            candidates=[clip],
+        )
+        vision_stub = VisionProbeResult(
+            source_path="section.mp4",
+            source_width=1920,
+            source_height=1080,
+            duration_sec=5.0,
+            pipe_width=320,
+            pipe_height=180,
+            sample_fps=2.5,
+            shots=[ShotInterval(shot_index=0, start=0.0, end=5.0)],
+            frames=[],
+        )
+
+        def fake_download(
+            _url: str, _s: float, _e: float, out_path: Path, **_: object
+        ) -> Path:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"section-mp4-data")
+            return out_path
+
+        def fake_render(req: RenderRequest, **_: object) -> RenderResult:
+            return RenderResult(
+                job_id=req.job_id,
+                clip_id=req.clip.clip_id,
+                output_path=req.output_path,
+                duration_sec=5.0,
+                encoder_used="libx264",
+            )
+
+        with (
+            patch("src.pipeline.download_clip_section", side_effect=fake_download) as mock_dl,
+            patch("src.pipeline.probe_video_vision", return_value=vision_stub) as mock_probe,
+            patch("src.pipeline.render_clip", side_effect=fake_render),
+        ):
+            # 1st run: downloads section & probes vision, persists cache under raw/vision_cache
+            render_selected(analysis, settings=settings, burn_captions=False)
+            assert mock_dl.call_count == 1
+            assert mock_probe.call_count == 1
+            cache_files = list((raw_dir / "vision_cache").glob("*.json"))
+            assert len(cache_files) == 1
+
+            # 2nd run: cache hit skips BOTH download and MediaPipe probe
+            render_selected(analysis, settings=settings, burn_captions=False)
+            assert mock_dl.call_count == 1
+            assert mock_probe.call_count == 1
+
+            # Corrupt JSON invalidates cache gracefully and triggers re-probe
+            cache_files[0].write_text("{not-valid-json", encoding="utf-8")
+            render_selected(analysis, settings=settings, burn_captions=False)
+            assert mock_dl.call_count == 1
+            assert mock_probe.call_count == 2
+            rebuilt = json.loads(cache_files[0].read_text(encoding="utf-8"))
+            assert rebuilt["schema_version"] == 1
+
+            # Schema mismatch also invalidates gracefully and re-probes
+            rebuilt["schema_version"] = 999
+            cache_files[0].write_text(json.dumps(rebuilt), encoding="utf-8")
+            render_selected(analysis, settings=settings, burn_captions=False)
+            assert mock_probe.call_count == 3
+
+    def test_analyze_skips_groq_whisper_for_non_speech_and_threads_modes(
+        self, tmp_path: Path
+    ) -> None:
+        audio_file = tmp_path / "audio.mp3"
+        audio_file.write_bytes(b"mp3")
+        proxy_file = tmp_path / "proxy.mp4"
+        proxy_file.write_bytes(b"mp4")
+        fake_ingest = SimpleNamespace(
+            source_id="vid-silent",
+            source_url="https://example.com/v",
+            source_path="",
+            audio_path=audio_file,
+            title="Silent Demo",
+            duration_sec=12.0,
+            analysis_start_sec=0.0,
+            analysis_end_sec=None,
+            analyzed_duration_sec=12.0,
+            heatmap_peaks=[],
+            vocal_peaks=[],
+            has_audio=True,
+            source_audio_kind="voiceless",
+        )
+        visual_cand = ClipCandidate(
+            clip_id="vis-1",
+            start=1.0,
+            end=6.0,
+            curation_mode="visual_motion",
+        )
+        settings = AppSettings(
+            groq_api_key="",
+            paths={"downloads": tmp_path / "downloads", "raw": tmp_path / "raw"},
+        )
+
+        with (
+            patch("src.pipeline.fetch_audio_and_signals", return_value=fake_ingest),
+            patch("src.pipeline.transcribe_audio") as mock_transcribe,
+            patch("src.pipeline.fetch_visual_analysis_proxy", return_value=proxy_file),
+            patch(
+                "src.multimodal_vision.curate_visual_shorts",
+                return_value=([visual_cand], "visual_motion"),
+            ),
+        ):
+            res = analyze(
+                "https://example.com/v",
+                settings=settings,
+                vision_curation_mode="offline_motion",
+                collection="silent-reels",
+            )
+
+        mock_transcribe.assert_not_called()
+        assert res.source_audio_kind == "voiceless"
+        assert res.vision_curation_mode == "offline_motion"
+        assert res.resolved_curation_mode == "offline_motion"
+        assert res.collection == "silent-reels"
+        assert res.candidates[0].resolved_curation_mode == "offline_motion"

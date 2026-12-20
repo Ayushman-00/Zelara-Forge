@@ -7,6 +7,7 @@ All detected shot intervals and frame observations use source-clip timestamps
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -48,6 +49,119 @@ _STD_ERROR_HANDLE = -12
 _STDERR_HANDLE_LOCK = threading.Lock()
 _PERSISTENT_NULL_STREAM: IO[bytes] | None = None
 _PERSISTENT_NULL_HANDLE: int | None = None
+
+_MP_CACHE_LOCK = threading.Lock()
+_MP_CACHE_GENERATION = 0
+_MP_THREAD_LOCAL = threading.local()
+_MP_ALL_CACHED_ENTRIES: list[_CachedLandmarkerEntry] = []
+
+
+class _CachedLandmarkerEntry:
+    """Thread-local cached MediaPipe FaceLandmarker with monotonic timestamp tracking."""
+
+    def __init__(self, landmarker: Any, generation: int) -> None:
+        self.landmarker = landmarker
+        self.generation = generation
+        self.last_ts_ms: int = -1
+
+    def close(self) -> None:
+        close_fn = getattr(self.landmarker, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+            return
+        exit_fn = getattr(self.landmarker, "__exit__", None)
+        if callable(exit_fn):
+            try:
+                exit_fn(None, None, None)
+            except Exception:
+                pass
+
+
+def clear_mediapipe_cache() -> None:
+    """Close and clear all thread-local cached MediaPipe FaceLandmarker instances."""
+    global _MP_CACHE_GENERATION
+    with _MP_CACHE_LOCK:
+        _MP_CACHE_GENERATION += 1
+        entries = list(_MP_ALL_CACHED_ENTRIES)
+        _MP_ALL_CACHED_ENTRIES.clear()
+    for entry in entries:
+        entry.close()
+    if hasattr(_MP_THREAD_LOCAL, "entries"):
+        _MP_THREAD_LOCAL.entries.clear()
+
+
+def _model_cache_key(
+    model_path: Path | None,
+    *,
+    num_faces: int,
+    min_face_detection_confidence: float,
+    min_face_presence_confidence: float,
+    min_tracking_confidence: float,
+) -> str:
+    target = Path(model_path) if model_path is not None else DEFAULT_FACE_LANDMARKER_MODEL_PATH
+    try:
+        resolved_str = str(target.resolve())
+        stat = target.stat()
+        sig = f"{resolved_str}|{stat.st_size}|{stat.st_mtime_ns}"
+    except OSError:
+        sig = str(target)
+    payload = (
+        f"{sig}|{num_faces}|{min_face_detection_confidence:.4f}|"
+        f"{min_face_presence_confidence:.4f}|{min_tracking_confidence:.4f}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _get_cached_face_landmarker(
+    model_path: Path | None = None,
+    *,
+    num_faces: int = DEFAULT_NUM_FACES,
+    min_face_detection_confidence: float = 0.5,
+    min_face_presence_confidence: float = 0.5,
+    min_tracking_confidence: float = 0.5,
+) -> _CachedLandmarkerEntry:
+    """Return a thread-local cached FaceLandmarker keyed by model path hash and params."""
+    key = _model_cache_key(
+        model_path,
+        num_faces=num_faces,
+        min_face_detection_confidence=min_face_detection_confidence,
+        min_face_presence_confidence=min_face_presence_confidence,
+        min_tracking_confidence=min_tracking_confidence,
+    )
+    with _MP_CACHE_LOCK:
+        current_gen = _MP_CACHE_GENERATION
+
+    local_entries: dict[str, _CachedLandmarkerEntry] | None = getattr(
+        _MP_THREAD_LOCAL, "entries", None
+    )
+    local_gen: int = getattr(_MP_THREAD_LOCAL, "generation", -1)
+    if local_entries is None or local_gen != current_gen:
+        local_entries = {}
+        _MP_THREAD_LOCAL.entries = local_entries
+        _MP_THREAD_LOCAL.generation = current_gen
+
+    entry = local_entries.get(key)
+    if entry is not None and entry.generation == current_gen:
+        return entry
+
+    landmarker = create_face_landmarker(
+        model_path,
+        num_faces=num_faces,
+        min_face_detection_confidence=min_face_detection_confidence,
+        min_face_presence_confidence=min_face_presence_confidence,
+        min_tracking_confidence=min_tracking_confidence,
+    )
+    entry = _CachedLandmarkerEntry(landmarker=landmarker, generation=current_gen)
+    with _MP_CACHE_LOCK:
+        if current_gen != _MP_CACHE_GENERATION:
+            entry.close()
+            raise VisionProbeError("MediaPipe cache was cleared during initialization.")
+        _MP_ALL_CACHED_ENTRIES.append(entry)
+    local_entries[key] = entry
+    return entry
 
 
 @contextmanager
@@ -619,6 +733,28 @@ def extract_faces_from_result(result: Any) -> list[DetectedFace]:
     return faces
 
 
+def _read_exact_into(stream: IO[bytes], buf: bytearray) -> int:
+    """Fill ``buf`` from ``stream`` using ``readinto`` when possible; return bytes read."""
+    view = memoryview(buf)
+    total = 0
+    size = len(buf)
+    while total < size:
+        readinto = getattr(stream, "readinto", None)
+        if callable(readinto):
+            n = readinto(view[total:])
+            if not n:
+                break
+            total += int(n)
+        else:
+            piece = stream.read(size - total)
+            if not piece:
+                break
+            n = len(piece)
+            view[total : total + n] = piece
+            total += n
+    return total
+
+
 def _read_exact_frame(stream: IO[bytes], frame_bytes: int) -> bytes:
     """Read up to ``frame_bytes`` bytes from a buffered stream without redundant copies."""
     chunks: list[bytes] = []
@@ -655,25 +791,23 @@ def _build_vision_pipe_command(
     pipe_width: int,
     pipe_height: int,
     sample_fps: float,
-    scene_threshold: float,
+    scene_threshold: float = DEFAULT_SCENE_THRESHOLD,
 ) -> list[str]:
-    """Build single-decode FFmpeg command outputting both shot logs and 320px rgb24 frames."""
-    filter_complex = (
-        f"[0:v]setpts=PTS-STARTPTS,split=2[vshot][vpipe];"
-        f"[vshot]select='gt(scene,{scene_threshold:g})',showinfo,nullsink;"
-        f"[vpipe]fps={sample_fps:g},scale={pipe_width}:{pipe_height}:flags=fast_bilinear[vout]"
+    """Build single-decode FFmpeg command outputting 320px rgb24 frames (no duplicate shot pass)."""
+    del scene_threshold
+    vf_chain = (
+        f"setpts=PTS-STARTPTS,fps={sample_fps:g},"
+        f"scale={pipe_width}:{pipe_height}:flags=fast_bilinear"
     )
     return [
         ffmpeg_bin,
         "-hide_banner",
         "-loglevel",
-        "info",
+        "error",
         "-i",
         str(video_path),
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        "[vout]",
+        "-vf",
+        vf_chain,
         "-an",
         "-sn",
         "-dn",
@@ -683,6 +817,116 @@ def _build_vision_pipe_command(
         "rgb24",
         "pipe:1",
     ]
+
+
+def _resolve_pipe_shot_threshold(scene_threshold: float) -> float:
+    """Map FFmpeg-style scene threshold into normalized 320px RGB mean-abs diff threshold."""
+    return min(0.50, max(0.15, float(scene_threshold) * 0.75))
+
+
+def _refine_cut_timestamp(
+    video_path: Path,
+    t_prev: float,
+    t_curr: float,
+    *,
+    source_width: int,
+    source_height: int,
+    ffmpeg_bin: str,
+    refine_fps: float = 20.0,
+    refine_width: int = 160,
+) -> float:
+    """Refine a coarse shot cut inside ``[t_prev, t_curr]`` via a tiny 160px local probe."""
+    try:
+        if not video_path.is_file() or video_path.stat().st_size <= 1024:
+            return t_curr
+    except OSError:
+        return t_curr
+
+    win_start = max(0.0, t_prev - 0.08)
+    win_end = t_curr + 0.12
+    win_dur = max(0.15, win_end - win_start)
+    ref_h = compute_scaled_height(source_width, source_height, refine_width)
+    frame_bytes = refine_width * ref_h * 3
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{win_start:.3f}",
+        "-t",
+        f"{win_dur:.3f}",
+        "-i",
+        str(video_path),
+        "-vf",
+        f"setpts=PTS-STARTPTS,fps={refine_fps:g},scale={refine_width}:{ref_h}:flags=fast_bilinear",
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        return t_curr
+
+    stderr_chunks: list[str] = []
+    stderr_thread = threading.Thread(
+        target=_drain_stream_text,
+        args=(proc.stderr, stderr_chunks),
+        daemon=True,
+    )
+    stderr_thread.start()
+
+    buf = bytearray(frame_bytes)
+    view = np.frombuffer(buf, dtype=np.uint8).reshape((ref_h, refine_width, 3))
+    prev_i16: np.ndarray | None = None
+    best_energy = -1.0
+    best_ts = t_curr
+    idx = 0
+    returncode = -1
+    try:
+        if proc.stdout is None:
+            return t_curr
+        while True:
+            n_read = _read_exact_into(proc.stdout, buf)
+            if n_read < frame_bytes:
+                break
+            curr_i16 = view.astype(np.int16)
+            if prev_i16 is not None:
+                energy = float(np.abs(curr_i16 - prev_i16).sum()) / float(curr_i16.size * 255.0)
+                if energy > best_energy:
+                    best_energy = energy
+                    best_ts = round(win_start + idx / refine_fps, 4)
+            prev_i16 = curr_i16
+            idx += 1
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+        return t_curr
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        returncode = proc.wait()
+        stderr_thread.join(timeout=3.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    if returncode != 0 or idx < 2 or best_energy <= 0.0:
+        return t_curr
+    return best_ts
 
 
 def probe_video_vision(
@@ -696,7 +940,7 @@ def probe_video_vision(
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
 ) -> VisionProbeResult:
-    """Probe shot boundaries and per-frame MediaPipe face observations in a single FFmpeg pass."""
+    """Probe shot boundaries and per-frame MediaPipe face observations in a single 320px pass."""
     path = Path(video_path)
     if not path.is_file():
         raise FileNotFoundError(f"Video file not found: {path}")
@@ -710,6 +954,7 @@ def probe_video_vision(
     source_width, source_height, duration_sec = probe_video_metadata(path, ffprobe_bin=ffprobe_bin)
     pipe_height = compute_scaled_height(source_width, source_height, pipe_width)
     frame_bytes = pipe_width * pipe_height * 3
+    cut_threshold = _resolve_pipe_shot_threshold(scene_threshold)
 
     ffmpeg_exe = ffmpeg_bin or _resolve_binary("ffmpeg")
     cmd = _build_vision_pipe_command(
@@ -722,73 +967,91 @@ def probe_video_vision(
     )
 
     observations: list[FrameObservation] = []
+    coarse_cuts: list[tuple[float, float]] = []
     stderr_chunks: list[str] = []
 
-    with create_face_landmarker(model_path, num_faces=num_faces) as landmarker:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(f"Required executable not found: {ffmpeg_exe}") from exc
+    cached_entry = _get_cached_face_landmarker(model_path, num_faces=num_faces)
+    landmarker = cached_entry.landmarker
+    ts_offset_ms = 0 if cached_entry.last_ts_ms < 0 else (cached_entry.last_ts_ms + 1000)
 
-        stderr_thread = threading.Thread(
-            target=_drain_stream_text,
-            args=(proc.stderr, stderr_chunks),
-            daemon=True,
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        stderr_thread.start()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Required executable not found: {ffmpeg_exe}") from exc
 
-        returncode = -1
-        try:
-            if proc.stdout is None:
-                raise VisionProbeError("ffmpeg stdout pipe was not opened")
+    stderr_thread = threading.Thread(
+        target=_drain_stream_text,
+        args=(proc.stderr, stderr_chunks),
+        daemon=True,
+    )
+    stderr_thread.start()
 
-            frame_index = 0
-            prev_ts_ms = -1
-            prev_frame_i16: np.ndarray | None = None
-            while True:
-                raw_frame = _read_exact_frame(proc.stdout, frame_bytes)
-                if not raw_frame or len(raw_frame) < frame_bytes:
-                    break
+    # Allocate ONE reusable frame buffer outside the loop (zero per-frame heap alloc).
+    frame_buf = bytearray(frame_bytes)
+    frame_view = np.frombuffer(frame_buf, dtype=np.uint8).reshape((pipe_height, pipe_width, 3))
+    returncode = -1
+    try:
+        if proc.stdout is None:
+            raise VisionProbeError("ffmpeg stdout pipe was not opened")
 
-                # Zero-copy uint8 view kept alive across MediaPipe detect_for_video.
-                frame_view = np.frombuffer(raw_frame, dtype=np.uint8).reshape(
-                    (pipe_height, pipe_width, 3)
+        frame_index = 0
+        prev_local_ts_ms = -1
+        prev_frame_i16: np.ndarray | None = None
+        while True:
+            n_read = _read_exact_into(proc.stdout, frame_buf)
+            if n_read < frame_bytes:
+                break
+
+            motion_x, motion_energy, prev_frame_i16 = compute_frame_motion(
+                frame_view,
+                prev_frame_i16,
+            )
+            timestamp_sec = round(frame_index / sample_fps, 6)
+            if frame_index > 0 and motion_energy >= cut_threshold:
+                prev_ts_sec = round((frame_index - 1) / sample_fps, 6)
+                coarse_cuts.append((prev_ts_sec, timestamp_sec))
+
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_view)
+            local_ts_ms = max(prev_local_ts_ms + 1, int(round(timestamp_sec * 1000.0)))
+            prev_local_ts_ms = local_ts_ms
+            mp_ts_ms = ts_offset_ms + local_ts_ms
+            cached_entry.last_ts_ms = mp_ts_ms
+
+            mp_result = landmarker.detect_for_video(mp_image, mp_ts_ms)
+            faces = extract_faces_from_result(mp_result)
+            observations.append(
+                FrameObservation(
+                    frame_index=frame_index,
+                    timestamp=timestamp_sec,
+                    faces=faces,
+                    motion_x=motion_x,
+                    motion_energy=motion_energy,
                 )
-                motion_x, motion_energy, prev_frame_i16 = compute_frame_motion(
-                    frame_view,
-                    prev_frame_i16,
-                )
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_view)
-
-                timestamp_sec = round(frame_index / sample_fps, 6)
-                timestamp_ms = max(prev_ts_ms + 1, int(round(timestamp_sec * 1000.0)))
-                prev_ts_ms = timestamp_ms
-
-                mp_result = landmarker.detect_for_video(mp_image, timestamp_ms)
-                faces = extract_faces_from_result(mp_result)
-                observations.append(
-                    FrameObservation(
-                        frame_index=frame_index,
-                        timestamp=timestamp_sec,
-                        faces=faces,
-                        motion_x=motion_x,
-                        motion_energy=motion_energy,
-                    )
-                )
-                frame_index += 1
-        except Exception:
-            if proc.poll() is None:
-                proc.kill()
-            raise
-        finally:
-            if proc.stdout is not None:
+            )
+            frame_index += 1
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if proc.stdout is not None:
+            try:
                 proc.stdout.close()
-            returncode = proc.wait()
-            stderr_thread.join(timeout=5.0)
+            except OSError:
+                pass
+        returncode = proc.wait()
+        stderr_thread.join(timeout=5.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
     stderr_text = "".join(stderr_chunks)
     if returncode != 0:
@@ -798,7 +1061,17 @@ def probe_video_vision(
     effective_duration = (
         duration_sec if duration_sec > 0.0 else round(len(observations) / sample_fps, 6)
     )
-    cut_times = parse_showinfo_pts_times(stderr_text)
+    cut_times = [
+        _refine_cut_timestamp(
+            path,
+            t_prev,
+            t_curr,
+            source_width=source_width,
+            source_height=source_height,
+            ffmpeg_bin=ffmpeg_exe,
+        )
+        for t_prev, t_curr in coarse_cuts
+    ]
     shots = build_shot_intervals(cut_times, effective_duration)
 
     return VisionProbeResult(
@@ -829,6 +1102,7 @@ __all__ = [
     "VisionProbeError",
     "VisionProbeResult",
     "build_shot_intervals",
+    "clear_mediapipe_cache",
     "compute_frame_motion",
     "compute_scaled_height",
     "create_face_landmarker",

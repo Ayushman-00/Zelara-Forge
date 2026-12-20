@@ -612,11 +612,14 @@ def test_youtube_cookies_file_and_browser_wired_to_all_ytdlp_calls(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
+    from src.config import PathsConfig
+
     settings = AppSettings(
+        paths=PathsConfig(raw=tmp_path / "raw"),
         ingest=IngestConfig(
             cookies_file=str(cookie_file),
             cookies_from_browser="chrome",
-        )
+        ),
     )
     url = "https://www.youtube.com/watch?v=cookie_vid"
     fetch_audio_and_signals(url, tmp_path / "work", settings=settings)
@@ -642,7 +645,7 @@ def test_ingest_cookie_config_normalization_and_omission_when_unset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src.config import AppSettings, IngestConfig, load_settings
+    from src.config import AppSettings, IngestConfig, PathsConfig, load_settings
 
     cfg = IngestConfig(cookies_file="   ", cookies_from_browser="")
     assert cfg.cookies_file is None
@@ -650,6 +653,7 @@ def test_ingest_cookie_config_normalization_and_omission_when_unset(
 
     yaml_path = tmp_path / "custom.yaml"
     yaml_path.write_text(
+        f"paths:\n  raw: {(tmp_path / 'raw').as_posix()}\n"
         "ingest:\n  cookies_from_browser: firefox\n",
         encoding="utf-8",
     )
@@ -673,7 +677,7 @@ def test_ingest_cookie_config_normalization_and_omission_when_unset(
         start_sec=1.0,
         end_sec=3.0,
         out_path=tmp_path / "out.mp4",
-        settings=AppSettings(ingest=cfg),
+        settings=AppSettings(paths=PathsConfig(raw=tmp_path / "raw"), ingest=cfg),
     )
     assert len(recorded_cmds) == 1
     assert "--cookies" not in recorded_cmds[0]

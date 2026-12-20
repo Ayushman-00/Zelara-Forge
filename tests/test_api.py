@@ -40,6 +40,9 @@ from src.web.server import create_app
 def _make_settings(tmp_path: Path, *, presets_dir: Path | None = None) -> AppSettings:
     paths = PathsConfig(
         downloads=tmp_path / "downloads",
+        raw=tmp_path / "raw",
+        output=tmp_path / "output",
+        library=tmp_path / "library",
         clips=tmp_path / "output" / "clips",
         final=tmp_path / "output" / "final",
         logs=tmp_path / "output" / "logs",
@@ -3420,3 +3423,748 @@ def test_studio_ui_v24_obsidian_and_anti_slop_guardrails() -> None:
         assert hex_token in css.lower()
 
 
+
+
+# ---------------------------------------------------------------------------
+# P11: Bounded Memory, Storage/Collections Lifecycle & Declarative UI Schema
+# ---------------------------------------------------------------------------
+
+
+def _make_storage_settings(
+    tmp_path: Path,
+    *,
+    pixabay_api_key: str = "test-pixabay-key",
+    gemini_api_key: str = "",
+) -> AppSettings:
+    paths = PathsConfig(
+        downloads=tmp_path / "downloads",
+        raw=tmp_path / "raw",
+        output=tmp_path / "output",
+        library=tmp_path / "library",
+        clips=tmp_path / "output" / "clips",
+        final=tmp_path / "output" / "final",
+        logs=tmp_path / "output" / "logs",
+        music=tmp_path / "music",
+        backgrounds=tmp_path / "backgrounds",
+        credentials=tmp_path / "credentials",
+        fonts=tmp_path / "assets" / "fonts",
+    )
+    return AppSettings(
+        groq_api_key="test-groq-key",
+        pixabay_api_key=pixabay_api_key,
+        gemini_api_key=gemini_api_key,
+        paths=paths,
+    )
+
+
+def test_analyze_multipart_streams_in_1mb_chunks(tmp_path: Path) -> None:
+    """Verify POST /api/analyze streams uploaded video in 1 MB chunks instead of full read()."""
+    from src.web import server as server_mod
+
+    read_sizes: list[int] = []
+
+    class _ChunkedUpload:
+        def __init__(self, filename: str, total_bytes: int) -> None:
+            self.filename = filename
+            self._remaining = total_bytes
+
+        async def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            assert size == 1024 * 1024, f"Expected 1 MB chunk read, got {size}"
+            if self._remaining <= 0:
+                return b""
+            take = min(size, self._remaining)
+            self._remaining -= take
+            return b"x" * take
+
+    fake_upload = _ChunkedUpload("big.mp4", 2 * 1024 * 1024 + 123)
+    target_dir = tmp_path / "raw" / "uploads"
+
+    dest = asyncio.run(
+        server_mod._stream_upload_to_target(
+            fake_upload,
+            target_dir=target_dir,
+            safe_name="big.mp4",
+            media_label="media",
+        )
+    )
+    assert dest.is_file()
+    assert dest.stat().st_size == 2 * 1024 * 1024 + 123
+    assert len(read_sizes) == 4  # 1MB + 1MB + 123B + EOF
+    assert all(s == 1024 * 1024 for s in read_sizes)
+
+
+def test_job_manager_lru_cache_eviction_and_lazy_reload(tmp_path: Path) -> None:
+    """JobManager caps RAM cache to 10 jobs and lazily reloads evicted jobs from disk."""
+    settings = _make_storage_settings(tmp_path)
+    manager = JobManager(settings)
+    try:
+        for i in range(12):
+            rec = _sample_analyze_result(tmp_path, job_id=f"job-{i:02d}")
+            from src.web.jobs import JobRecord
+
+            jr = JobRecord(
+                job_id=rec.job_id,
+                status="ready",
+                stage="ready",
+                progress=100,
+                title=f"Job {i:02d}",
+                transcript=rec.transcript,
+                candidates=rec.candidates,
+            )
+            manager._cache_put(jr.job_id, jr)
+            manager._persist_job(jr)
+
+        assert manager.ram_cache_count == 10
+        assert "job-00" not in manager._jobs
+        assert "job-01" not in manager._jobs
+        assert "job-11" in manager._jobs
+
+        # list_jobs() must NOT evict MRU entries or blow past cap
+        summaries = manager.list_jobs()
+        assert len(summaries) == 12
+        assert manager.ram_cache_count == 10
+
+        # Accessing evicted job-00 lazily reloads it from disk and evicts job-02
+        reloaded = manager.get_job("job-00")
+        assert reloaded.job_id == "job-00"
+        assert reloaded.title == "Job 00"
+        assert manager.ram_cache_count == 10
+        assert "job-00" in manager._jobs
+        assert "job-02" not in manager._jobs
+    finally:
+        manager.shutdown()
+
+
+def test_collection_slug_traversal_rejected(tmp_path: Path) -> None:
+    """Reject ../ traversal and invalid characters on collection slug endpoints."""
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        for bad_slug in ("../escape", "a/b", "a\\b", "has space", "..", ""):
+            resp = client.post("/api/collections", json={"slug": bad_slug})
+            assert resp.status_code == 400, f"Expected 400 for {bad_slug!r}, got {resp.status_code}"
+
+        # Encoded traversal on DELETE
+        resp = client.delete("/api/collections/bad.slug")
+        assert resp.status_code == 400
+
+        # Invalid collection on POST /api/analyze
+        resp = client.post(
+            "/api/analyze",
+            json={"source_path": str(tmp_path / "x.mp4"), "collection": "../evil"},
+        )
+        assert resp.status_code == 400
+
+
+def test_storage_clear_raw_preserves_collections_and_calls_mediapipe_clear(
+    tmp_path: Path,
+) -> None:
+    """clear-raw wipes raw/* and clears MediaPipe cache while preserving collections & library."""
+    settings = _make_storage_settings(tmp_path)
+    raw_file = settings.resolve_path(settings.paths.raw) / "section_cache" / "cached.mp4"
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_file.write_bytes(b"r" * 4096)
+
+    col_file = settings.resolve_path(settings.paths.output) / "collections" / "podcast" / "c.mp4"
+    col_file.parent.mkdir(parents=True, exist_ok=True)
+    col_file.write_bytes(b"c" * 2048)
+
+    lib_file = settings.resolve_path(settings.paths.music) / "track.mp3"
+    lib_file.parent.mkdir(parents=True, exist_ok=True)
+    lib_file.write_bytes(b"m" * 1024)
+
+    app = create_app(settings)
+    with (
+        patch("src.web.storage.call_clear_mediapipe_cache", return_value=True) as mock_mp_clear,
+        TestClient(app) as client,
+    ):
+        before = client.get("/api/storage").json()
+        assert before["raw_bytes"] == 4096
+        assert before["collections_total_bytes"] == 2048
+        assert before["ram_cache_limit"] == 10
+        assert "protected_library_notice" in before
+
+        cleared = client.post("/api/storage/clear-raw")
+        assert cleared.status_code == 200
+        body = cleared.json()
+        assert body["cleared"] == "raw"
+        assert body["freed_bytes"] == 4096
+        assert body["mediapipe_cache_cleared"] is True
+        mock_mp_clear.assert_called_once()
+
+        assert not raw_file.exists()
+        assert col_file.is_file()
+        assert lib_file.is_file()
+
+
+def test_storage_purge_all_never_touches_protected_library(tmp_path: Path) -> None:
+    """purge-all wipes raw/, collections/, logs/ and NEVER touches protected user library."""
+    settings = _make_storage_settings(tmp_path)
+    # Ephemeral + output targets that SHOULD be wiped
+    raw_f = settings.resolve_path(settings.paths.raw) / "temp.mp4"
+    col_f = settings.resolve_path(settings.paths.output) / "collections" / "series" / "clip.mp4"
+    log_f = settings.resolve_path(settings.paths.logs) / "jobs" / "job-1.json"
+    for f in (raw_f, col_f, log_f):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x" * 512)
+
+    # Protected user library files that MUST survive
+    protected_files = [
+        tmp_path / "presets" / "custom.json",
+        settings.resolve_path(settings.paths.music) / "song.mp3",
+        settings.resolve_path(settings.paths.backgrounds) / "bg.mp4",
+        settings.resolve_path(settings.paths.library) / "asset.png",
+        tmp_path / ".env",
+        settings.resolve_path(settings.paths.credentials) / "client_secret.json",
+    ]
+    for pf in protected_files:
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text("KEEP", encoding="utf-8")
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        resp = client.post("/api/storage/purge-all")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["cleared"] == "all"
+        assert body["protected_library_untouched"] is True
+
+    assert not raw_f.exists()
+    assert not col_f.exists()
+    assert not log_f.exists()
+    for pf in protected_files:
+        assert pf.is_file(), f"Protected file was deleted: {pf}"
+
+
+def test_collection_delete_cleans_dangling_render_paths(tmp_path: Path) -> None:
+    """DELETE /api/collections/{slug} deletes folder and clears dangling render_result refs."""
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        create_resp = client.post("/api/collections", json={"slug": "my-series"})
+        assert create_resp.status_code == 201
+
+        clip_file = (
+            settings.resolve_path(settings.paths.output)
+            / "collections"
+            / "my-series"
+            / "clip-01.mp4"
+        )
+        clip_file.parent.mkdir(parents=True, exist_ok=True)
+        clip_file.write_bytes(b"mp4data")
+
+        rec = _sample_analyze_result(tmp_path, job_id="job-col-clean")
+        manager: JobManager = app.state.job_manager
+        from src.web.jobs import ClipUIState, JobRecord
+
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            collection="my-series",
+            transcript=rec.transcript,
+            candidates=rec.candidates,
+            clip_states={
+                "clip-01": ClipUIState(
+                    render_status="rendered",
+                    render_progress=100,
+                    render_result=ClipRenderResultInfo(
+                        output_path=str(clip_file),
+                        duration_sec=3.0,
+                        encoder_used="libx264",
+                        file_size_bytes=7,
+                    ),
+                )
+            },
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+
+        del_resp = client.delete("/api/collections/my-series")
+        assert del_resp.status_code == 200
+        del_body = del_resp.json()
+        assert del_body["deleted"] == "my-series"
+        assert del_body["cleaned_render_refs"] == 1
+        assert not clip_file.exists()
+
+        updated = manager.get_job("job-col-clean")
+        assert updated.clip_states["clip-01"].render_result is None
+        assert updated.clip_states["clip-01"].render_status == "idle"
+
+
+def test_storage_winerror32_returns_409_not_500(tmp_path: Path) -> None:
+    """Locked file (WinError 32) retries 3x with 150ms backoff and returns HTTP 409."""
+    from src.web import storage as storage_mod
+
+    settings = _make_storage_settings(tmp_path)
+    locked = settings.resolve_path(settings.paths.raw) / "busy.mp4"
+    locked.parent.mkdir(parents=True, exist_ok=True)
+    locked.write_bytes(b"locked")
+
+    err = PermissionError(13, "The process cannot access the file")
+    err.winerror = 32  # type: ignore[attr-defined]
+
+    app = create_app(settings)
+    with (
+        patch.object(Path, "unlink", side_effect=err) as mock_unlink,
+        patch.object(storage_mod.time, "sleep") as mock_sleep,
+        TestClient(app) as client,
+    ):
+        resp = client.post("/api/storage/clear-raw")
+        assert resp.status_code == 409
+        body = resp.json()
+        assert "locked_files" in body
+        assert len(body["locked_files"]) == 1
+        assert body["locked_files"][0]["name"] == "busy.mp4"
+        assert mock_unlink.call_count == 4  # initial + 3 retries
+        assert mock_sleep.call_count == 3
+        mock_sleep.assert_called_with(0.15)
+
+
+def test_ui_schema_structure_capabilities_and_conflicts(tmp_path: Path) -> None:
+    """GET /api/ui-schema returns 4 groups, 4 recipes, live capabilities, and conflict rules."""
+    settings = _make_storage_settings(
+        tmp_path,
+        pixabay_api_key="",
+        gemini_api_key="",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        resp = client.get("/api/ui-schema")
+        assert resp.status_code == 200
+        schema = resp.json()
+
+    caps = schema["capabilities"]
+    assert caps["has_pixabay_key"] is False
+    assert caps["has_gemini_key"] is False
+    assert caps["audio_mastering_mode"] == "fast"
+    assert caps["vision_model"] == "gemini-3.5-flash-lite"
+
+    group_ids = [g["id"] for g in schema["groups"]]
+    assert group_ids == ["essential", "finishing_fx", "audio", "export"]
+
+    recipe_labels = [r["label"] for r in schema["recipes"]]
+    assert recipe_labels == [
+        "Podcast Clean",
+        "Fast Viral",
+        "Silent / Voiceover",
+        "Minimal",
+    ]
+
+    opts = {o["key"]: o for o in schema["options"]}
+    assert any(
+        c["effect"] == "lock_false" and "replace" in c["when"]
+        for c in opts["jump_cuts_enabled"]["conflicts"]
+    )
+    assert any(
+        c["effect"] == "disable" and "has_pixabay_key" in c["when"]
+        for c in opts["broll_enabled"]["conflicts"]
+    )
+    assert any(
+        c["effect"] == "dim" and "captions_enabled" in c["when"]
+        for c in opts["preset"]["conflicts"]
+    )
+    gemini_choice = next(
+        ch for ch in opts["vision_curation_mode"]["choices"] if ch["value"] == "gemini_vision"
+    )
+    assert "note" in gemini_choice and "gemini" in gemini_choice["note"].lower()
+
+
+def test_patch_clip_enforces_custom_audio_jump_cut_lock(tmp_path: Path) -> None:
+    """Backend enforces jump_cuts_enabled=False when custom audio is attached in replace mode."""
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-lock")
+        from src.web.jobs import ClipUIState, JobRecord
+
+        audio_path = tmp_path / "vo.mp3"
+        audio_path.write_bytes(b"vo")
+
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=rec.transcript,
+            candidates=rec.candidates,
+            clip_states={
+                "clip-01": ClipUIState(
+                    custom_audio_path=str(audio_path),
+                    custom_audio_mode="replace",
+                    jump_cuts_enabled=True,
+                )
+            },
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+
+        # Trying to force jump_cuts_enabled=True in replace mode must clamp to False
+        resp = client.patch(
+            "/api/jobs/job-lock/clips/clip-01",
+            json={"jump_cuts_enabled": True},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["jump_cuts_enabled"] is False
+
+        # Switching to mix mode unlocks jump_cuts_enabled
+        resp_mix = client.patch(
+            "/api/jobs/job-lock/clips/clip-01",
+            json={"custom_audio_mode": "mix", "jump_cuts_enabled": True},
+        )
+        assert resp_mix.status_code == 200
+        assert resp_mix.json()["jump_cuts_enabled"] is True
+
+
+def test_attach_clip_audio_forces_jump_cut_lock_and_respects_lru_cache(tmp_path: Path) -> None:
+    """attach_clip_audio disables jump_cuts_enabled in 'replace' mode and respects LRU=10."""
+    settings = _make_storage_settings(tmp_path)
+    manager = JobManager(settings)
+    try:
+        from src.web.jobs import ClipUIState, JobRecord
+
+        audio_path = tmp_path / "voiceover.mp3"
+        audio_path.write_bytes(b"fake-vo-mp3")
+
+        # Seed 10 jobs so cache is full at cap=10
+        for i in range(10):
+            rec = _sample_analyze_result(tmp_path, job_id=f"job-seed-{i:02d}")
+            jr = JobRecord(
+                job_id=rec.job_id,
+                status="ready",
+                stage="ready",
+                progress=100,
+                transcript=rec.transcript,
+                candidates=rec.candidates,
+                clip_states={"clip-01": ClipUIState(jump_cuts_enabled=True)},
+            )
+            manager._cache_put(jr.job_id, jr)
+            manager._persist_job(jr)
+
+        assert manager.ram_cache_count == 10
+
+        # Persist an 11th job on disk only (not yet in RAM cache)
+        target_rec = _sample_analyze_result(tmp_path, job_id="job-attach-target")
+        target_jr = JobRecord(
+            job_id=target_rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=target_rec.transcript,
+            candidates=target_rec.candidates,
+            clip_states={"clip-01": ClipUIState(jump_cuts_enabled=True)},
+        )
+        manager._persist_job(target_jr)
+
+        fake_tx = Transcript(
+            duration_sec=2.0,
+            text="Hello world",
+            words=[
+                WordToken(word="Hello", start=0.0, end=0.5),
+                WordToken(word="world", start=0.5, end=1.0),
+            ],
+        )
+
+        with patch(
+            "src.web.jobs.transcribe_mod.transcribe_imported_audio",
+            return_value=(fake_tx, 2.0),
+        ):
+            updated_clip = manager.attach_clip_audio(
+                "job-attach-target",
+                "clip-01",
+                audio_path,
+                audio_mode="replace",
+            )
+
+        assert updated_clip["custom_audio_mode"] == "replace"
+        assert updated_clip["jump_cuts_enabled"] is False
+        assert manager.ram_cache_count == 10
+        assert "job-attach-target" in manager._jobs
+        assert "job-seed-00" not in manager._jobs
+    finally:
+        manager.shutdown()
+
+
+def test_render_writes_to_collection_dir_stream_zip_and_delete(tmp_path: Path) -> None:
+    """_render_single_clip routes output to output/collections/<slug>/, not output/final/."""
+    import io
+    import zipfile
+
+    from src.web.jobs import ClipUIState, JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings)
+    captured: dict[str, Any] = {}
+    expected_dir = settings.resolve_path(settings.paths.output) / "collections" / "podcast-alpha"
+    legacy_final_dir = settings.resolve_path(settings.paths.final)
+    mp4_bytes = b"0123456789ABCDEF" * 8
+
+    def fake_render_selected(
+        analyze_result: AnalyzeResult,
+        clip_ids: list[str] | None = None,
+        *,
+        output_dir: Path | None = None,
+        collection: str | None = None,
+        **_: Any,
+    ) -> list[RenderResult]:
+        captured["output_dir"] = output_dir
+        captured["collection"] = collection
+        assert output_dir is not None
+        out_file = Path(output_dir) / f"{analyze_result.job_id}_{clip_ids[0]}.mp4"
+        out_file.write_bytes(mp4_bytes)
+        cover_file = Path(output_dir) / f"{analyze_result.job_id}_{clip_ids[0]}.cover.jpg"
+        cover_file.write_bytes(b"\xff\xd8\xffcover")
+        return [
+            RenderResult(
+                job_id=analyze_result.job_id,
+                clip_id=clip_ids[0],
+                output_path=str(out_file),
+                duration_sec=3.0,
+                encoder_used="libx264",
+                cover_image_path=str(cover_file),
+                file_size_bytes=len(mp4_bytes),
+                collection=collection or "default",
+            )
+        ]
+
+    with (
+        patch.object(pipeline_mod, "render_selected", side_effect=fake_render_selected),
+        TestClient(app) as client,
+    ):
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-col-render")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            collection="podcast-alpha",
+            transcript=rec.transcript,
+            candidates=rec.candidates,
+            clip_states={"clip-01": ClipUIState(selected=True)},
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+
+        ok = manager._render_single_clip("job-col-render", "clip-01")
+        assert ok is True
+        assert captured["collection"] == "podcast-alpha"
+        assert Path(captured["output_dir"]).resolve() == expected_dir.resolve()
+
+        expected_mp4 = expected_dir / "job-col-render_clip-01.mp4"
+        assert expected_mp4.is_file()
+        assert not legacy_final_dir.exists() or not any(legacy_final_dir.iterdir())
+
+        storage = client.get("/api/storage").json()
+        col_entry = next(c for c in storage["collections"] if c["slug"] == "podcast-alpha")
+        assert col_entry["size_bytes"] == len(mp4_bytes) + len(b"\xff\xd8\xffcover")
+        assert col_entry["file_count"] == 2
+
+        range_resp = client.get(
+            "/api/jobs/job-col-render/clips/clip-01/video",
+            headers={"Range": "bytes=0-9"},
+        )
+        assert range_resp.status_code == 206
+        assert range_resp.content == mp4_bytes[:10]
+
+        zip_resp = client.get("/api/jobs/job-col-render/export-zip")
+        assert zip_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            mp4_names = [n for n in zf.namelist() if n.endswith(".mp4")]
+            assert len(mp4_names) == 1
+            assert zf.read(mp4_names[0]) == mp4_bytes
+
+        del_resp = client.delete("/api/collections/podcast-alpha")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["cleaned_render_refs"] == 1
+        assert not expected_mp4.exists()
+
+        after = manager.get_job("job-col-render")
+        assert after.clip_states["clip-01"].render_result is None
+        assert after.clip_states["clip-01"].cover_image_path is None
+        assert after.clip_states["clip-01"].render_status == "idle"
+
+
+def test_storage_purge_all_clears_legacy_final_and_clips_dirs(tmp_path: Path) -> None:
+    """purge-all clears raw/, collections/, legacy final/, clips/, logs/; keeps library."""
+    settings = _make_storage_settings(tmp_path)
+    wipe_targets = [
+        settings.resolve_path(settings.paths.raw) / "temp.mp4",
+        settings.resolve_path(settings.paths.output) / "collections" / "series" / "clip.mp4",
+        settings.resolve_path(settings.paths.final) / "legacy_final.mp4",
+        settings.resolve_path(settings.paths.clips) / "legacy_clip.mp4",
+        settings.resolve_path(settings.paths.logs) / "jobs" / "job-1.json",
+    ]
+    for f in wipe_targets:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"w" * 256)
+
+    protected_files = [
+        tmp_path / "presets" / "custom.json",
+        settings.resolve_path(settings.paths.music) / "song.mp3",
+        settings.resolve_path(settings.paths.backgrounds) / "bg.mp4",
+        tmp_path / ".env",
+        settings.resolve_path(settings.paths.credentials) / "client_secret.json",
+    ]
+    for pf in protected_files:
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text("KEEP", encoding="utf-8")
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        resp = client.post("/api/storage/purge-all")
+        assert resp.status_code == 200
+        assert resp.json()["cleared"] == "all"
+        assert resp.json()["protected_library_untouched"] is True
+
+    for f in wipe_targets:
+        assert not f.exists(), f"Expected purged file to be removed: {f}"
+    for pf in protected_files:
+        assert pf.is_file(), f"Protected file was deleted: {pf}"
+
+
+def test_cancel_active_jobs_cancels_lru_evicted_collection_job(tmp_path: Path) -> None:
+    """Active jobs pinned outside LRU=10 are still cancelled by collection scope."""
+    from concurrent.futures import Future
+
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    manager = JobManager(settings)
+    try:
+        rec = _sample_analyze_result(tmp_path, job_id="job-evicted-active")
+        active_jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            collection="pinned-col",
+            transcript=rec.transcript,
+            candidates=rec.candidates,
+        )
+        manager._cache_put(active_jr.job_id, active_jr)
+        manager._persist_job(active_jr)
+
+        pending_fut: Future[Any] = Future()
+        manager._track_future(active_jr.job_id, pending_fut, collection="pinned-col")
+
+        # Evict the active job from the LRU=10 RAM cache.
+        for i in range(12):
+            seed_rec = _sample_analyze_result(tmp_path, job_id=f"job-evict-{i:02d}")
+            seed_jr = JobRecord(
+                job_id=seed_rec.job_id,
+                status="ready",
+                stage="ready",
+                progress=100,
+                collection="other-col",
+                transcript=seed_rec.transcript,
+                candidates=seed_rec.candidates,
+            )
+            manager._cache_put(seed_jr.job_id, seed_jr)
+            manager._persist_job(seed_jr)
+
+        assert manager.ram_cache_count == 10
+        assert "job-evicted-active" not in manager._jobs
+        assert manager._active_jobs.get("job-evicted-active") == "pinned-col"
+
+        assert manager.cancel_active_jobs(scope="collection:other-col") == 0
+        assert pending_fut.cancelled() is False
+
+        assert manager.cancel_active_jobs(scope="collection:pinned-col") == 1
+        assert pending_fut.cancelled() is True
+        assert "job-evicted-active" not in manager._active_jobs
+        assert "job-evicted-active" not in manager._active_render_scopes
+    finally:
+        manager.shutdown()
+
+
+def test_raw_video_range_thumbnail_and_waveform_peaks(tmp_path: Path) -> None:
+    """raw-video streams HTTP 206, thumbnail returns JPEG, and clip emits waveform/output_dur."""
+    import subprocess
+
+    from src.contracts import VocalPeak
+    from src.ffmpeg_utils import resolve_ffmpeg_binary
+    from src.web.jobs import ClipUIState, JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    src_mp4 = tmp_path / "explainer.mp4"
+    subprocess.run(
+        [
+            resolve_ffmpeg_binary(),
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x18181b:s=320x180:d=2.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=2.5",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_mp4),
+        ],
+        check=True,
+    )
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-raw-preview")
+        cand = rec.candidates[0].model_copy(update={"start": 0.0, "end": 2.0})
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            source_path=str(src_mp4),
+            transcript=rec.transcript,
+            candidates=[cand],
+            vocal_peaks=[
+                VocalPeak(start=0.0, end=0.5, energy=0.8),
+                VocalPeak(start=1.0, end=1.5, energy=0.4),
+            ],
+            clip_states={cand.clip_id: ClipUIState(layout_mode="fit_blur_bg")},
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+
+        job_json = client.get("/api/jobs/job-raw-preview").json()
+        clip_json = job_json["clips"][0]
+        assert clip_json["layout_mode"] == "fit_blur_bg"
+        assert clip_json["raw_video_url"].endswith("/raw-video")
+        assert clip_json["thumbnail_url"].endswith("/thumbnail")
+        assert len(clip_json["waveform_peaks"]) == 64
+        assert clip_json["waveform_peaks"][0] > 0.0
+        assert clip_json["output_duration_sec"] > 0.0
+
+        raw_resp = client.get(
+            clip_json["raw_video_url"],
+            headers={"Range": "bytes=0-15"},
+        )
+        assert raw_resp.status_code == 206
+        assert len(raw_resp.content) == 16
+
+        thumb_resp = client.get(clip_json["thumbnail_url"])
+        assert thumb_resp.status_code == 200
+        assert thumb_resp.headers["content-type"].startswith("image/jpeg")
+        assert thumb_resp.content[:2] == b"\xff\xd8"
+
+        patch_resp = client.patch(
+            f"/api/jobs/job-raw-preview/clips/{cand.clip_id}",
+            json={"layout_mode": "fit_blur_bg"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["layout_mode"] == "fit_blur_bg"

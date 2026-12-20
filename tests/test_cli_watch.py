@@ -19,6 +19,9 @@ def _make_settings(tmp_path: Path) -> AppSettings:
         groq_api_key="test-groq-key",
         paths=PathsConfig(
             downloads=tmp_path / "downloads",
+            raw=tmp_path / "raw",
+            output=tmp_path / "output",
+            library=tmp_path / "library",
             clips=tmp_path / "output" / "clips",
             final=tmp_path / "output" / "final",
             logs=tmp_path / "output" / "logs",

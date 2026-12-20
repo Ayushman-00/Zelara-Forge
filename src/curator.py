@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from bisect import bisect_right
 from collections.abc import Sequence
 
@@ -27,7 +28,21 @@ DEFAULT_MIN_DURATION_SEC = 20.0
 DEFAULT_MAX_DURATION_SEC = 75.0
 DEFAULT_MAX_CANDIDATES = 10
 DEFAULT_OVERLAP_DEDUP_RATIO = 0.40
+DEFAULT_IOU_DEDUP_THRESHOLD = 0.35
+DEFAULT_TOKEN_SIMILARITY_THRESHOLD = 0.70
+DEFAULT_TOKEN_SIMILARITY_MAX_GAP_SEC = 120.0
+DEFAULT_PRE_ROLL_SEC = 0.15
+DEFAULT_TAIL_PAD_SEC = 0.25
+DANGLING_CONNECTORS: frozenset[str] = frozenset({"and", "but", "so", "because"})
 
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
+        "in", "is", "it", "of", "on", "or", "so", "that", "the", "this", "to",
+        "was", "were", "with", "because",
+    }
+)
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MAX_MARKERS_PER_TYPE_PER_CHUNK = 24
 _DURATION_EPSILON_SEC = 1e-6
 
@@ -554,6 +569,119 @@ def _build_broll_cues(
     return cues
 
 
+def _format_mmss(seconds: float) -> str:
+    """Format a non-negative timestamp in seconds as ``MM:SS``."""
+    total_sec = max(0, int(round(seconds)))
+    mins, secs = divmod(total_sec, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _extract_normalized_tokens(raw_text: str) -> list[str]:
+    """Extract lowercase alphanumeric words stripped of punctuation."""
+    return _WORD_TOKEN_RE.findall(raw_text.lower())
+
+
+def _is_dangling_connector(raw_word: str) -> bool:
+    """Return True if a boundary word is a dangling connector (and, but, so, because)."""
+    tokens = _extract_normalized_tokens(raw_word)
+    if not tokens:
+        return False
+    return tokens[0] in DANGLING_CONNECTORS
+
+
+def _trim_dangling_boundaries(
+    words: Sequence[WordToken],
+    start_idx: int,
+    end_idx: int,
+    *,
+    min_idx: int,
+    max_idx: int,
+    max_trim: int = 3,
+) -> tuple[int, int] | None:
+    """Trim leading/trailing dangling connectors or return None if still dangling."""
+    s = start_idx
+    e = end_idx
+    trimmed = 0
+    while s < e and trimmed < max_trim and _is_dangling_connector(words[s].word):
+        s += 1
+        trimmed += 1
+    trimmed = 0
+    while e > s and trimmed < max_trim and _is_dangling_connector(words[e].word):
+        e -= 1
+        trimmed += 1
+    if s < min_idx or e > max_idx or e < s:
+        return None
+    if _is_dangling_connector(words[s].word) or _is_dangling_connector(words[e].word):
+        return None
+    return s, e
+
+
+def _is_boundary_dead_silence(
+    ts_sec: float,
+    vocal_rms_buckets: Sequence[float] | None,
+    *,
+    bucket_sec: float = 0.5,
+) -> bool:
+    """Return True when 4 kHz RMS buckets show dead silence at ``ts_sec``."""
+    if not vocal_rms_buckets:
+        return False
+    max_rms = max(vocal_rms_buckets)
+    if max_rms <= 0.0:
+        return True
+    idx = int(max(0.0, ts_sec) // bucket_sec)
+    if idx >= len(vocal_rms_buckets):
+        idx = len(vocal_rms_buckets) - 1
+    return vocal_rms_buckets[idx] <= max_rms * 0.02
+
+
+def _compute_speech_signal_evidence(
+    clip_start_sec: float,
+    clip_end_sec: float,
+    *,
+    heatmap_peaks: Sequence[HeatmapPeak] = (),
+    vocal_peaks: Sequence[VocalPeak] = (),
+) -> tuple[tuple[str, ...], str]:
+    """Build ``(signals_used, signal_evidence)`` summary for a curated speech clip."""
+    signals: list[str] = []
+    parts: list[str] = []
+    anchor_ts: float | None = None
+    best_score = -1.0
+
+    in_heatmap = [
+        p
+        for p in heatmap_peaks
+        if p.intensity > 0.0 and _peak_overlaps_chunk(p.start, p.end, clip_start_sec, clip_end_sec)
+    ]
+    if in_heatmap:
+        top_hm = max(in_heatmap, key=lambda p: p.intensity)
+        signals.append("heatmap")
+        parts.append("Heatmap peak")
+        if top_hm.intensity > best_score:
+            best_score = top_hm.intensity
+            anchor_ts = max(clip_start_sec, top_hm.start)
+
+    in_vocal = [
+        p
+        for p in vocal_peaks
+        if p.energy > 0.0 and _peak_overlaps_chunk(p.start, p.end, clip_start_sec, clip_end_sec)
+    ]
+    if in_vocal:
+        top_vp = max(in_vocal, key=lambda p: p.energy)
+        signals.append("vocal_peak")
+        parts.append("vocal spike")
+        if top_vp.energy > best_score:
+            best_score = top_vp.energy
+            anchor_ts = max(clip_start_sec, top_vp.start)
+
+    ts_label = _format_mmss(anchor_ts if anchor_ts is not None else clip_start_sec)
+    if parts:
+        label = " + ".join(parts)
+        evidence = f"{label[0].upper()}{label[1:]} @ {ts_label}"
+    else:
+        evidence = f"Story arc peak @ {ts_label}"
+    return tuple(signals), evidence
+
+
 def _arc_to_candidate(
     arc: LLMClipArc,
     words: Sequence[WordToken],
@@ -561,8 +689,15 @@ def _arc_to_candidate(
     *,
     min_duration_sec: float,
     max_duration_sec: float,
+    heatmap_peaks: Sequence[HeatmapPeak] = (),
+    vocal_peaks: Sequence[VocalPeak] = (),
+    vocal_rms_buckets: Sequence[float] | None = None,
+    pre_roll_sec: float = 0.0,
+    tail_pad_sec: float = 0.0,
+    window_floor_sec: float = 0.0,
+    window_ceil_sec: float | None = None,
 ) -> ClipCandidate | None:
-    """Snap an ``LLMClipArc`` onto exact ``WordToken`` boundaries and validate its span."""
+    """Snap an ``LLMClipArc`` onto word boundaries with anti-garbage guards and padding."""
     total_words = len(words)
     if (
         arc.start_word_idx < chunk.start_word_idx
@@ -573,18 +708,40 @@ def _arc_to_candidate(
     ):
         return None
 
-    clip_start_sec = words[arc.start_word_idx].start
-    clip_end_sec = words[arc.end_word_idx].end
+    trimmed_bounds = _trim_dangling_boundaries(
+        words,
+        arc.start_word_idx,
+        arc.end_word_idx,
+        min_idx=chunk.start_word_idx,
+        max_idx=chunk.end_word_idx,
+    )
+    if trimmed_bounds is None:
+        return None
+    start_idx, end_idx = trimmed_bounds
+
+    raw_start_sec = words[start_idx].start
+    raw_end_sec = words[end_idx].end
+    if raw_end_sec < raw_start_sec:
+        return None
+
+    raw_duration = raw_end_sec - raw_start_sec
+    if raw_duration + _DURATION_EPSILON_SEC < min_duration_sec:
+        return None
+    if raw_duration - _DURATION_EPSILON_SEC > max_duration_sec:
+        return None
+
+    if _is_boundary_dead_silence(raw_start_sec, vocal_rms_buckets) or _is_boundary_dead_silence(
+        raw_end_sec, vocal_rms_buckets
+    ):
+        return None
+
+    ceil_sec = window_ceil_sec if window_ceil_sec is not None else max(raw_end_sec, words[-1].end)
+    clip_start_sec = round(max(window_floor_sec, raw_start_sec - max(0.0, pre_roll_sec)), 4)
+    clip_end_sec = round(min(ceil_sec, raw_end_sec + max(0.0, tail_pad_sec)), 4)
     if clip_end_sec < clip_start_sec:
         return None
 
-    duration = clip_end_sec - clip_start_sec
-    if duration + _DURATION_EPSILON_SEC < min_duration_sec:
-        return None
-    if duration - _DURATION_EPSILON_SEC > max_duration_sec:
-        return None
-
-    clip_words = list(words[arc.start_word_idx : arc.end_word_idx + 1])
+    clip_words = list(words[start_idx : end_idx + 1])
     transcript_text = " ".join(
         cleaned for token in clip_words if (cleaned := _clean_word_text(token.word))
     )
@@ -601,10 +758,16 @@ def _arc_to_candidate(
     broll_cues = _build_broll_cues(
         arc.broll_cues,
         words,
-        arc.start_word_idx,
-        arc.end_word_idx,
+        start_idx,
+        end_idx,
         clip_start_sec,
         clip_end_sec,
+    )
+    signals_used, signal_evidence = _compute_speech_signal_evidence(
+        clip_start_sec,
+        clip_end_sec,
+        heatmap_peaks=heatmap_peaks,
+        vocal_peaks=vocal_peaks,
     )
 
     breakdown = ViralityBreakdown(
@@ -620,8 +783,8 @@ def _arc_to_candidate(
         clip_id="pending",
         start=clip_start_sec,
         end=clip_end_sec,
-        start_word_idx=arc.start_word_idx,
-        end_word_idx=arc.end_word_idx,
+        start_word_idx=start_idx,
+        end_word_idx=end_idx,
         hook_line=hook_banner,
         hook_banner=hook_banner,
         title=" ".join(arc.title.split()),
@@ -633,6 +796,9 @@ def _arc_to_candidate(
         broll_cues=broll_cues,
         transcript_text=transcript_text,
         words=clip_words,
+        resolved_curation_mode="speech_groq",
+        signals_used=signals_used,
+        signal_evidence=signal_evidence,
     )
 
 
@@ -647,13 +813,54 @@ def _overlap_ratio(first: ClipCandidate, second: ClipCandidate) -> float:
     return intersection / min_dur
 
 
+def _temporal_iou(first: ClipCandidate, second: ClipCandidate) -> float:
+    """Compute temporal intersection-over-union (IoU) for two clip intervals."""
+    intersection = max(0.0, min(first.end, second.end) - max(first.start, second.start))
+    if intersection <= 0.0:
+        return 0.0
+    union = max(first.end, second.end) - min(first.start, second.start)
+    if union <= 0.0:
+        return 1.0
+    return intersection / union
+
+
+def _meaningful_token_set(text: str) -> set[str]:
+    return {tok for tok in _extract_normalized_tokens(text) if tok not in _STOPWORDS}
+
+
+def _token_similarity(first: ClipCandidate, second: ClipCandidate) -> float:
+    """Compute Jaccard similarity over transcript tokens (or title/event tokens if voiceless)."""
+    if first.transcript_text.strip() and second.transcript_text.strip():
+        a_tokens = _meaningful_token_set(first.transcript_text)
+        b_tokens = _meaningful_token_set(second.transcript_text)
+        if len(a_tokens) < 6 or len(b_tokens) < 6:
+            return 0.0
+    else:
+        a_tokens = _meaningful_token_set(first.title)
+        b_tokens = _meaningful_token_set(second.title)
+        if len(a_tokens) < 4 or len(b_tokens) < 4:
+            return 0.0
+    union_len = len(a_tokens | b_tokens)
+    if union_len == 0:
+        return 0.0
+    return len(a_tokens & b_tokens) / union_len
+
+
+def _interval_gap_sec(first: ClipCandidate, second: ClipCandidate) -> float:
+    """Return non-negative temporal gap (seconds) between two clip intervals."""
+    return max(0.0, max(first.start, second.start) - min(first.end, second.end))
+
+
 def deduplicate_candidates(
     candidates: Sequence[ClipCandidate],
     *,
     overlap_threshold: float = DEFAULT_OVERLAP_DEDUP_RATIO,
+    iou_threshold: float = DEFAULT_IOU_DEDUP_THRESHOLD,
+    token_similarity_threshold: float = DEFAULT_TOKEN_SIMILARITY_THRESHOLD,
+    token_similarity_max_gap_sec: float = DEFAULT_TOKEN_SIMILARITY_MAX_GAP_SEC,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
 ) -> list[ClipCandidate]:
-    """Keep top-scoring non-overlapping candidates sorted descending by ``virality_score``."""
+    """Keep top-scoring diverse candidates via IoU, overlap, and nearby token similarity."""
     ranked = sorted(
         candidates,
         key=lambda clip: (-clip.virality_score, clip.start, clip.end),
@@ -661,7 +868,15 @@ def deduplicate_candidates(
 
     selected: list[ClipCandidate] = []
     for candidate in ranked:
-        if any(_overlap_ratio(candidate, kept) >= overlap_threshold for kept in selected):
+        if any(
+            _overlap_ratio(candidate, kept) >= overlap_threshold
+            or _temporal_iou(candidate, kept) >= iou_threshold
+            or (
+                _interval_gap_sec(candidate, kept) <= token_similarity_max_gap_sec
+                and _token_similarity(candidate, kept) >= token_similarity_threshold
+            )
+            for kept in selected
+        ):
             continue
         selected.append(candidate)
         if len(selected) >= max_candidates:
@@ -706,6 +921,7 @@ def curate_highlights(
     *,
     heatmap_peaks: Sequence[HeatmapPeak] = (),
     vocal_peaks: Sequence[VocalPeak] = (),
+    vocal_rms_buckets: Sequence[float] | None = None,
     custom_prompt: str | None = None,
     settings: AppSettings | None = None,
     provider: LLMProvider | None = None,
@@ -714,6 +930,8 @@ def curate_highlights(
     max_candidates: int | None = None,
     max_clips: int | None = None,
     analyzed_duration_sec: float | None = None,
+    pre_roll_sec: float = 0.0,
+    tail_pad_sec: float = 0.0,
 ) -> list[ClipCandidate]:
     """Curate top 20s-75s semantic story-arc ``ClipCandidate`` items in source-clip time."""
     cfg = settings if settings is not None else load_settings()
@@ -754,6 +972,8 @@ def curate_highlights(
         return []
 
     active_provider = provider if provider is not None else get_llm_provider(cfg)
+    window_floor_sec = transcript.words[0].start if transcript.words[0].start > 60.0 else 0.0
+    window_ceil_sec = max(float(transcript.duration_sec), transcript.words[-1].end)
 
     chunks = chunk_transcript(
         transcript,
@@ -791,6 +1011,13 @@ def curate_highlights(
                 chunk,
                 min_duration_sec=eff_min_dur,
                 max_duration_sec=eff_max_dur,
+                heatmap_peaks=heatmap_peaks,
+                vocal_peaks=vocal_peaks,
+                vocal_rms_buckets=vocal_rms_buckets,
+                pre_roll_sec=pre_roll_sec,
+                tail_pad_sec=tail_pad_sec,
+                window_floor_sec=window_floor_sec,
+                window_ceil_sec=window_ceil_sec,
             )
             if candidate is not None:
                 raw_candidates.append(candidate)
@@ -803,13 +1030,19 @@ def curate_highlights(
 
 
 __all__ = [
+    "DANGLING_CONNECTORS",
     "DEFAULT_CHUNK_OVERLAP_SEC",
     "DEFAULT_CHUNK_WINDOW_SEC",
+    "DEFAULT_IOU_DEDUP_THRESHOLD",
     "DEFAULT_MAX_CANDIDATES",
     "DEFAULT_MAX_CHUNK_INPUT_TOKENS",
     "DEFAULT_MAX_DURATION_SEC",
     "DEFAULT_MIN_DURATION_SEC",
     "DEFAULT_OVERLAP_DEDUP_RATIO",
+    "DEFAULT_PRE_ROLL_SEC",
+    "DEFAULT_TAIL_PAD_SEC",
+    "DEFAULT_TOKEN_SIMILARITY_MAX_GAP_SEC",
+    "DEFAULT_TOKEN_SIMILARITY_THRESHOLD",
     "LLMBRollCue",
     "LLMClipArc",
     "LLMHighlightBatch",

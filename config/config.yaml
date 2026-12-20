@@ -3,6 +3,9 @@
 
 paths:
   downloads: downloads
+  raw: raw
+  output: output
+  library: library
   clips: output/clips
   final: output/final
   logs: output/logs
@@ -47,11 +50,16 @@ llm:
   temperature: 0.2
   max_completion_tokens: 2048
 
+audio:
+  mastering_mode: "fast"
+
 multimodal:
   enabled: true
   provider: "gemini"
-  model: "gemini-3.5-flash"
+  vision_model: "gemini-3.5-flash-lite"
   mode: "auto"
+  rpm_limit: "auto"
+  max_requests_per_video: 2
   max_keyframes: 16
   frame_width: 320
   temperature: 0.2

@@ -17,6 +17,7 @@ import re
 import string
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -40,6 +41,7 @@ from src.contracts import (
     ExportQuality,
     KeepInterval,
     LayoutPlan,
+    MasteringMode,
     RenderRequest,
     RenderResult,
     WordToken,
@@ -79,6 +81,171 @@ _SEAMLESS_LOOP_FADE_SEC = 0.025
 _PROGRESS_BAR_COLOR = "0xf59e0b"
 _PROGRESS_BAR_ALPHA = 0.92
 _VALID_EXPORT_QUALITIES: frozenset[str] = frozenset({"1080p30", "1080p60", "4k30"})
+_VALID_MASTERING_MODES: frozenset[str] = frozenset({"fast", "broadcast"})
+_FAST_VOICE_MASTERING_CHAIN = (
+    "highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=5:release=50,alimiter=limit=0.95"
+)
+_BROADCAST_VOICE_MASTERING_CHAIN = (
+    "highpass=f=80,afftdn=nf=-25,"
+    "acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
+    "loudnorm=I=-14:TP=-1.5:LRA=11"
+)
+_BLACKDETECT_DURATION_RE = re.compile(r"\bblack_duration:\s*([0-9]+(?:\.[0-9]+)?)")
+_SILENCEDETECT_START_RE = re.compile(r"\bsilence_start:\s*([0-9]+(?:\.[0-9]+)?)")
+_SILENCEDETECT_DURATION_RE = re.compile(r"\bsilence_duration:\s*([0-9]+(?:\.[0-9]+)?)")
+_AV_DRIFT_WARN_THRESHOLD_SEC = 0.050
+_BLACK_WARN_MIN_TOTAL_SEC = 0.50
+_SILENCE_WARN_MIN_SEC = 1.50
+_SILENCE_WARN_FRACTION = 0.85
+_QUALITY_GATE_TIMEOUT_SEC = 15.0
+_MIN_QUALITY_PROBE_BYTES = 128
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: dict[int, tuple[subprocess.Popen[Any], str]] = {}
+
+
+def register_active_process(proc: subprocess.Popen[Any], scope: str = "default") -> int:
+    """Register a running FFmpeg render subprocess under ``scope`` for clean cancellation."""
+    pid = int(getattr(proc, "pid", 0) or 0)
+    normalized_scope = (str(scope or "default").strip() or "default")
+    if pid > 0:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS[pid] = (proc, normalized_scope)
+    return pid
+
+
+def unregister_active_process(pid_or_proc: int | subprocess.Popen[Any]) -> None:
+    """Remove a subprocess PID from the active render registry."""
+    pid = (
+        int(pid_or_proc)
+        if isinstance(pid_or_proc, int)
+        else int(getattr(pid_or_proc, "pid", 0) or 0)
+    )
+    if pid > 0:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.pop(pid, None)
+
+
+def list_active_process_pids(scope: str | None = None) -> list[int]:
+    """Return active FFmpeg render PIDs matching ``scope`` (or all PIDs if ``scope`` is None)."""
+    target = (scope or "").strip() if scope is not None else ""
+    cancel_all = not target or target in {"*", "all"}
+    with _ACTIVE_PROCS_LOCK:
+        return [
+            pid
+            for pid, (_proc, proc_scope) in _ACTIVE_PROCS.items()
+            if cancel_all or proc_scope == target or proc_scope.startswith(f"{target}:")
+        ]
+
+
+def cancel_active_processes(scope: str | None = None) -> int:
+    """Kill and reap active FFmpeg subprocesses matching ``scope`` (or all when ``None``)."""
+    target = (scope or "").strip() if scope is not None else ""
+    cancel_all = not target or target in {"*", "all"}
+    to_kill: list[tuple[int, subprocess.Popen[Any]]] = []
+    with _ACTIVE_PROCS_LOCK:
+        for pid, (proc, proc_scope) in list(_ACTIVE_PROCS.items()):
+            if cancel_all or proc_scope == target or proc_scope.startswith(f"{target}:"):
+                to_kill.append((pid, proc))
+                _ACTIVE_PROCS.pop(pid, None)
+
+    killed = 0
+    for _pid, proc in to_kill:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                killed += 1
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    return killed
+
+
+def _run_popen_captured(
+    cmd: list[str],
+    *,
+    scope: str = "default",
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` via ``subprocess.Popen`` with active-PID tracking and guaranteed cleanup."""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Required executable not found: {cmd[0]}") from exc
+
+    pid = register_active_process(proc, scope=scope)
+    stdout_text = ""
+    stderr_text = ""
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=timeout)
+    finally:
+        unregister_active_process(pid)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=int(proc.returncode or 0),
+        stdout=stdout_text or "",
+        stderr=stderr_text or "",
+    )
+
+
+def _is_real_file_input(media_path: Path | str) -> bool:
+    """Return True when ``media_path`` refers to a real file (not a lavfi/synthetic source)."""
+    raw = str(media_path).strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    if lowered.startswith(("lavfi:", "testsrc", "color=", "anullsrc", "sine=")):
+        return False
+    try:
+        return Path(raw).is_file()
+    except OSError:
+        return False
+
+
+def _build_voice_mastering_chain(mastering_mode: MasteringMode = "fast") -> str:
+    """Return the FFmpeg voice mastering filter chain for ``'fast'`` or ``'broadcast'`` mode."""
+    if mastering_mode not in _VALID_MASTERING_MODES:
+        raise ValueError(
+            f"Unsupported mastering_mode {mastering_mode!r}; expected one of "
+            f"{sorted(_VALID_MASTERING_MODES)}."
+        )
+    if mastering_mode == "broadcast":
+        return _BROADCAST_VOICE_MASTERING_CHAIN
+    return _FAST_VOICE_MASTERING_CHAIN
 
 PROFANITY_WORDS: frozenset[str] = frozenset(
     {
@@ -149,6 +316,8 @@ class MediaProbeInfo(_FrozenRenderModel):
     duration_sec: float = Field(default=0.0, ge=0.0)
     has_video: bool = False
     has_audio: bool = False
+    video_duration_sec: float | None = Field(default=None, ge=0.0)
+    audio_duration_sec: float | None = Field(default=None, ge=0.0)
 
 
 class FiltergraphBuildResult(_FrozenRenderModel):
@@ -269,6 +438,8 @@ def probe_media_streams(
     height = 0
     has_video = False
     has_audio = False
+    video_duration_sec: float | None = None
+    audio_duration_sec: float | None = None
     stream_durations: list[float] = []
 
     for stream in streams:
@@ -281,12 +452,16 @@ def probe_media_streams(
 
         if codec_type == "video" and not has_video:
             has_video = True
+            if dur is not None and dur > 0.0:
+                video_duration_sec = round(dur, 6)
             w = _parse_positive_int(stream.get("width"))
             h = _parse_positive_int(stream.get("height"))
             if _extract_stream_rotation(stream) in {90, 270}:
                 w, h = h, w
             width, height = w, h
         elif codec_type == "audio":
+            if not has_audio and dur is not None and dur > 0.0:
+                audio_duration_sec = round(dur, 6)
             has_audio = True
 
     if not has_video:
@@ -305,7 +480,23 @@ def probe_media_streams(
         duration_sec=max(0.0, duration),
         has_video=has_video,
         has_audio=has_audio,
+        video_duration_sec=video_duration_sec,
+        audio_duration_sec=audio_duration_sec,
     )
+
+
+def _probe_output_info_safe(
+    output_path: Path,
+    fallback_duration: float,
+    *,
+    ffprobe_bin: str | None = None,
+) -> MediaProbeInfo | None:
+    """Probe rendered output stream info via ``ffprobe``, returning ``None`` on probe failure."""
+    del fallback_duration
+    try:
+        return probe_media_streams(output_path, ffprobe_bin=ffprobe_bin)
+    except (RenderError, FileNotFoundError, OSError, ValueError):
+        return None
 
 
 def _probe_output_duration_safe(
@@ -315,13 +506,145 @@ def _probe_output_duration_safe(
     ffprobe_bin: str | None = None,
 ) -> float:
     """Probe rendered output duration via ``ffprobe``, falling back to ``fallback_duration``."""
-    try:
-        info = probe_media_streams(output_path, ffprobe_bin=ffprobe_bin)
-        if info.duration_sec > 0.0:
-            return info.duration_sec
-    except (RenderError, FileNotFoundError, OSError, ValueError):
-        pass
+    info = _probe_output_info_safe(output_path, fallback_duration, ffprobe_bin=ffprobe_bin)
+    if info is not None and info.duration_sec > 0.0:
+        return info.duration_sec
     return max(0.0, float(fallback_duration))
+
+
+def _parse_blackdetect_total(stderr_text: str) -> tuple[float, float]:
+    """Return ``(total_black_sec, max_black_segment_sec)`` from FFmpeg ``blackdetect`` output."""
+    durations = [float(m.group(1)) for m in _BLACKDETECT_DURATION_RE.finditer(stderr_text)]
+    if not durations:
+        return 0.0, 0.0
+    return sum(durations), max(durations)
+
+
+def _parse_silencedetect_total(
+    stderr_text: str,
+    *,
+    audio_duration_sec: float | None,
+) -> tuple[float, float]:
+    """Return ``(total_silence_sec, max_silence_segment_sec)`` from FFmpeg ``silencedetect``."""
+    durations = [float(m.group(1)) for m in _SILENCEDETECT_DURATION_RE.finditer(stderr_text)]
+    starts = [float(m.group(1)) for m in _SILENCEDETECT_START_RE.finditer(stderr_text)]
+    # Handle an open-ended silence interval that runs all the way to EOF.
+    if len(starts) > len(durations) and audio_duration_sec is not None and audio_duration_sec > 0.0:
+        tail = max(0.0, audio_duration_sec - starts[-1])
+        if tail > 0.0:
+            durations.append(tail)
+    if not durations:
+        return 0.0, 0.0
+    return sum(durations), max(durations)
+
+
+def inspect_output_quality(
+    output_path: Path | str,
+    *,
+    output_info: MediaProbeInfo | None = None,
+    ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+    av_drift_threshold_sec: float = _AV_DRIFT_WARN_THRESHOLD_SEC,
+    black_min_duration_sec: float = 0.25,
+    silence_min_duration_sec: float = 1.0,
+    silence_noise_db: float = -50.0,
+    scope: str = "default",
+) -> tuple[tuple[str, ...], float | None, float | None, float | None]:
+    """Run a lightweight post-render A/V drift, black-frame, and dead-audio check.
+
+    Returns ``(quality_warnings, audio_duration_sec, video_duration_sec, av_duration_delta_sec)``
+    where ``av_duration_delta_sec = audio_duration_sec - video_duration_sec``.
+    """
+    path = Path(output_path)
+    info = output_info
+    if info is None and path.is_file():
+        info = _probe_output_info_safe(path, 0.0, ffprobe_bin=ffprobe_bin)
+
+    video_dur = info.video_duration_sec if info is not None else None
+    audio_dur = info.audio_duration_sec if info is not None else None
+    av_delta: float | None = None
+    if audio_dur is not None and video_dur is not None:
+        av_delta = round(audio_dur - video_dur, 6)
+
+    warnings: list[str] = []
+    if info is not None and not info.has_audio:
+        warnings.append("Missing audio stream in rendered output.")
+    if av_delta is not None and abs(av_delta) > av_drift_threshold_sec:
+        warnings.append(
+            f"A/V duration drift {av_delta:+.3f}s exceeds {av_drift_threshold_sec:.3f}s threshold."
+        )
+
+    if not path.is_file():
+        return tuple(warnings), audio_dur, video_dur, av_delta
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return tuple(warnings), audio_dur, video_dur, av_delta
+    if file_size < _MIN_QUALITY_PROBE_BYTES:
+        return tuple(warnings), audio_dur, video_dur, av_delta
+
+    if info is None or not info.has_video:
+        return tuple(warnings), audio_dur, video_dur, av_delta
+
+    resolved_ffmpeg = resolve_ffmpeg_binary(explicit=ffmpeg_bin)
+    eff_silence_dur = silence_min_duration_sec
+    if audio_dur is not None and audio_dur > 0.0:
+        eff_silence_dur = min(silence_min_duration_sec, max(0.35, audio_dur * 0.5))
+
+    cmd = [
+        resolved_ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-i",
+        str(path),
+        "-vf",
+        f"scale=160:-2,blackdetect=d={black_min_duration_sec:.2f}:pix_th=0.10",
+    ]
+    if info.has_audio:
+        cmd.extend(["-af", f"silencedetect=n={silence_noise_db:.1f}dB:d={eff_silence_dur:.2f}"])
+    cmd.extend(["-f", "null", "-"])
+
+    try:
+        proc = _run_popen_captured(cmd, scope=scope, timeout=_QUALITY_GATE_TIMEOUT_SEC)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return tuple(warnings), audio_dur, video_dur, av_delta
+
+    if proc.returncode != 0:
+        return tuple(warnings), audio_dur, video_dur, av_delta
+
+    stderr_text = proc.stderr or ""
+    ref_v_dur = video_dur if (video_dur is not None and video_dur > 0.0) else info.duration_sec
+    total_black, max_black = _parse_blackdetect_total(stderr_text)
+    if total_black > 0.0 and (
+        max_black >= _BLACK_WARN_MIN_TOTAL_SEC
+        or total_black >= _BLACK_WARN_MIN_TOTAL_SEC
+        or (ref_v_dur > 0.0 and total_black >= ref_v_dur * 0.50)
+    ):
+        warnings.append(
+            f"Black frames detected ({total_black:.2f}s total, longest {max_black:.2f}s)."
+        )
+
+    if info.has_audio:
+        ref_a_dur = audio_dur if (audio_dur is not None and audio_dur > 0.0) else info.duration_sec
+        total_silence, max_silence = _parse_silencedetect_total(
+            stderr_text,
+            audio_duration_sec=ref_a_dur if ref_a_dur > 0.0 else None,
+        )
+        if total_silence > 0.0 and (
+            (ref_a_dur > 0.0 and total_silence >= ref_a_dur * _SILENCE_WARN_FRACTION)
+            or (
+                max_silence >= _SILENCE_WARN_MIN_SEC
+                and (ref_a_dur <= 0.0 or max_silence >= ref_a_dur * 0.50)
+            )
+        ):
+            warnings.append(
+                f"Dead/silent audio detected ({total_silence:.2f}s total, "
+                f"longest {max_silence:.2f}s)."
+            )
+
+    return tuple(warnings), audio_dur, video_dur, av_delta
 
 
 def resolve_music_path(
@@ -918,6 +1241,12 @@ def _uses_sendcmd_crop(
     return scaled_w >= crop_w and target_width > 0
 
 
+def _is_fit_blur_bg_plan(layout_plan: LayoutPlan | None) -> bool:
+    return layout_plan is not None and (
+        layout_plan.layout_mode == "fit_blur_bg" or layout_plan.mode == "fit_blur_bg"
+    )
+
+
 def _is_special_layout(layout_plan: LayoutPlan | None) -> bool:
     if layout_plan is None:
         return False
@@ -929,7 +1258,7 @@ def _is_special_layout(layout_plan: LayoutPlan | None) -> bool:
         layout_plan.pip_metadata is not None
         and layout_plan.layout_mode in ("screenshare_pip", None)
     )
-    return is_split or is_pip
+    return is_split or is_pip or _is_fit_blur_bg_plan(layout_plan)
 
 
 def _is_retention_split_plan(layout_plan: LayoutPlan | None) -> bool:
@@ -987,7 +1316,18 @@ def _build_special_layout_rescaled(
     target_width: int,
     target_height: int,
 ) -> str:
-    """Build split/PiP framing safely even when target dimensions differ from plan."""
+    """Build fit_blur_bg/split/PiP framing safely even when target dims differ from plan."""
+    if _is_fit_blur_bg_plan(layout_plan):
+        return (
+            f"[vcut]split=2[vbg_src][vfg_src];"
+            f"[vbg_src]scale={target_width}:{target_height}:"
+            f"force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={target_width}:{target_height},boxblur=20:2,setsar=1[vbg];"
+            f"[vfg_src]scale={target_width}:{target_height}:"
+            f"force_original_aspect_ratio=decrease:flags=lanczos,setsar=1[vfg];"
+            f"[vbg][vfg]overlay=(W-w)/2:(H-h)/2:shortest=1[vframed]"
+        )
+
     if layout_plan.split_metadata is not None and layout_plan.layout_mode in (
         "split_vertical_2speaker",
         None,
@@ -1256,12 +1596,14 @@ def _build_audio_filters(
     custom_audio_file: Path | None = None,
     custom_audio_mode: CustomAudioMode = "replace",
     custom_audio_volume: float = 1.0,
+    mastering_mode: MasteringMode = "fast",
     output_label: str = "aout",
 ) -> tuple[list[str], list[str], int]:
     """Build voice mastering, custom audio attach/mix, bleep, music ducking, SFX, and fade."""
     filters: list[str] = []
     extra_args: list[str] = []
     bleep_expr = "+".join(f"between(t,{s:.6f},{e:.6f})" for s, e in profanity_intervals)
+    voice_master_chain = _build_voice_mastering_chain(mastering_mode)
 
     has_post_audio = bool(sfx_inputs) or bool(seamless_loop_enabled)
     base_label = f"{output_label}_base" if has_post_audio else output_label
@@ -1275,16 +1617,12 @@ def _build_audio_filters(
             f"[{ca_idx}:a]atrim=start=0:end={output_duration:.6f},asetpts=PTS-STARTPTS,"
             f"aformat=sample_rates=48000:channel_layouts=stereo,"
             f"apad=whole_dur={output_duration:.6f},atrim=0:{output_duration:.6f},"
-            f"highpass=f=80,afftdn=nf=-25,"
-            f"acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11,volume={float(custom_audio_volume):.3f}[acustom]"
+            f"{voice_master_chain},volume={float(custom_audio_volume):.3f}[acustom]"
         )
         if custom_audio_mode == "mix" and has_audio:
             filters.append(
                 "[acut]aformat=sample_rates=48000:channel_layouts=stereo,"
-                "highpass=f=80,afftdn=nf=-25,"
-                "acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
-                "loudnorm=I=-14:TP=-1.5:LRA=11,volume=0.35[acut_mix]"
+                f"{voice_master_chain},volume=0.35[acut_mix]"
             )
             filters.append(
                 "[acut_mix][acustom]amix=inputs=2:duration=first:normalize=0[avoice]"
@@ -1307,9 +1645,7 @@ def _build_audio_filters(
     if custom_audio_file is None and has_audio:
         filters.append(
             "[acut]aformat=sample_rates=48000:channel_layouts=stereo,"
-            "highpass=f=80,afftdn=nf=-25,"
-            "acompressor=threshold=-18dB:ratio=3:attack=5:release=50,"
-            "loudnorm=I=-14:TP=-1.5:LRA=11[avoice]"
+            f"{voice_master_chain}[avoice]"
         )
         has_voice = True
 
@@ -1494,6 +1830,7 @@ def build_single_pass_filtergraph(
     custom_audio_path: Path | str | None = None,
     custom_audio_mode: CustomAudioMode = "replace",
     custom_audio_volume: float = 1.0,
+    mastering_mode: MasteringMode | None = None,
     settings: AppSettings | None = None,
 ) -> FiltergraphBuildResult:
     """Assemble the complete single-pass FFmpeg ``filter_complex`` graph and extra inputs."""
@@ -1830,6 +2167,11 @@ def build_single_pass_filtergraph(
         curr_v = final_main_v
 
     # 6. Voice mastering + profanity bleep + music ducking + micro-SFX + loop fade
+    eff_mastering_mode: MasteringMode = (
+        mastering_mode
+        if mastering_mode is not None
+        else (settings.audio.mastering_mode if settings is not None else "fast")
+    )
     eff_music_vol = float(music_volume if music_volume is not None else kit.music_volume)
     audio_filters, audio_args, next_input_idx = _build_audio_filters(
         has_audio=has_audio,
@@ -1845,6 +2187,7 @@ def build_single_pass_filtergraph(
         custom_audio_file=resolved_custom_audio,
         custom_audio_mode=custom_audio_mode,
         custom_audio_volume=float(custom_audio_volume),
+        mastering_mode=eff_mastering_mode,
         output_label=final_main_a,
     )
     filters.extend(audio_filters)
@@ -1994,9 +2337,16 @@ def render_clip(
     eff_progress_bar = _resolve_bool_from_request(request, "progress_bar_enabled")
     eff_seamless_loop = _resolve_bool_from_request(request, "seamless_loop_enabled")
     eff_export_quality = _resolve_export_quality_from_request(request)
+    eff_mastering_mode: MasteringMode = cfg.audio.mastering_mode
+    proc_scope = (request.collection or "default").strip() or "default"
+
+    if eff_custom_audio_path is not None and eff_custom_audio_mode == "replace":
+        effective_request = request.model_copy(update={"jump_cuts_enabled": False})
+    else:
+        effective_request = request
 
     keep_intervals = resolve_keep_intervals(
-        request,
+        effective_request,
         source_duration=source_info.duration_sec,
         settings=cfg,
         seamless_loop_enabled=eff_seamless_loop,
@@ -2186,6 +2536,7 @@ def render_clip(
             custom_audio_path=eff_custom_audio_path,
             custom_audio_mode=eff_custom_audio_mode,
             custom_audio_volume=eff_custom_audio_volume,
+            mastering_mode=eff_mastering_mode,
             settings=cfg,
         )
 
@@ -2202,6 +2553,14 @@ def render_clip(
                 str(filter_threads),
             ]
 
+        hwaccel_args = ["-hwaccel", "auto"] if _is_real_file_input(source_path) else []
+        encoder_out_args = list(selected_encoder.output_args)
+        faststart_args = (
+            []
+            if any(arg == "-movflags" or arg.startswith("-movflags=") for arg in encoder_out_args)
+            else ["-movflags", "+faststart"]
+        )
+
         cmd = [
             resolved_ffmpeg,
             "-y",
@@ -2210,6 +2569,7 @@ def render_clip(
             "-loglevel",
             "error",
             *thread_cap_args,
+            *hwaccel_args,
             "-i",
             str(source_path),
             *fg_spec.extra_input_args,
@@ -2221,29 +2581,35 @@ def render_clip(
             f"[{fg_spec.audio_output_label}]",
             "-r",
             str(effective_fps),
-            *selected_encoder.output_args,
+            *encoder_out_args,
             "-c:a",
             "aac",
             "-b:a",
             "192k",
             "-ar",
             "48000",
+            *faststart_args,
             "-shortest",
             str(out_path),
         ]
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(f"Required executable not found: {resolved_ffmpeg}") from exc
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"Required executable not found: {resolved_ffmpeg}"
+                ) from exc
+        else:
+            proc = _run_popen_captured(cmd, scope=proc_scope)
 
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or f"exit status {proc.returncode}"
@@ -2252,10 +2618,22 @@ def render_clip(
     if not out_path.is_file() or out_path.stat().st_size <= 0:
         raise RenderError(f"FFmpeg did not produce a non-empty output file: {out_path}")
 
-    duration_sec = _probe_output_duration_safe(
+    out_info = _probe_output_info_safe(
         out_path,
         fg_spec.output_duration,
         ffprobe_bin=resolved_ffprobe,
+    )
+    duration_sec = (
+        out_info.duration_sec
+        if (out_info is not None and out_info.duration_sec > 0.0)
+        else max(0.0, float(fg_spec.output_duration))
+    )
+    quality_warnings, audio_dur_sec, video_dur_sec, av_delta_sec = inspect_output_quality(
+        out_path,
+        output_info=out_info,
+        ffmpeg_bin=resolved_ffmpeg,
+        ffprobe_bin=resolved_ffprobe,
+        scope=proc_scope,
     )
     elapsed = max(0.0, time.perf_counter() - t_start)
 
@@ -2268,6 +2646,11 @@ def render_clip(
         captions_path=str(captions_path) if captions_path is not None else None,
         render_time_sec=round(elapsed, 4),
         file_size_bytes=out_path.stat().st_size,
+        quality_warnings=quality_warnings,
+        collection=proc_scope,
+        audio_duration_sec=audio_dur_sec,
+        video_duration_sec=video_dur_sec,
+        av_duration_delta_sec=av_delta_sec,
     )
 
 
@@ -2277,11 +2660,15 @@ __all__ = [
     "PROFANITY_WORDS",
     "RenderError",
     "build_single_pass_filtergraph",
+    "cancel_active_processes",
     "compute_micro_sfx_events",
     "compute_punch_zoom_intervals",
     "escape_ffmpeg_drawtext_text",
     "extract_profanity_intervals",
+    "inspect_output_quality",
+    "list_active_process_pids",
     "probe_media_streams",
+    "register_active_process",
     "render_clip",
     "resolve_background_path",
     "resolve_brand_clip_path",
@@ -2291,4 +2678,5 @@ __all__ = [
     "resolve_music_path",
     "resolve_watermark_path",
     "tighten_keep_intervals_for_loop",
+    "unregister_active_process",
 ]

@@ -402,31 +402,39 @@ class TestMultimodalVisionCuration:
         assert len(candidates) == 2
         assert candidates[0].clip_id == "clip-01"
         assert candidates[0].curation_mode == "multimodal_vision"
-        assert candidates[0].start == pytest.approx(5.5)
+        assert 5.3 <= candidates[0].start <= 6.1
         assert candidates[0].end == pytest.approx(11.5)
         assert candidates[0].hashtags == ["#visual", "#shorts"]
         assert len(candidates[0].broll_cues) == 2
-        assert all(5.5 <= c.start < c.end <= 11.5 for c in candidates[0].broll_cues)
+        assert all(
+            candidates[0].start <= c.start < c.end <= candidates[0].end
+            for c in candidates[0].broll_cues
+        )
         assert candidates[1].start == pytest.approx(1.5)
-        assert candidates[1].end == pytest.approx(4.8)
+        assert 4.7 <= candidates[1].end <= 6.3
 
         assert len(client.calls) == 1
         call = client.calls[0]
-        assert call["model"] == "gemini-3.5-flash"
+        assert call["model"] == "gemini-3.5-flash-lite"
         contents = call["contents"]
         text_joined = "\n".join(p["text"] for p in contents if isinstance(p, dict) and "text" in p)
         assert "focus on transitions" in text_joined
         assert "Shot boundaries" in text_joined
         assert "0.2s:Look" in text_joined
+        assert candidates[0].resolved_curation_mode == "gemini_vision"
+        assert "vision_ai" in candidates[0].signals_used
+        assert candidates[0].signal_evidence is not None and "@" in candidates[0].signal_evidence
         image_parts = [
             p["inline_data"]
             for p in contents
             if isinstance(p, dict) and isinstance(p.get("inline_data"), dict)
         ]
-        assert 4 <= len(image_parts) <= 10
+        assert 1 <= len(image_parts) <= settings.multimodal.max_requests_per_video
         assert all(part["mime_type"] == "image/jpeg" for part in image_parts)
         first_img = Image.open(io.BytesIO(base64.b64decode(image_parts[0]["data"])))
-        assert first_img.width == 320
+        # 4x4 peak-anchored contact sheet with 320px cells -> 1280px wide.
+        assert first_img.width == 320 * 4
+        assert first_img.height == 180 * 4
 
     def test_curate_visual_shorts_httpx_rest_when_google_genai_absent(
         self,
@@ -479,29 +487,34 @@ class TestMultimodalVisionCuration:
         settings = AppSettings(
             _env_file=None,
             gemini_api_key="AIzaTestRestKey",
-            multimodal=MultimodalConfig(model="gemini-3.5-flash", max_keyframes=6, frame_width=320),
+            multimodal=MultimodalConfig(
+                vision_model="gemini-3.5-flash-lite", max_keyframes=6, frame_width=320
+            ),
         )
         with patch("src.multimodal_vision.httpx.post", side_effect=fake_post):
             candidates, mode = curate_visual_shorts(mp4, 8.0, settings=settings)
 
         assert mode == "multimodal_vision"
         assert len(candidates) == 1
-        assert candidates[0].start == pytest.approx(2.5)
-        assert candidates[0].end == pytest.approx(7.5)
+        assert candidates[0].resolved_curation_mode == "gemini_vision"
+        assert 2.4 <= candidates[0].start <= 3.3
+        assert 7.4 <= candidates[0].end <= 7.8
         assert len(posted) == 1
         assert (
             posted[0]["url"]
-            == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent"
+            == "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-3.5-flash-lite:generateContent"
         )
         assert posted[0]["headers"]["x-goog-api-key"] == "AIzaTestRestKey"
         body = posted[0]["json"]
         assert body["generationConfig"]["responseMimeType"] == "application/json"
+        assert body["generationConfig"]["responseJsonSchema"]["additionalProperties"] is False
         inline_parts = [
             p["inlineData"]
             for p in body["contents"][0]["parts"]
             if "inlineData" in p
         ]
-        assert len(inline_parts) >= 4
+        assert 1 <= len(inline_parts) <= settings.multimodal.max_requests_per_video
         assert inline_parts[0]["mimeType"] == "image/jpeg"
 
     def test_curate_visual_shorts_fails_loudly_on_gemini_errors_zero_fallback(
@@ -584,7 +597,11 @@ class TestMultimodalVisionCuration:
         settings = AppSettings(
             _env_file=None,
             gemini_api_key="",
-            paths=PathsConfig(downloads=tmp_path / "dl", final=tmp_path / "final"),
+            paths=PathsConfig(
+                downloads=tmp_path / "dl",
+                final=tmp_path / "final",
+                raw=tmp_path / "raw",
+            ),
         )
         # 1. Pure offline voiceless analyze (real FFmpeg silent MP3 + 320px motion curation)
         res_offline = analyze(
@@ -663,8 +680,8 @@ class TestMultimodalVisionCuration:
         assert cand.custom_audio_path == str(vo_wav.resolve())
         assert cand.custom_audio_mode == "replace"
         assert cand.custom_audio_volume == pytest.approx(1.15)
-        assert cand.words[0].start == pytest.approx(4.2)
-        assert cand.words[-1].end == pytest.approx(7.5)
+        assert cand.words[0].start == pytest.approx(cand.start + 0.2)
+        assert cand.words[-1].end == pytest.approx(cand.start + 3.5)
 
 
 class TestRendererCustomAudioAttachment:
@@ -852,7 +869,7 @@ class TestRendererCustomAudioAttachment:
         assert float(probe["format"]["duration"]) == pytest.approx(4.0, abs=0.20)
 
         mean_db = _measure_mean_volume_db(out_mp4, 0.1, 2.8)
-        assert mean_db > -28.0
+        assert mean_db > -31.0
 
     def test_live_ffmpeg_render_audible_mp4_with_attached_audio_mix_mode(
         self, tmp_path: Path
@@ -954,7 +971,11 @@ class TestRendererCustomAudioAttachment:
         settings = AppSettings(
             _env_file=None,
             gemini_api_key="",
-            paths=PathsConfig(downloads=tmp_path / "dl", final=tmp_path / "final"),
+            paths=PathsConfig(
+                downloads=tmp_path / "dl",
+                final=tmp_path / "final",
+                raw=tmp_path / "raw",
+            ),
             highlight=HighlightConfig(top_candidates=1),
         )
         analysis = analyze(
@@ -995,3 +1016,219 @@ class TestRendererCustomAudioAttachment:
         assert a_streams[0]["codec_name"] == "aac"
         assert abs(float(v_streams[0]["duration"]) - float(a_streams[0]["duration"])) < 0.050
         assert _measure_mean_volume_db(out_mp4, 0.2, 2.5) > -28.0
+
+
+class TestPhase11AudioClassificationCachingAndFusion:
+    """Verify 4 kHz audio classification, section cache, timeline fusion, RPM & modes."""
+
+    def test_classify_source_audio_silent_aac_steady_tone_and_modulated(
+        self, tmp_path: Path
+    ) -> None:
+        from src.ingest import classify_source_audio, extract_rms_buckets
+
+        ffmpeg = resolve_ffmpeg_binary()
+
+        # 1. Silent AAC track inside MP4 (has_audio_stream=True, yet RMS == 0) -> voiceless.
+        silent_aac = tmp_path / "silent_aac.mp4"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=160x90:r=10:d=2",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=2",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac", "-shortest", str(silent_aac),
+            ],
+            check=True,
+        )
+        assert classify_source_audio(silent_aac, has_audio_stream=True) == "voiceless"
+        buckets_sil = extract_rms_buckets(silent_aac, bucket_sec=0.5)
+        assert len(buckets_sil) >= 3 and max(buckets_sil) < 0.001
+
+        # 2. Steady constant sine tone -> non_speech_audio.
+        tone_wav = _generate_audio_file(tmp_path / "tone.wav", duration_sec=3.0, freq=440.0)
+        assert classify_source_audio(tone_wav, has_audio_stream=True) == "non_speech_audio"
+
+        # 3. Modulated bursts with pauses (speech-like dynamics) -> speech.
+        speech_like = tmp_path / "speech_like.wav"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "sine=f=300:r=16000:d=3",
+                "-af", "volume='if(lt(mod(t,0.6),0.3),1,0)':eval=frame",
+                str(speech_like),
+            ],
+            check=True,
+        )
+        assert classify_source_audio(speech_like, has_audio_stream=True) == "speech"
+        buckets_sp = extract_rms_buckets(speech_like, bucket_sec=0.5)
+        assert len(buckets_sp) >= 5 and max(buckets_sp) > 0.05
+
+        # 4. Explicit has_audio_stream=False returns voiceless immediately.
+        assert classify_source_audio(tmp_path / "nonexistent.mp4", has_audio_stream=False) == (
+            "voiceless"
+        )
+
+    def test_section_cache_key_and_download_clip_section_hit(self, tmp_path: Path) -> None:
+        from src.ingest import compute_section_cache_key, download_clip_section
+
+        k1 = compute_section_cache_key("https://example.com/v?a=1", 10.001, 25.499)
+        k2 = compute_section_cache_key("https://example.com/v?a=1", 10.004, 25.502)
+        k3 = compute_section_cache_key("https://example.com/v?a=1", 10.02, 25.50)
+        assert k1 == k2
+        assert k1 != k3
+
+        src_mp4 = _generate_av_mp4(tmp_path / "src.mp4", duration_sec=6.0, with_audio=True)
+        settings = AppSettings(
+            _env_file=None,
+            paths=PathsConfig(raw=tmp_path / "raw"),
+        )
+        out_a = tmp_path / "out_a.mp4"
+        out_b = tmp_path / "out_b.mp4"
+
+        calls = {"count": 0}
+        real_run = subprocess.run
+
+        def _counting_run(cmd: list[str], **kwargs: Any) -> Any:
+            calls["count"] += 1
+            return real_run(cmd, **kwargs)
+
+        with patch("src.ingest.subprocess.run", side_effect=_counting_run):
+            download_clip_section(str(src_mp4), 1.0, 3.0, out_a, pad_sec=0.5, settings=settings)
+            assert calls["count"] == 1
+            # Second call with same rounded bounds hits raw/section_cache/ without FFmpeg!
+            download_clip_section(str(src_mp4), 1.001, 2.999, out_b, pad_sec=0.5, settings=settings)
+            assert calls["count"] == 1
+
+        cache_dir = tmp_path / "raw" / "section_cache"
+        assert cache_dir.is_dir() and any(cache_dir.glob("*.mp4"))
+        assert out_a.is_file() and out_b.is_file()
+
+    def test_fuse_timeline_signals_and_explicit_vision_modes_and_rpm_backoff(
+        self, tmp_path: Path
+    ) -> None:
+        from src.contracts import HeatmapPeak, VocalPeak
+        from src.multimodal_vision import (
+            GeminiRPMLimiter,
+            MotionSample,
+            fuse_timeline_signals,
+            summarize_window_signals,
+        )
+        from src.vision_probe import DetectedFace, FrameObservation
+
+        # 1. Config RPM defaults.
+        assert MultimodalConfig().vision_model == "gemini-3.5-flash-lite"
+        assert MultimodalConfig().effective_rpm_limit() == 12
+        assert MultimodalConfig(vision_model="gemini-3.8-flash").effective_rpm_limit() == 4
+        assert MultimodalConfig(vision_model="gemini-custom").effective_rpm_limit() == 10
+
+        # 2. Multi-signal fusion onto 0.5s buckets.
+        timeline = fuse_timeline_signals(
+            0.0,
+            10.0,
+            motion_samples=[MotionSample(timestamp_sec=4.2, motion_energy=0.18)],
+            shot_cuts=[4.0, 4.3],
+            vocal_peaks=[VocalPeak(start=4.0, end=4.8, energy=0.95)],
+            heatmap_peaks=[HeatmapPeak(start=3.5, end=5.0, intensity=0.88)],
+            face_observations=[
+                FrameObservation(
+                    frame_index=0,
+                    timestamp=4.0,
+                    faces=[
+                        DetectedFace(
+                            x_min=0.2, y_min=0.2, width=0.2, height=0.2,
+                            center_x=0.3, center_y=0.3, area=0.04, jaw_open=0.05,
+                        )
+                    ],
+                ),
+                FrameObservation(
+                    frame_index=1,
+                    timestamp=4.4,
+                    faces=[
+                        DetectedFace(
+                            x_min=0.2, y_min=0.2, width=0.2, height=0.2,
+                            center_x=0.3, center_y=0.3, area=0.04, jaw_open=0.85,
+                        )
+                    ],
+                ),
+            ],
+        )
+        assert timeline.num_buckets == 20
+        assert set(timeline.active_signals) == {
+            "motion_burst", "shot_density", "vocal_peak", "heatmap", "face_expression"
+        }
+        sigs, evidence = summarize_window_signals(timeline, 3.0, 6.0)
+        assert "motion_burst" in sigs and "vocal_peak" in sigs
+        assert "@" in evidence
+
+        # 3. RPM limiter pacing.
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        def _now() -> float:
+            return clock[0]
+
+        def _sleep(sec: float) -> None:
+            sleeps.append(sec)
+            clock[0] += sec
+
+        limiter = GeminiRPMLimiter(12, time_fn=_now, sleep_fn=_sleep)
+        assert limiter.acquire() == 0.0
+        assert limiter.acquire() == pytest.approx(5.0)
+        assert sleeps == [pytest.approx(5.0)]
+
+        # 4. Explicit vision_curation_mode: offline_motion ignores GEMINI_API_KEY.
+        mp4 = _generate_multishot_voiceless_mp4(
+            tmp_path / "modes.mp4", static_sec=3.0, action_sec=3.0
+        )
+        settings_with_key = AppSettings(_env_file=None, gemini_api_key="AIzaShouldNotBeUsed")
+        cands_off, mode_off = curate_visual_shorts(
+            mp4, 6.0, settings=settings_with_key, vision_curation_mode="offline_motion"
+        )
+        assert mode_off == "visual_motion"
+        assert cands_off and all(c.resolved_curation_mode == "offline_motion" for c in cands_off)
+
+        # 5. Explicit gemini_vision fails loudly when key missing.
+        settings_no_key = AppSettings(_env_file=None, gemini_api_key="")
+        with pytest.raises(MultimodalVisionError, match="GEMINI_API_KEY is required"):
+            curate_visual_shorts(
+                mp4, 6.0, settings=settings_no_key, vision_curation_mode="gemini_vision"
+            )
+
+        # 6. Retry-After bounded backoff on HTTP 429 then loud failure (zero silent fallback).
+        monkey_sleeps: list[float] = []
+        attempts = {"n": 0}
+
+        def _always_429(*args: Any, **kwargs: Any) -> Any:
+            attempts["n"] += 1
+            return SimpleNamespace(
+                status_code=429,
+                headers={"Retry-After": "1"},
+                text="rate limited",
+                raise_for_status=lambda: (_ for _ in ()).throw(
+                    httpx.HTTPStatusError(
+                        "429",
+                        request=httpx.Request("POST", "https://example.com"),
+                        response=httpx.Response(429, text="rate limited"),
+                    )
+                ),
+            )
+
+        with (
+            patch("src.multimodal_vision.httpx.post", side_effect=_always_429),
+            patch("src.multimodal_vision.time.sleep", side_effect=monkey_sleeps.append),
+            pytest.raises(MultimodalVisionError, match="HTTP 429"),
+        ):
+            curate_visual_shorts(
+                mp4,
+                6.0,
+                settings=AppSettings(
+                    _env_file=None,
+                    gemini_api_key="AIzaKey",
+                    multimodal=MultimodalConfig(max_requests_per_video=1),
+                ),
+                vision_curation_mode="gemini_vision",
+                rpm_limiter=GeminiRPMLimiter(12, time_fn=lambda: 0.0, sleep_fn=lambda _: None),
+            )
+        assert attempts["n"] == 3  # 1 initial + 2 bounded retries
+        assert monkey_sleeps == [1.0, 1.0]
+

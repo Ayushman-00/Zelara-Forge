@@ -227,7 +227,7 @@ jobs:
             --ignore=tests/test_v22_modules.py \
             --ignore=tests/test_v23_pro_finish.py \
             --ignore=tests/test_v24_multimodal_audio.py \
-            -k "not test_music_list_and_upload_endpoints and not test_backgrounds_list_and_upload_endpoints and not test_cover_extract_and_serve_endpoints and not test_ffmpeg_libass_live_smoke_render"
+            -k "not test_music_list_and_upload_endpoints and not test_backgrounds_list_and_upload_endpoints and not test_cover_extract_and_serve_endpoints and not test_raw_video_range_thumbnail_and_waveform_peaks and not test_ffmpeg_libass_live_smoke_render"
 
   media-e2e:
     runs-on: ubuntu-latest
@@ -270,4 +270,5 @@ jobs:
             tests/test_api.py::test_music_list_and_upload_endpoints \
             tests/test_api.py::test_backgrounds_list_and_upload_endpoints \
             tests/test_api.py::test_cover_extract_and_serve_endpoints \
+            tests/test_api.py::test_raw_video_range_thumbnail_and_waveform_peaks \
             tests/test_ass_builder.py::test_ffmpeg_libass_live_smoke_render

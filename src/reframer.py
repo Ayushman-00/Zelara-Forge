@@ -54,6 +54,10 @@ DEFAULT_PIP_MAX_WIDTH = 0.25
 DEFAULT_PIP_CORNER_X_MARGIN = 0.28
 DEFAULT_PIP_CORNER_Y_MARGIN = 0.32
 DEFAULT_MOTION_ENERGY_THRESHOLD = 0.003
+DEFAULT_MIN_FACE_CONFIDENCE = 0.60
+DEFAULT_MIN_SPLIT_FACE_AREA = 0.015
+DEFAULT_MIN_SPLIT_SPEAKER_FRAMES = 3
+DEFAULT_MIN_SPLIT_FRAME_RATIO = 0.35
 
 ASPECT_RATIO_DIMENSIONS: dict[AspectRatio, tuple[int, int]] = {
     "9:16": (1080, 1920),
@@ -124,6 +128,7 @@ class ShotSpeakerAnalysis(_FrozenReframerModel):
     co_active_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     dominance_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     horizontal_separation: float = Field(default=0.0, ge=0.0, le=1.0)
+    total_frames: int = Field(default=0, ge=0)
 
 
 def _clamp01(value: float) -> float:
@@ -302,8 +307,11 @@ def detect_active_speakers_in_shot(
     clear_dominant_frames = 0
 
     for frame in sorted_frames:
+        confident_faces = [
+            face for face in frame.faces if face.confidence >= DEFAULT_MIN_FACE_CONFIDENCE
+        ]
         assigned, next_speaker_id = _match_faces_to_tracks(
-            frame.faces,
+            confident_faces,
             frame.timestamp,
             tracks,
             next_speaker_id,
@@ -471,6 +479,7 @@ def detect_active_speakers_in_shot(
         co_active_ratio=_clamp01(co_active_ratio),
         dominance_ratio=_clamp01(dominance_ratio),
         horizontal_separation=_clamp01(horizontal_sep),
+        total_frames=len(sorted_frames),
     )
 
 
@@ -512,16 +521,40 @@ def _detect_pip_corner(
     return "bottom_right"
 
 
+def _has_confident_split_speakers(analysis: ShotSpeakerAnalysis) -> bool:
+    """Require >=2 substantial faces detected across multiple frames before 2-up splitting."""
+    if analysis.speaker_count < 2:
+        return False
+    total = analysis.total_frames
+    min_frames = (
+        max(DEFAULT_MIN_SPLIT_SPEAKER_FRAMES, int(math.ceil(total * DEFAULT_MIN_SPLIT_FRAME_RATIO)))
+        if total >= DEFAULT_MIN_SPLIT_SPEAKER_FRAMES
+        else max(2, total)
+    )
+    qualified = 0
+    for spk_id in analysis.speaker_ids:
+        obs_count = analysis.speaker_observation_counts.get(spk_id, 0)
+        med_area = analysis.speaker_median_area.get(spk_id, 0.0)
+        if obs_count >= min_frames and med_area >= DEFAULT_MIN_SPLIT_FACE_AREA:
+            qualified += 1
+    return qualified >= 2
+
+
 def classify_shot_layout(
     analysis: ShotSpeakerAnalysis,
     *,
     split_screen_threshold: float = DEFAULT_SPLIT_SCREEN_THRESHOLD,
     pip_max_area: float = DEFAULT_PIP_MAX_AREA,
     pip_max_width: float = DEFAULT_PIP_MAX_WIDTH,
+    source_width: int = 1920,
+    source_height: int = 1080,
+    has_motion: bool = False,
 ) -> LayoutClassifierMode:
-    """Classify a shot into one of the 4 framing modes."""
+    """Classify a shot into framing modes, keeping non-face graphics intact with ``fit_blur_bg``."""
     if analysis.speaker_count <= 0:
-        return "single_crop"
+        if has_motion:
+            return "single_crop"
+        return "fit_blur_bg" if source_width > source_height else "single_crop"
 
     if analysis.speaker_count == 1:
         spk_id = analysis.speaker_ids[0]
@@ -535,9 +568,12 @@ def classify_shot_layout(
             and _detect_pip_corner(med_cx, med_cy) is not None
         ):
             return "screenshare_pip"
+        if med_area < DEFAULT_MIN_SPLIT_FACE_AREA and source_width > source_height:
+            return "fit_blur_bg"
         return "single_crop"
 
-    # 2+ speakers
+    # 2+ speakers — require genuine confident multi-frame face detections before 2-up splitting.
+    can_split = _has_confident_split_speakers(analysis)
     if analysis.speaker_count == 2:
         if (
             analysis.switch_count >= 1
@@ -545,21 +581,25 @@ def classify_shot_layout(
             and analysis.dominance_ratio >= 0.35
         ):
             return "active_speaker_cut"
-        if (
+        if can_split and (
             analysis.horizontal_separation >= split_screen_threshold
             or analysis.co_active_ratio >= 0.45
         ):
             return "split_vertical_2speaker"
+        if not can_split and source_width > source_height:
+            return "fit_blur_bg"
         return "single_crop"
 
     # 3+ speakers
     if analysis.switch_count >= 1 and analysis.dominance_ratio >= 0.30:
         return "active_speaker_cut"
-    if (
+    if can_split and (
         analysis.horizontal_separation >= split_screen_threshold
         or analysis.co_active_ratio >= 0.45
     ):
         return "split_vertical_2speaker"
+    if not can_split and source_width > source_height:
+        return "fit_blur_bg"
     return "single_crop"
 
 
@@ -821,10 +861,12 @@ def _legacy_mode_for_classifier(
     *,
     has_faces: bool,
     has_motion: bool = False,
-) -> Literal["single", "split", "wide", "center", "retention_split"]:
+) -> Literal["single", "split", "wide", "center", "retention_split", "fit_blur_bg"]:
     """Map classifier labels onto LayoutKeyframe/LayoutPlan mode literals."""
     if layout_mode == "retention_split":
         return "retention_split"
+    if layout_mode == "fit_blur_bg":
+        return "fit_blur_bg"
     if not has_faces and not has_motion:
         return "center"
     if layout_mode == "split_vertical_2speaker":
@@ -852,6 +894,8 @@ def _normalize_forced_layout_mode(
         "screenshare": "screenshare_pip",
         "screenshare_pip": "screenshare_pip",
         "retention_split": "retention_split",
+        "fit_blur_bg": "fit_blur_bg",
+        "fit": "fit_blur_bg",
     }
     if cleaned not in mapping:
         raise ValueError(f"Unsupported layout_mode {layout_mode!r}")
@@ -952,7 +996,9 @@ def build_layout_plan(
     all_keyframes: list[LayoutKeyframe] = []
     segments: list[ShotLayoutSegment] = []
     mode_durations: dict[LayoutClassifierMode, float] = {}
-    legacy_modes_seen: set[Literal["single", "split", "wide", "center", "retention_split"]] = set()
+    legacy_modes_seen: set[
+        Literal["single", "split", "wide", "center", "retention_split", "fit_blur_bg"]
+    ] = set()
     first_split_meta: SplitScreenMetadata | None = None
     first_pip_meta: ScreensharePiPMetadata | None = None
 
@@ -963,12 +1009,18 @@ def build_layout_plan(
             hysteresis_sec=hysteresis_sec,
             jaw_window_sec=jaw_window_sec,
         )
+        has_motion = analysis.speaker_count <= 0 and any(
+            frame.motion_energy > motion_energy_threshold for frame in shot_frames
+        )
         if forced_layout is not None:
             shot_layout_mode = forced_layout
         else:
             shot_layout_mode = classify_shot_layout(
                 analysis,
                 split_screen_threshold=t_cfg.split_screen_threshold,
+                source_width=vision_result.source_width,
+                source_height=vision_result.source_height,
+                has_motion=has_motion,
             )
 
         split_meta: SplitScreenMetadata | None = None
@@ -1027,9 +1079,6 @@ def build_layout_plan(
                 )
             ]
 
-        has_motion = analysis.speaker_count <= 0 and any(
-            frame.motion_energy > motion_energy_threshold for frame in shot_frames
-        )
         legacy_mode = _legacy_mode_for_classifier(
             shot_layout_mode,
             has_faces=analysis.speaker_count > 0,
@@ -1071,11 +1120,20 @@ def build_layout_plan(
 
     if not all_keyframes:
         fallback_ts = 0.0 if start_sec is None else max(0.0, float(start_sec))
+        is_landscape = vision_result.source_width > vision_result.source_height
         fallback_layout: LayoutClassifierMode = (
-            "retention_split" if forced_layout == "retention_split" else "single_crop"
+            "retention_split"
+            if forced_layout == "retention_split"
+            else (
+                "fit_blur_bg"
+                if forced_layout == "fit_blur_bg" or (forced_layout is None and is_landscape)
+                else "single_crop"
+            )
         )
-        fallback_kf_mode: Literal["center", "retention_split"] = (
-            "retention_split" if forced_layout == "retention_split" else "center"
+        fallback_kf_mode: Literal["center", "retention_split", "fit_blur_bg"] = (
+            "retention_split"
+            if fallback_layout == "retention_split"
+            else ("fit_blur_bg" if fallback_layout == "fit_blur_bg" else "center")
         )
         all_keyframes.append(
             LayoutKeyframe(
@@ -1101,9 +1159,13 @@ def build_layout_plan(
             else "single_crop"
         )
     )
-    overall_mode: Literal["single", "split", "wide", "center", "auto", "retention_split"]
+    overall_mode: Literal[
+        "single", "split", "wide", "center", "auto", "retention_split", "fit_blur_bg"
+    ]
     if forced_layout == "retention_split":
         overall_mode = "retention_split"
+    elif forced_layout == "fit_blur_bg":
+        overall_mode = "fit_blur_bg"
     elif len(legacy_modes_seen) == 1:
         overall_mode = next(iter(legacy_modes_seen))
     else:
@@ -1134,7 +1196,7 @@ def _build_shot_keyframes(
     analysis: ShotSpeakerAnalysis,
     shot_frames: Sequence[FrameObservation] = (),
     layout_mode: LayoutClassifierMode,
-    legacy_mode: Literal["single", "split", "wide", "center", "retention_split"],
+    legacy_mode: Literal["single", "split", "wide", "center", "retention_split", "fit_blur_bg"],
     alpha: float,
     deadzone: float,
     scaled_width: int,
@@ -1176,8 +1238,10 @@ def _build_shot_keyframes(
             return keyframes
 
         centered_x = center_x_to_crop_x(0.5, scaled_width, crop_width)
-        fallback_mode: Literal["center", "retention_split"] = (
-            "retention_split" if layout_mode == "retention_split" else "center"
+        fallback_mode: Literal["center", "retention_split", "fit_blur_bg"] = (
+            "retention_split"
+            if layout_mode == "retention_split"
+            else ("fit_blur_bg" if layout_mode == "fit_blur_bg" else "center")
         )
         return [
             LayoutKeyframe(
@@ -1479,6 +1543,18 @@ def build_layout_filter_complex(
             f"crop={bot_w}:{bot_h},setsar=1[vbot]"
         )
         return f"{top_chain};{bot_chain};[vtop][vbot]vstack=inputs=2:shortest=1[{output_label}]"
+
+    if layout_plan.layout_mode == "fit_blur_bg" or layout_plan.mode == "fit_blur_bg":
+        tw = layout_plan.target_width
+        th = layout_plan.target_height
+        return (
+            f"[{input_label}]split=2[vbg_src][vfg_src];"
+            f"[vbg_src]scale={tw}:{th}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={tw}:{th},boxblur=20:2,setsar=1[vbg];"
+            f"[vfg_src]scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"setsar=1[vfg];"
+            f"[vbg][vfg]overlay=(W-w)/2:(H-h)/2:shortest=1[{output_label}]"
+        )
 
     if layout_plan.layout_mode == "split_vertical_2speaker" and layout_plan.split_metadata:
         meta = layout_plan.split_metadata

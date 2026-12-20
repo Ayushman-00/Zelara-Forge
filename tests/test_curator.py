@@ -331,6 +331,7 @@ def test_word_boundary_snapping_and_duration_filtering() -> None:
     assert clips[0].words == transcript.words[100:250]
     assert clips[0].start_word_idx == 100
     assert clips[0].end_word_idx == 249
+    assert clips[0].resolved_curation_mode == "speech_groq"
 
     assert clips[1].virality_score == 84.0
     assert clips[1].start == words[22].start
@@ -387,11 +388,12 @@ def test_metadata_breakdown_and_broll_cue_clamping() -> None:
 
     assert len(clip.broll_cues) == 2
     assert clip.broll_cues[0].query == "startup office"
-    assert clip.broll_cues[0].start == clip.start
+    assert clip.broll_cues[0].start == words[20].start
     assert clip.broll_cues[0].end == words[30].end
     assert clip.broll_cues[1].query == "revenue chart"
     assert clip.broll_cues[1].start == words[60].start
-    assert clip.broll_cues[1].end == clip.end
+    assert clip.broll_cues[1].end == words[90].end
+    assert clip.start <= clip.broll_cues[0].start < clip.broll_cues[1].end <= clip.end
 
 
 def test_cross_chunk_overlap_dedup_and_top_n_sorting() -> None:
@@ -532,6 +534,10 @@ def test_curate_highlights_end_to_end_with_groq_provider(monkeypatch: pytest.Mon
     assert clips[0].start == words[10].start
     assert clips[0].end == words[70].end
     assert clips[0].virality_score == 89.0
+    assert clips[0].resolved_curation_mode == "speech_groq"
+    assert "heatmap" in clips[0].signals_used
+    assert "vocal_peak" in clips[0].signals_used
+    assert clips[0].signal_evidence is not None and "@" in clips[0].signal_evidence
     assert len(recorded_kwargs) == 1
     assert recorded_kwargs[0]["model"] == "openai/gpt-oss-120b"
     assert recorded_kwargs[0]["reasoning_effort"] == "low"
@@ -783,7 +789,11 @@ def test_pipeline_analyze_voiceless_multimodal_modes_and_imported_audio(
         _env_file=None,
         groq_api_key="test-groq",
         gemini_api_key="test-gemini",
-        paths=PathsConfig(downloads=tmp_path / "dl", final=tmp_path / "final"),
+        paths=PathsConfig(
+            downloads=tmp_path / "dl",
+            final=tmp_path / "final",
+            raw=tmp_path / "raw",
+        ),
     )
 
     ingest_voiceless = SimpleNamespace(
@@ -878,7 +888,7 @@ def test_pipeline_analyze_voiceless_multimodal_modes_and_imported_audio(
             multimodal_client=mock_mm_client,
         )
 
-    assert m_transcribe.call_args.kwargs["has_audio"] is False
+    m_transcribe.assert_not_called()
     assert m_imp.call_count == 1
     assert m_proxy.call_count == 1
     m_curate_speech.assert_not_called()
@@ -1050,5 +1060,71 @@ def test_pipeline_analyze_voiceless_multimodal_modes_and_imported_audio(
     assert len(vision_calls) == 1
     assert res_sparse.has_voice is False
     assert res_sparse.curation_mode == "multimodal_vision"
+
+
+def test_anti_garbage_dangling_connectors_dead_silence_and_token_dedup() -> None:
+    from src.curator import deduplicate_candidates
+
+    # 1. Dangling connectors get trimmed; all-connector boundary span is rejected.
+    words = [
+        WordToken(word=f"topic{i}", start=round(i * 0.5, 3), end=round(i * 0.5 + 0.45, 3))
+        for i in range(120)
+    ]
+    words[10] = WordToken(word="and", start=5.0, end=5.45)
+    words[11] = WordToken(word="but", start=5.5, end=5.95)
+    words[12] = WordToken(word="Pricing", start=6.0, end=6.45)
+    words[60] = WordToken(word="wins", start=30.0, end=30.45)
+    words[61] = WordToken(word="because", start=30.5, end=30.95)
+
+    # All-dangling start run (4+ consecutive connectors) -> rejected.
+    for idx in range(70, 75):
+        words[idx] = WordToken(word="so", start=round(idx * 0.5, 3), end=round(idx * 0.5 + 0.45, 3))
+
+    transcript = Transcript(source_id="guards", duration_sec=60.0, words=words)
+    arc_trim = _make_arc(10, 61, virality_score=90, hook_banner="Clean Hook")
+    arc_bad = _make_arc(70, 118, virality_score=95, hook_banner="Bad Start")
+
+    provider = FakeLLMProvider([LLMHighlightBatch(clips=[arc_trim, arc_bad])])
+    clips = curate_highlights(transcript, provider=provider)
+    assert len(clips) == 1
+    assert clips[0].start_word_idx == 12
+    assert clips[0].end_word_idx == 60
+    assert clips[0].transcript_text.startswith("Pricing ")
+    assert clips[0].transcript_text.endswith(" wins")
+    assert clips[0].resolved_curation_mode == "speech_groq"
+
+    # 2. Dead silence at clip boundary rejected when vocal_rms_buckets shows zero energy.
+    rms_buckets = [0.5] * 120
+    rms_buckets[12] = 0.0  # 6.0s dead silence
+    provider_sil = FakeLLMProvider([LLMHighlightBatch(clips=[arc_trim])])
+    clips_sil = curate_highlights(transcript, provider=provider_sil, vocal_rms_buckets=rms_buckets)
+    assert clips_sil == []
+
+    # 3. Token similarity deduplicates non-overlapping identical transcript pitches.
+    c1 = ClipCandidate(
+        clip_id="a",
+        start=0.0,
+        end=25.0,
+        virality_score=92.0,
+        transcript_text="pricing strategy enterprise saas margins growth revenue retention",
+    )
+    c2 = ClipCandidate(
+        clip_id="b",
+        start=100.0,
+        end=125.0,
+        virality_score=80.0,
+        transcript_text="pricing strategy enterprise saas margins growth revenue retention",
+    )
+    c3 = ClipCandidate(
+        clip_id="c",
+        start=200.0,
+        end=225.0,
+        virality_score=85.0,
+        transcript_text="hiring engineers culture onboarding velocity roadmap shipping",
+    )
+    deduped = deduplicate_candidates([c1, c2, c3], max_candidates=5)
+    assert [c.title for c in deduped] == [c1.title, c3.title]
+    assert [c.start for c in deduped] == [0.0, 200.0]
+
 
 
