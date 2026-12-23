@@ -8,14 +8,16 @@ fallback chains) and distributes translated words across each source phrase's
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.config import AppSettings
-from src.contracts import ClipCandidate, WordToken
-from src.llm import LLMProvider, estimate_messages_tokens, get_llm_provider
+from src.api_router import ApiMode, normalize_api_mode, resolve_llm_provider
+from src.config import AppSettings, load_settings
+from src.contracts import ClipCandidate, Transcript, TranscriptSegment, WordToken
+from src.llm import LLMProvider, LLMProviderError, estimate_messages_tokens, get_llm_provider
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = (
     "English",
@@ -25,7 +27,24 @@ SUPPORTED_LANGUAGES: tuple[str, ...] = (
     "French",
     "German",
     "Portuguese",
+    "Japanese",
+    "Korean",
+    "Arabic",
 )
+
+LANGUAGE_WHISPER_CODES: dict[str, str | None] = {
+    "Auto": None,
+    "English": "en",
+    "Hinglish": None,
+    "Hindi": "hi",
+    "Spanish": "es",
+    "French": "fr",
+    "German": "de",
+    "Portuguese": "pt",
+    "Japanese": "ja",
+    "Korean": "ko",
+    "Arabic": "ar",
+}
 
 _LANGUAGE_BY_LOWER: dict[str, str] = {lang.lower(): lang for lang in SUPPORTED_LANGUAGES}
 _SENTENCE_BREAK_CHARS = (".", "?", "!", "\u0964")
@@ -58,6 +77,16 @@ class TranslationBatchOutput(BaseModel):
     hook_banner: str = Field(description="Translated 3-6 word opening hook banner.")
     phrases: list[TranslatedPhraseItem] = Field(
         description="Translated phrase entries matching every input phrase_index."
+    )
+
+
+class HinglishTranscriptBatch(BaseModel):
+    """Strict structured output returned when transliterating a transcript to Hinglish."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    phrases: list[TranslatedPhraseItem] = Field(
+        description="Romanized Hinglish phrase entries matching every input phrase_index."
     )
 
 
@@ -172,14 +201,45 @@ def _language_style_guidance(target_language: str) -> str:
     if target_language == "Hinglish":
         return (
             "Write natural conversational Hinglish using Roman/Latin script only "
-            "(everyday Hindi+English code-switching, e.g. 'Yeh hack aapki life badal dega')."
+            "(everyday Hindi+English code-switching, e.g. 'Yeh hack aapki life badal dega'). "
+            "Never output Devanagari characters."
         )
     if target_language == "Hindi":
         return (
             "Write natural conversational Hindi using Devanagari script "
             "(clean modern spoken phrasing for vertical video captions)."
         )
+    if target_language == "Japanese":
+        return (
+            "Write natural spoken Japanese using standard Kanji, Hiragana, and Katakana "
+            "(concise, punchy phrasing readable on vertical short-form video captions)."
+        )
+    if target_language == "Korean":
+        return (
+            "Write natural conversational Korean in Hangul "
+            "(modern spoken phrasing optimized for fast-paced short-form captions)."
+        )
+    if target_language == "Arabic":
+        return (
+            "Write natural modern Arabic in Arabic script (right-to-left) "
+            "(clear, punchy phrasing suited for short-form video captions)."
+        )
     return f"Write natural, punchy spoken {target_language} suitable for short-form video captions."
+
+
+def _coerce_settings(config: AppSettings | Mapping[str, Any] | None) -> AppSettings:
+    """Normalize ``AppSettings | Mapping | None`` into an ``AppSettings`` instance."""
+    if config is None:
+        return load_settings()
+    if isinstance(config, AppSettings):
+        return config
+
+    data = dict(config)
+    if "groq_api_key" not in data and "GROQ_API_KEY" not in data:
+        data["groq_api_key"] = os.environ.get("GROQ_API_KEY", "")
+    if "gemini_api_key" not in data and "GEMINI_API_KEY" not in data:
+        data["gemini_api_key"] = os.environ.get("GEMINI_API_KEY", "")
+    return AppSettings.model_validate(data)
 
 
 def _build_translation_prompts(
@@ -257,11 +317,12 @@ def translate_clip(
     words: Sequence[WordToken] | None = None,
     config: AppSettings | Mapping[str, Any] | None = None,
     provider: LLMProvider | None = None,
+    api_mode: ApiMode | None = None,
     max_words_per_phrase: int = DEFAULT_PHRASE_MAX_WORDS,
     max_pause_sec: float = DEFAULT_PHRASE_MAX_PAUSE_SEC,
     max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS_PER_CALL,
 ) -> TranslationResult:
-    """Translate clip ``title``, ``hook_banner``, and timed phrases via ``get_llm_provider``."""
+    """Translate clip ``title``, ``hook_banner``, and timed phrases via structured LLM output."""
     canonical_lang = normalize_target_language(target_language)
 
     if words is not None:
@@ -288,7 +349,21 @@ def translate_clip(
     )
     phrase_texts = [" ".join(tok.word for tok in group) for group in phrases]
 
-    active_provider = provider if provider is not None else get_llm_provider(config)
+    cfg_resolved: AppSettings | None = None
+    effective_mode: ApiMode | None = None
+    if provider is not None:
+        active_provider = provider
+    elif api_mode is not None:
+        effective_mode = normalize_api_mode(api_mode)
+        cfg_resolved = _coerce_settings(config)
+        active_provider = resolve_llm_provider(
+            cfg_resolved,
+            api_mode=effective_mode,
+            prefer_gemini_for_hinglish=(canonical_lang == "Hinglish"),
+        )
+    else:
+        active_provider = get_llm_provider(config)
+
     batches = _split_phrase_batches(
         phrase_texts,
         target_language=canonical_lang,
@@ -297,49 +372,65 @@ def translate_clip(
         max_input_tokens=max_input_tokens,
     )
 
-    translated_title = source_title
-    translated_hook = source_hook
-    translated_phrase_map: dict[int, str] = {}
+    def _run_batches(llm: LLMProvider) -> tuple[str, str, dict[int, str]]:
+        out_title = source_title
+        out_hook = source_hook
+        out_map: dict[int, str] = {}
 
-    for batch_offset, batch_texts in batches:
-        sys_p, usr_p = _build_translation_prompts(
-            target_language=canonical_lang,
-            title=source_title if batch_offset == 0 else "",
-            hook_banner=source_hook if batch_offset == 0 else "",
-            phrase_texts=batch_texts,
-        )
-        output = active_provider.generate_structured(
-            system_prompt=sys_p,
-            user_prompt=usr_p,
-            response_model=TranslationBatchOutput,
-        )
+        for batch_offset, batch_texts in batches:
+            sys_p, usr_p = _build_translation_prompts(
+                target_language=canonical_lang,
+                title=source_title if batch_offset == 0 else "",
+                hook_banner=source_hook if batch_offset == 0 else "",
+                phrase_texts=batch_texts,
+            )
+            output = llm.generate_structured(
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+                response_model=TranslationBatchOutput,
+            )
 
-        if batch_offset == 0:
-            if output.title.strip():
-                translated_title = " ".join(output.title.split())
-            if output.hook_banner.strip():
-                translated_hook = " ".join(output.hook_banner.split())
+            if batch_offset == 0:
+                if output.title.strip():
+                    out_title = " ".join(output.title.split())
+                if output.hook_banner.strip():
+                    out_hook = " ".join(output.hook_banner.split())
 
-        if batch_texts:
-            local_map: dict[int, str] = {}
-            for item in output.phrases:
-                cleaned_item = " ".join(item.translated_text.split())
-                if 0 <= item.phrase_index < len(batch_texts) and cleaned_item:
-                    local_map[item.phrase_index] = cleaned_item
-
-            if (
-                len(local_map) < len(batch_texts)
-                and len(output.phrases) == len(batch_texts)
-            ):
-                for idx, item in enumerate(output.phrases):
+            if batch_texts:
+                local_map: dict[int, str] = {}
+                for item in output.phrases:
                     cleaned_item = " ".join(item.translated_text.split())
-                    if idx not in local_map and cleaned_item:
-                        local_map[idx] = cleaned_item
+                    if 0 <= item.phrase_index < len(batch_texts) and cleaned_item:
+                        local_map[item.phrase_index] = cleaned_item
 
-            for local_idx, orig_text in enumerate(batch_texts):
-                translated_phrase_map[batch_offset + local_idx] = local_map.get(
-                    local_idx, orig_text
-                )
+                if (
+                    len(local_map) < len(batch_texts)
+                    and len(output.phrases) == len(batch_texts)
+                ):
+                    for idx, item in enumerate(output.phrases):
+                        cleaned_item = " ".join(item.translated_text.split())
+                        if idx not in local_map and cleaned_item:
+                            local_map[idx] = cleaned_item
+
+                for local_idx, orig_text in enumerate(batch_texts):
+                    out_map[batch_offset + local_idx] = local_map.get(local_idx, orig_text)
+
+        return out_title, out_hook, out_map
+
+    try:
+        translated_title, translated_hook, translated_phrase_map = _run_batches(active_provider)
+    except LLMProviderError:
+        if (
+            provider is None
+            and effective_mode == "both"
+            and active_provider.provider_name == "groq"
+            and cfg_resolved is not None
+            and cfg_resolved.gemini_api_key.strip()
+        ):
+            gemini_retry = resolve_llm_provider(cfg_resolved, api_mode="gemini")
+            translated_title, translated_hook, translated_phrase_map = _run_batches(gemini_retry)
+        else:
+            raise
 
     translated_words: list[WordToken] = []
     min_start = 0.0
@@ -440,10 +531,138 @@ def revert_clip_translation(clip: ClipCandidate) -> ClipCandidate:
     )
 
 
+def _build_hinglish_prompts(phrase_texts: Sequence[str]) -> tuple[str, str]:
+    system_prompt = (
+        "You convert spoken transcripts into natural Romanized Hinglish.\n"
+        f"{_language_style_guidance('Hinglish')}\n"
+        "Rules:\n"
+        "- Preserve English words in English and transliterate Hindi/Urdu words into clean "
+        "Roman/Latin spelling.\n"
+        "- Never translate English concepts unnecessarily or output Devanagari/non-Latin script.\n"
+        "- Preserve exact 0-based `phrase_index` values matching the input list order."
+    )
+    lines = ["Convert each indexed phrase into Romanized Hinglish:", "Phrases:"]
+    for idx, text in enumerate(phrase_texts):
+        lines.append(f"{idx}: {text}")
+    return system_prompt, "\n".join(lines)
+
+
+def _split_hinglish_batches(
+    phrase_texts: Sequence[str],
+    *,
+    max_input_tokens: int,
+) -> list[tuple[int, list[str]]]:
+    if not phrase_texts:
+        return []
+
+    batches: list[tuple[int, list[str]]] = []
+    start_idx = 0
+    total = len(phrase_texts)
+
+    while start_idx < total:
+        end_idx = start_idx + 1
+        while end_idx < total:
+            candidate = list(phrase_texts[start_idx : end_idx + 1])
+            sys_p, usr_p = _build_hinglish_prompts(candidate)
+            tokens = estimate_messages_tokens(
+                [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}]
+            )
+            if tokens > max_input_tokens:
+                break
+            end_idx += 1
+
+        batches.append((start_idx, list(phrase_texts[start_idx:end_idx])))
+        start_idx = end_idx
+
+    return batches
+
+
+def transliterate_transcript_to_hinglish(
+    transcript: Transcript,
+    *,
+    provider: LLMProvider,
+    max_words_per_phrase: int = DEFAULT_PHRASE_MAX_WORDS,
+    max_pause_sec: float = DEFAULT_PHRASE_MAX_PAUSE_SEC,
+    max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS_PER_CALL,
+) -> Transcript:
+    """Convert a ``Transcript`` to Romanized Hinglish while preserving word/phrase timing."""
+    if not transcript.words:
+        return transcript
+
+    phrases = group_words_into_phrases(
+        transcript.words,
+        max_words=max_words_per_phrase,
+        max_pause_sec=max_pause_sec,
+    )
+    phrase_texts = [" ".join(tok.word for tok in group) for group in phrases]
+    batches = _split_hinglish_batches(phrase_texts, max_input_tokens=max_input_tokens)
+
+    converted_map: dict[int, str] = {}
+    for batch_offset, batch_texts in batches:
+        sys_p, usr_p = _build_hinglish_prompts(batch_texts)
+        output = provider.generate_structured(
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            response_model=HinglishTranscriptBatch,
+        )
+        local_map: dict[int, str] = {}
+        for item in output.phrases:
+            cleaned_item = " ".join(item.translated_text.split())
+            if 0 <= item.phrase_index < len(batch_texts) and cleaned_item:
+                local_map[item.phrase_index] = cleaned_item
+
+        if len(local_map) < len(batch_texts) and len(output.phrases) == len(batch_texts):
+            for idx, item in enumerate(output.phrases):
+                cleaned_item = " ".join(item.translated_text.split())
+                if idx not in local_map and cleaned_item:
+                    local_map[idx] = cleaned_item
+
+        for local_idx, orig_text in enumerate(batch_texts):
+            converted_map[batch_offset + local_idx] = local_map.get(local_idx, orig_text)
+
+    hinglish_words: list[WordToken] = []
+    segments: list[TranscriptSegment] = []
+    min_start = 0.0
+    for idx, orig_group in enumerate(phrases):
+        p_start = orig_group[0].start
+        p_end = max(tok.end for tok in orig_group)
+        p_text = converted_map.get(idx, " ".join(tok.word for tok in orig_group))
+        distributed = distribute_phrase_timestamps(p_text, p_start, p_end, min_start=min_start)
+        if not distributed:
+            fallback_text = " ".join(tok.word for tok in orig_group)
+            distributed = distribute_phrase_timestamps(
+                fallback_text, p_start, p_end, min_start=min_start
+            )
+        if distributed:
+            hinglish_words.extend(distributed)
+            min_start = distributed[-1].end
+            segments.append(
+                TranscriptSegment(
+                    id=len(segments),
+                    start=distributed[0].start,
+                    end=max(tok.end for tok in distributed),
+                    text=" ".join(tok.word for tok in distributed),
+                    words=distributed,
+                )
+            )
+
+    merged_text = " ".join(tok.word for tok in hinglish_words)
+    return transcript.model_copy(
+        update={
+            "language": "hinglish",
+            "words": hinglish_words,
+            "segments": segments,
+            "text": merged_text or transcript.text,
+        }
+    )
+
+
 __all__ = [
     "DEFAULT_MAX_INPUT_TOKENS_PER_CALL",
     "DEFAULT_PHRASE_MAX_PAUSE_SEC",
     "DEFAULT_PHRASE_MAX_WORDS",
+    "HinglishTranscriptBatch",
+    "LANGUAGE_WHISPER_CODES",
     "SUPPORTED_LANGUAGES",
     "TranslatedPhraseItem",
     "TranslationBatchOutput",
@@ -455,4 +674,5 @@ __all__ = [
     "normalize_target_language",
     "revert_clip_translation",
     "translate_clip",
+    "transliterate_transcript_to_hinglish",
 ]

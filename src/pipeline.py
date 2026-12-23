@@ -28,6 +28,12 @@ import httpx
 from pydantic import ValidationError
 
 import src.ingest as _ingest_module
+from src.api_router import (
+    ApiMode,
+    normalize_api_mode,
+    resolve_llm_provider,
+    resolve_stt_backend,
+)
 from src.ass_builder import load_brand_preset
 from src.broll import resolve_broll_cues
 from src.config import AppSettings, load_settings
@@ -58,9 +64,12 @@ from src.ingest import (
     fetch_visual_analysis_proxy,
 )
 from src.jumpcut import detect_keep_intervals
+from src.llm.base import LLMConfigError
+from src.llm.gemini_rest import transcribe_audio_gemini
 from src.reframer import build_layout_plan
 from src.renderer import render_clip
-from src.transcribe import transcribe_audio, transcribe_imported_audio
+from src.transcribe import probe_audio_info, transcribe_audio, transcribe_imported_audio
+from src.translator import LANGUAGE_WHISPER_CODES, transliterate_transcript_to_hinglish
 from src.vision_probe import VisionProbeResult, probe_video_vision
 
 logger = logging.getLogger(__name__)
@@ -334,6 +343,19 @@ def align_imported_audio_words_to_clip(
     )
 
 
+def _resolve_language_hint(language: str | None) -> tuple[str | None, bool, str | None]:
+    """Return ``(whisper_code, is_hinglish, gemini_language)`` for a requested language label."""
+    cleaned = " ".join((language or "").split())
+    if not cleaned or cleaned.lower() == "auto":
+        return None, False, None
+    if cleaned.lower() == "hinglish":
+        return None, True, "Hinglish"
+    for label, code in LANGUAGE_WHISPER_CODES.items():
+        if label.lower() == cleaned.lower():
+            return code, False, label
+    return cleaned, False, cleaned
+
+
 def analyze(
     source: str,
     custom_prompt: str | None = None,
@@ -354,8 +376,35 @@ def analyze(
     multimodal_client: Any | None = None,
     vision_curation_mode: VisionCurationMode = "auto",
     collection: str = "default",
+    api_mode: ApiMode = "both",
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
+    language: str | None = None,
+    genre: str | None = None,
 ) -> AnalyzeResult:
-    """Run audio-first ingest, Groq transcription, and speech/multimodal curation."""
+    """Run audio-first ingest, routed STT transcription, and speech/multimodal curation."""
+    normalized_api_mode = normalize_api_mode(api_mode)
+    if min_duration_sec is not None and (
+        isinstance(min_duration_sec, bool)
+        or not math.isfinite(min_duration_sec)
+        or float(min_duration_sec) <= 0.0
+    ):
+        raise ValueError(f"min_duration_sec must be > 0, got {min_duration_sec!r}")
+    if max_duration_sec is not None and (
+        isinstance(max_duration_sec, bool)
+        or not math.isfinite(max_duration_sec)
+        or float(max_duration_sec) <= 0.0
+    ):
+        raise ValueError(f"max_duration_sec must be > 0, got {max_duration_sec!r}")
+    if (
+        min_duration_sec is not None
+        and max_duration_sec is not None
+        and float(max_duration_sec) < float(min_duration_sec)
+    ):
+        raise ValueError(
+            f"max_duration_sec ({max_duration_sec}) must be >= min_duration_sec "
+            f"({min_duration_sec})"
+        )
     if max_clips is not None and (isinstance(max_clips, bool) or max_clips <= 0):
         raise ValueError(f"max_clips must be a positive integer, got {max_clips!r}")
     if custom_audio_mode not in ("replace", "mix"):
@@ -395,6 +444,9 @@ def analyze(
             resolved_imported_path_str = str(resolved_imported_path)
 
     cfg = settings if settings is not None else load_settings()
+    whisper_lang, is_hinglish, gemini_lang = _resolve_language_hint(language)
+    stt_backend = resolve_stt_backend(cfg, api_mode=normalized_api_mode, language=language)
+    use_gemini_stt = stt_backend == "gemini" and transcription_client is None
 
     resolved_job_id = (
         _sanitize_id(job_id, "job")
@@ -422,7 +474,12 @@ def analyze(
         source_audio_kind = "speech" if ingest_has_audio else "voiceless"
 
     should_transcribe_source = source_audio_kind == "speech" and ingest_has_audio
-    if transcription_client is not None:
+    groq_key = ""
+    gemini_key = cfg.gemini_api_key.strip()
+    if use_gemini_stt:
+        if (should_transcribe_source or resolved_imported_path is not None) and not gemini_key:
+            raise LLMConfigError("GEMINI_API_KEY is required when api_mode is 'gemini'.")
+    elif transcription_client is not None:
         groq_key = cfg.groq_api_key.strip() or "mock-groq-key"
     elif should_transcribe_source or resolved_imported_path is not None:
         groq_key = cfg.require_groq_api_key()
@@ -442,18 +499,41 @@ def analyze(
     else:
         eff_analyzed_dur = None
 
+    resolved_llm_provider: Any | None = llm_provider
     if should_transcribe_source:
-        transcribe_kwargs: dict[str, Any] = {
-            "source_id": ingest_result.source_id,
-            "settings": cfg,
-            "client": transcription_client,
-            "has_audio": ingest_has_audio,
-        }
-        if eff_start_sec > 0.0:
-            transcribe_kwargs["timestamp_offset_sec"] = eff_start_sec
-        if custom_vocabulary is not None:
-            transcribe_kwargs["custom_vocabulary"] = custom_vocabulary
-        transcript = transcribe_audio(ingest_result.audio_path, groq_key, **transcribe_kwargs)
+        if use_gemini_stt:
+            transcript = transcribe_audio_gemini(
+                ingest_result.audio_path,
+                gemini_key,
+                language=gemini_lang,
+                source_id=ingest_result.source_id,
+                timestamp_offset_sec=eff_start_sec,
+            )
+        else:
+            transcribe_kwargs: dict[str, Any] = {
+                "source_id": ingest_result.source_id,
+                "settings": cfg,
+                "client": transcription_client,
+                "has_audio": ingest_has_audio,
+            }
+            if whisper_lang is not None:
+                transcribe_kwargs["language"] = whisper_lang
+            if eff_start_sec > 0.0:
+                transcribe_kwargs["timestamp_offset_sec"] = eff_start_sec
+            if custom_vocabulary is not None:
+                transcribe_kwargs["custom_vocabulary"] = custom_vocabulary
+            transcript = transcribe_audio(ingest_result.audio_path, groq_key, **transcribe_kwargs)
+            if is_hinglish and transcript.words:
+                if resolved_llm_provider is None:
+                    resolved_llm_provider = resolve_llm_provider(
+                        cfg,
+                        api_mode=normalized_api_mode,
+                        prefer_gemini_for_hinglish=True,
+                    )
+                transcript = transliterate_transcript_to_hinglish(
+                    transcript,
+                    provider=resolved_llm_provider,
+                )
     else:
         transcript = Transcript(
             source_id=ingest_result.source_id,
@@ -463,15 +543,24 @@ def analyze(
     imported_transcript: Transcript | None = None
     imported_dur: float | None = None
     if resolved_imported_path is not None:
-        imported_transcript, imported_dur = transcribe_imported_audio(
-            resolved_imported_path,
-            groq_key,
-            work_dir=resolved_work_dir / "imported_audio",
-            source_id=resolved_imported_path.stem,
-            settings=cfg,
-            client=transcription_client,
-            custom_vocabulary=custom_vocabulary,
-        )
+        if use_gemini_stt:
+            imported_transcript = transcribe_audio_gemini(
+                resolved_imported_path,
+                gemini_key,
+                language=gemini_lang,
+                source_id=resolved_imported_path.stem,
+            )
+            imported_dur, _, _ = probe_audio_info(resolved_imported_path)
+        else:
+            imported_transcript, imported_dur = transcribe_imported_audio(
+                resolved_imported_path,
+                groq_key,
+                work_dir=resolved_work_dir / "imported_audio",
+                source_id=resolved_imported_path.stem,
+                settings=cfg,
+                client=transcription_client,
+                custom_vocabulary=custom_vocabulary,
+            )
 
     analyzed_span = (
         eff_analyzed_dur
@@ -505,23 +594,37 @@ def analyze(
         and effective_mode != "always"
         and not explicit_vision_requested
     ):
-        if llm_provider is None:
-            cfg.require_llm_api_key()
+        if resolved_llm_provider is None:
+            resolved_llm_provider = resolve_llm_provider(cfg, api_mode=normalized_api_mode)
         curate_kwargs: dict[str, Any] = {
             "heatmap_peaks": ingest_result.heatmap_peaks,
             "vocal_peaks": ingest_result.vocal_peaks,
             "custom_prompt": custom_prompt,
             "settings": cfg,
-            "provider": llm_provider,
+            "provider": resolved_llm_provider,
         }
+        try:
+            curate_sig = inspect.signature(curate_highlights).parameters
+        except (TypeError, ValueError):
+            curate_sig = {}
+        curate_accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in curate_sig.values()
+        )
         vocal_rms_buckets = getattr(ingest_result, "rms_buckets", None) or None
-        if vocal_rms_buckets is not None:
-            try:
-                curate_sig = inspect.signature(curate_highlights).parameters
-            except (TypeError, ValueError):
-                curate_sig = {}
-            if "vocal_rms_buckets" in curate_sig:
-                curate_kwargs["vocal_rms_buckets"] = vocal_rms_buckets
+        if vocal_rms_buckets is not None and (
+            "vocal_rms_buckets" in curate_sig or curate_accepts_varkw
+        ):
+            curate_kwargs["vocal_rms_buckets"] = vocal_rms_buckets
+        if min_duration_sec is not None and (
+            "min_duration_sec" in curate_sig or curate_accepts_varkw
+        ):
+            curate_kwargs["min_duration_sec"] = float(min_duration_sec)
+        if max_duration_sec is not None and (
+            "max_duration_sec" in curate_sig or curate_accepts_varkw
+        ):
+            curate_kwargs["max_duration_sec"] = float(max_duration_sec)
+        if genre is not None and ("genre" in curate_sig or curate_accepts_varkw):
+            curate_kwargs["genre"] = genre
         if max_clips is not None:
             curate_kwargs["max_clips"] = max_clips
         if eff_analyzed_dur is not None and eff_analyzed_dur > 0.0:
@@ -567,14 +670,18 @@ def analyze(
             sig_params = inspect.signature(curate_visual_shorts).parameters
         except (TypeError, ValueError):
             sig_params = {}
+        visual_accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
         optional_visual_args: dict[str, Any] = {
             "vision_curation_mode": vision_curation_mode,
+            "api_mode": normalized_api_mode,
             "heatmap_peaks": ingest_result.heatmap_peaks,
             "vocal_peaks": ingest_result.vocal_peaks,
             "vocal_rms_buckets": getattr(ingest_result, "rms_buckets", None) or None,
         }
         for key, value in optional_visual_args.items():
-            if key in sig_params and value is not None:
+            if (key in sig_params or visual_accepts_varkw) and value is not None:
                 visual_kwargs[key] = value
 
         candidates, curated_mode = curate_visual_shorts(

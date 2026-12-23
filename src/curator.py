@@ -125,6 +125,92 @@ def _normalize_custom_prompt(custom_prompt: str | None) -> str | None:
     return cleaned or None
 
 
+_GENRE_GUIDANCE_MAP: dict[str, str] = {
+    "podcast": (
+        "Genre focus (Podcast): prioritize bold opinions, contrarian takes, "
+        "tight Q&A payoffs, and clear emotional beats."
+    ),
+    "gaming": (
+        "Genre focus (Gaming): prioritize clutch plays, intense reactions, "
+        "unexpected fails, and fast rising tension."
+    ),
+    "tutorial": (
+        "Genre focus (Tutorial): prioritize crisp actionable tips, before/after results, "
+        "and self-contained how-to steps."
+    ),
+    "education": (
+        "Genre focus (Education): prioritize surprising facts, clear mental models, "
+        "and memorable aha-moment explanations."
+    ),
+    "commentary": (
+        "Genre focus (Commentary): prioritize sharp punchlines, strong claims, "
+        "and compelling evidence-to-verdict arcs."
+    ),
+    "interview": (
+        "Genre focus (Interview): prioritize candid reveals, emotional stories, "
+        "and high-curiosity answer payoffs."
+    ),
+    "comedy": (
+        "Genre focus (Comedy): prioritize fast setups, escalating absurdity, "
+        "and clean punchline endings with breathing room."
+    ),
+    "fitness": (
+        "Genre focus (Fitness): prioritize myth-busting hooks, concrete form cues, "
+        "and motivating transformations."
+    ),
+    "news": (
+        "Genre focus (News): prioritize breaking stakes, concise context, "
+        "and why-it-matters takeaways."
+    ),
+    "tech": (
+        "Genre focus (Tech): prioritize product reveals, benchmarks, "
+        "bold predictions, and practical implications."
+    ),
+    "vlog": (
+        "Genre focus (Vlog): prioritize relatable moments, visual turning points, "
+        "and spontaneous reactions."
+    ),
+    "music": (
+        "Genre focus (Music): prioritize hook drops, vocal peaks, "
+        "and emotionally charged transitions."
+    ),
+    "sports": (
+        "Genre focus (Sports): prioritize turning-point plays, crowd energy, "
+        "and dramatic commentary payoffs."
+    ),
+    "finance": (
+        "Genre focus (Finance): prioritize concrete numbers, counterintuitive money rules, "
+        "and urgent risk/reward hooks."
+    ),
+    "storytelling": (
+        "Genre focus (Storytelling): prioritize suspenseful openings, clear stakes, "
+        "and satisfying twist endings."
+    ),
+}
+
+
+def _normalize_genre(genre: str | None) -> str | None:
+    if genre is None:
+        return None
+    cleaned = " ".join(genre.split())
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return cleaned
+
+
+def _build_genre_guidance(genre: str | None) -> str:
+    cleaned = _normalize_genre(genre)
+    if cleaned is None:
+        return ""
+    preset = _GENRE_GUIDANCE_MAP.get(cleaned.lower())
+    if preset is not None:
+        return f"- {preset}\n"
+    return (
+        f"- Genre focus ({cleaned}): tailor hook selection, pacing, and title/hashtag framing "
+        f"for {cleaned} audiences.\n"
+    )
+
+
 def _clean_word_text(raw: str) -> str:
     return " ".join(raw.split())
 
@@ -207,6 +293,7 @@ def build_system_prompt(
     max_duration_sec: float = DEFAULT_MAX_DURATION_SEC,
     custom_prompt: str | None = None,
     target_clips: int | None = None,
+    genre: str | None = None,
 ) -> str:
     """Build the compact system prompt for story-arc curation and 4-dim virality scoring."""
     filter_rule = (
@@ -215,6 +302,7 @@ def build_system_prompt(
         if _normalize_custom_prompt(custom_prompt)
         else ""
     )
+    genre_rule = _build_genre_guidance(genre)
     quota_label = f"top {target_clips}" if target_clips is not None else "all qualifying"
     return (
         "You are a viral short-form video editor curating vertical Shorts from a transcript.\n"
@@ -226,6 +314,7 @@ def build_system_prompt(
         "- Choose exact `start_word_idx` and `end_word_idx` from the chunk (no mid-thought cuts).\n"
         f"- Return up to {quota_label} distinct non-overlapping clips from this chunk.\n"
         f"{filter_rule}"
+        f"{genre_rule}"
         "- Score `virality_score` (integer 0-99) and 4 independent sub-scores `hook`, `flow`, "
         "`emotion`, `shareability` (0-25 each, never > 25) with a 1-line `rationale`.\n"
         "- `hook_banner`: 3-6 punchy words. `emphasis_words`: key spoken words for captions.\n"
@@ -436,6 +525,7 @@ def chunk_transcript(
     chunk_window_sec: float = DEFAULT_CHUNK_WINDOW_SEC,
     overlap_sec: float = DEFAULT_CHUNK_OVERLAP_SEC,
     max_input_tokens: int = DEFAULT_MAX_CHUNK_INPUT_TOKENS,
+    genre: str | None = None,
 ) -> list[TranscriptChunk]:
     """Split ``transcript.words`` into overlapping chunks capped at ``max_input_tokens``."""
     if chunk_window_sec <= 0.0:
@@ -453,6 +543,7 @@ def chunk_transcript(
         min_duration_sec=min_duration_sec,
         max_duration_sec=max_duration_sec,
         custom_prompt=custom_prompt,
+        genre=genre,
     )
 
     def _evaluate(start_idx: int, end_idx: int) -> tuple[str, int]:
@@ -932,6 +1023,7 @@ def curate_highlights(
     analyzed_duration_sec: float | None = None,
     pre_roll_sec: float = 0.0,
     tail_pad_sec: float = 0.0,
+    genre: str | None = None,
 ) -> list[ClipCandidate]:
     """Curate top 20s-75s semantic story-arc ``ClipCandidate`` items in source-clip time."""
     cfg = settings if settings is not None else load_settings()
@@ -982,6 +1074,7 @@ def curate_highlights(
         custom_prompt=custom_prompt,
         min_duration_sec=eff_min_dur,
         max_duration_sec=eff_max_dur,
+        genre=genre,
     )
     chunk_quotas = compute_chunk_clip_quotas(
         chunks,
@@ -996,6 +1089,7 @@ def curate_highlights(
             max_duration_sec=eff_max_dur,
             custom_prompt=custom_prompt,
             target_clips=quota,
+            genre=genre,
         )
         batch = active_provider.generate_structured(
             system_prompt=chunk_system_prompt,

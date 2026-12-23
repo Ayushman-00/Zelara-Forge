@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from src.api_router import ApiMode, normalize_api_mode, resolve_vision_backend
 from src.config import AppSettings, load_settings
 from src.contracts import (
     BRollCue,
@@ -1711,6 +1712,7 @@ def curate_visual_shorts(
     settings: AppSettings | None = None,
     multimodal_client: Any | None = None,
     vision_curation_mode: VisionCurationMode = "auto",
+    api_mode: ApiMode | None = None,
     vocal_peaks: Sequence[VocalPeak] = (),
     vocal_rms_buckets: Sequence[float] | None = None,
     heatmap_peaks: Sequence[HeatmapPeak] = (),
@@ -1720,10 +1722,12 @@ def curate_visual_shorts(
     """Curate Shorts from voiceless or vision-first media via 320px fusion + batched vision.
 
     Explicitly honors ``vision_curation_mode`` (``"auto" | "offline_motion" | "gemini_vision"``):
-    - ``"offline_motion"``: never calls Gemini even if ``GEMINI_API_KEY`` is configured.
+    - ``"offline_motion"``: never calls Gemini/Groq even if API keys are configured.
     - ``"gemini_vision"``: fails loudly on missing key, 401/403, 429 exhaustion, or schema error.
     - ``"auto"``: uses Gemini when key or client is provided (failing loudly on errors),
       otherwise runs offline fused signal curation.
+    When ``api_mode`` is supplied (and ``vision_curation_mode != "offline_motion"``), routes
+    via ``resolve_vision_backend`` (``"groq"`` -> ``qwen/qwen3.8-27b`` 1 sheet/request).
     """
     path = Path(media_path)
     if not path.is_file():
@@ -1735,11 +1739,37 @@ def curate_visual_shorts(
 
     cfg = settings if settings is not None else load_settings()
     api_key = cfg.gemini_api_key.strip()
-    resolved_mode = _resolve_vision_mode(
-        vision_curation_mode,
-        api_key=api_key,
-        multimodal_client=multimodal_client,
-    )
+    groq_api_key = cfg.groq_api_key.strip()
+
+    vision_backend: str
+    if api_mode is None:
+        resolved_mode = _resolve_vision_mode(
+            vision_curation_mode,
+            api_key=api_key,
+            multimodal_client=multimodal_client,
+        )
+        vision_backend = "gemini" if resolved_mode == "gemini_vision" else "offline_motion"
+    else:
+        normalized_mode = normalize_api_mode(api_mode)
+        if vision_curation_mode not in ("auto", "offline_motion", "gemini_vision"):
+            raise ValueError(
+                "vision_curation_mode must be 'auto', 'offline_motion', or 'gemini_vision', "
+                f"got {vision_curation_mode!r}"
+            )
+        if vision_curation_mode == "offline_motion":
+            vision_backend = "offline_motion"
+        else:
+            vision_backend = resolve_vision_backend(cfg, api_mode=normalized_mode)
+            if vision_backend == "groq_qwen" and not groq_api_key and multimodal_client is None:
+                raise MultimodalVisionError(
+                    "GROQ_API_KEY is required when api_mode='groq' for visual curation."
+                )
+            if vision_backend == "gemini" and not api_key and multimodal_client is None:
+                raise MultimodalVisionError(
+                    "GEMINI_API_KEY is required when api_mode='gemini' for visual curation."
+                )
+            if vision_backend == "offline_motion" and multimodal_client is not None:
+                vision_backend = "gemini"
 
     (
         eff_start,
@@ -1776,7 +1806,95 @@ def curate_visual_shorts(
         face_observations=face_observations,
     )
 
-    if resolved_mode == "gemini_vision":
+    if vision_backend == "groq_qwen":
+        from src.llm.base import LLMConfigError, LLMProviderError
+        from src.llm.groq_vision import DEFAULT_GROQ_VISION_MODEL, call_groq_vision_sheet
+
+        max_reqs = max(1, int(cfg.multimodal.max_requests_per_video))
+        peak_windows = select_top_fused_windows(
+            timeline,
+            eff_min_dur=eff_min_dur,
+            eff_max_dur=eff_max_dur,
+            max_windows=max_reqs,
+        )
+        contact_sheets = [
+            build_peak_contact_sheet(
+                path,
+                window_start=ws,
+                window_end=we,
+                peak_ts=pt,
+                time_offset=time_offset,
+                src_width=src_w,
+                src_height=src_h,
+                cell_width=int(cfg.multimodal.frame_width),
+            )
+            for ws, we, pt in peak_windows
+        ]
+
+        responses: list[MultimodalClipBatch] = []
+        http_client = multimodal_client if isinstance(multimodal_client, httpx.Client) else None
+        for sheet in contact_sheets:
+            system_prompt, user_prompt = _build_gemini_prompts(
+                eff_start=eff_start,
+                eff_end=eff_end,
+                eff_min_dur=eff_min_dur,
+                eff_max_dur=eff_max_dur,
+                target_clips=target_clips,
+                shot_cuts=shot_cuts,
+                motion_samples=motion_samples,
+                contact_sheets=[sheet],
+                custom_prompt=custom_prompt,
+                imported_transcript=imported_transcript,
+                timeline=timeline,
+            )
+            if multimodal_client is not None and http_client is None:
+                if callable(multimodal_client):
+                    raw_resp = _invoke_callable_client(
+                        multimodal_client,
+                        model=DEFAULT_GROQ_VISION_MODEL,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        keyframes=[sheet],
+                        contents=[{"text": user_prompt}],
+                        config={"model": DEFAULT_GROQ_VISION_MODEL},
+                        temperature=float(cfg.multimodal.temperature),
+                        max_output_tokens=int(cfg.multimodal.max_output_tokens),
+                    )
+                    batch = _parse_multimodal_batch_response(raw_resp, DEFAULT_GROQ_VISION_MODEL)
+                else:
+                    raise MultimodalVisionError(
+                        "multimodal_client for Groq vision must be an httpx.Client or callable."
+                    )
+            else:
+                try:
+                    batch = call_groq_vision_sheet(
+                        api_key=groq_api_key,
+                        image_bytes=sheet.jpeg_bytes,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        model=DEFAULT_GROQ_VISION_MODEL,
+                        response_model=MultimodalClipBatch,
+                        temperature=float(cfg.multimodal.temperature),
+                        max_completion_tokens=int(cfg.multimodal.max_output_tokens),
+                        client=http_client,
+                    )
+                except (LLMConfigError, LLMProviderError) as exc:
+                    raise MultimodalVisionError(str(exc)) from exc
+            responses.append(batch)
+
+        candidates = _batch_to_candidates(
+            responses,
+            eff_start=eff_start,
+            eff_end=eff_end,
+            eff_max_dur=eff_max_dur,
+            target_clips=target_clips,
+            shot_cuts=shot_cuts,
+            motion_samples=motion_samples,
+            timeline=timeline,
+        )
+        return candidates, "multimodal_vision"
+
+    if vision_backend == "gemini":
         max_reqs = max(1, int(cfg.multimodal.max_requests_per_video))
         peak_windows = select_top_fused_windows(
             timeline,
