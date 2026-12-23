@@ -7,7 +7,7 @@
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect width='32' height='32' rx='7' fill='%2309090b' stroke='%2327272a' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='10.5' stroke='%23fafafa' stroke-width='2.1'/%3E%3Cpath d='M20 16L14.04 26.32M18 19.46H6.09M14 19.46L8.04 9.14M12 16L17.96 5.68M14 12.54H25.91M18 12.54L23.96 22.86' stroke='%23fafafa' stroke-width='1.75'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 40' fill='none'%3E%3Crect x='1.5' y='1.5' width='61' height='37' rx='2.5' fill='%23111113' stroke='%23fafafa' stroke-width='2'/%3E%3Cpath d='M16 8H50L48 13.5L26 26.5H46L44 32H12L14 26.5L36 13.5H14L16 8Z' fill='%23fafafa'/%3E%3Crect x='20' y='20.2' width='32' height='1.6' fill='%23111113'/%3E%3Crect x='16' y='24.0' width='36' height='1.6' fill='%23111113'/%3E%3Crect x='11' y='28.4' width='41' height='1.6' fill='%23111113'/%3E%3Cline x1='38.5' y1='21.0' x2='50' y2='21.0' stroke='%23fafafa' stroke-width='1.4' stroke-linecap='square'/%3E%3Cline x1='32.5' y1='24.8' x2='50' y2='24.8' stroke='%23fafafa' stroke-width='1.4' stroke-linecap='square'/%3E%3Cline x1='47.2' y1='29.2' x2='50' y2='29.2' stroke='%23fafafa' stroke-width='1.4' stroke-linecap='square'/%3E%3C/svg%3E"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -19,154 +19,231 @@
 </head>
 <body>
   <div id="appRoot" class="studio-shell">
-    <!-- Slim 48px Top Utility Bar -->
+    <!-- 76px Compact 2-Row Obsidian Header -->
     <header id="topBar" class="top-bar">
-      <div class="top-bar-left">
-        <div class="brand-lockup">
-          <svg class="brand-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <circle cx="12" cy="12" r="9.25" stroke="currentColor" stroke-width="1.65" />
-            <path
-              d="M15.5 12L10.26 21.08M13.75 15.03H3.26M10.25 15.03L5.01 5.95M8.5 12L13.74 2.92M10.25 8.97H20.74M13.75 8.97L18.99 18.05"
-              stroke="currentColor"
-              stroke-width="1.4"
-            />
-          </svg>
+      <!-- Left: Brand Wordmark + Boxed-Z Logo -->
+      <div class="top-bar-brand">
+        <button id="brandHomeBtn" type="button" class="brand-lockup" title="Zelara Forge — Create">
           <span class="brand-wordmark">Zelara Forge</span>
-        </div>
-
-        <span class="top-divider" aria-hidden="true"></span>
-
-        <div class="project-select-wrap">
-          <label for="jobSelect" class="sr-only">Select Project</label>
-          <select id="jobSelect" class="studio-select top-select" aria-label="Select Analysis Job">
-            <option value="">No projects yet</option>
-          </select>
-        </div>
-
-        <button id="newVideoBtn" type="button" class="btn btn-secondary btn-sm">
-          + New Video
+          <svg class="brand-logo-svg" viewBox="0 0 64 40" width="52" height="32" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="61" height="37" rx="2.5" fill="#111113" stroke="#fafafa" stroke-width="2" />
+            <path d="M16 8H50L48 13.5L26 26.5H46L44 32H12L14 26.5L36 13.5H14L16 8Z" fill="#fafafa" />
+            <rect x="20" y="20.2" width="32" height="1.6" fill="#111113" />
+            <rect x="16" y="24.0" width="36" height="1.6" fill="#111113" />
+            <rect x="11" y="28.4" width="41" height="1.6" fill="#111113" />
+            <line x1="38.5" y1="21.0" x2="50" y2="21.0" stroke="#fafafa" stroke-width="1.4" stroke-linecap="square" />
+            <line x1="32.5" y1="24.8" x2="50" y2="24.8" stroke="#fafafa" stroke-width="1.4" stroke-linecap="square" />
+            <line x1="47.2" y1="29.2" x2="50" y2="29.2" stroke="#fafafa" stroke-width="1.4" stroke-linecap="square" />
+          </svg>
         </button>
       </div>
 
-      <div class="top-bar-right">
-        <span id="parallelRenderBadge" class="parallel-render-badge hidden" role="status" aria-live="polite">
-          <span class="status-dot dot-rendering"></span>
-          <span id="parallelRenderLabel">Rendering 2 clips simultaneously…</span>
-        </span>
-        <a
-          id="downloadAllZipBtn"
-          href="#"
-          download
-          aria-disabled="true"
-          class="btn btn-secondary btn-sm hidden"
-        >
-          Download All (.ZIP)
-        </a>
-        <div class="storage-popover-wrap">
-          <button
-            id="storagePopoverBtn"
-            type="button"
-            class="btn btn-ghost btn-sm storage-trigger-btn"
-            aria-haspopup="dialog"
-            aria-expanded="false"
-            aria-controls="storagePopover"
-            title="Storage &amp; Collections"
-          >
-            <span class="storage-trigger-label">Storage</span>
-            <span id="storageBadgeMb" class="mono storage-badge-mb">0 MB</span>
+      <!-- Unified 2-Row Navigation (Create first, no boxes) -->
+      <nav id="workspaceNav" class="workspace-nav" aria-label="Studio Navigation">
+        <div class="workspace-nav-row">
+          <button id="navCreateBtn" type="button" data-view="create" class="ws-nav-btn is-active">
+            Create
           </button>
-          <div
-            id="storagePopover"
-            class="storage-popover hidden"
-            role="dialog"
-            aria-label="Storage and Collections"
+          <button id="navPipelineBtn" type="button" data-view="pipeline" class="ws-nav-btn">
+            Pipeline
+          </button>
+          <button id="navTemplatesBtn" type="button" data-view="templates" class="ws-nav-btn">
+            Templates
+          </button>
+          <button id="navClipsBtn" type="button" data-view="clips" class="ws-nav-btn">
+            Clips
+          </button>
+        </div>
+        <div class="workspace-nav-row">
+          <button id="navTranscriptBtn" type="button" data-view="transcript" class="ws-nav-btn">
+            Transcript
+          </button>
+          <button id="navEditorBtn" type="button" data-view="editor" class="ws-nav-btn">
+            Editor / Live Preview
+          </button>
+          <button id="navExportBtn" type="button" data-view="export" class="ws-nav-btn">
+            Export / Render
+          </button>
+          <button id="navPublishBtn" type="button" data-view="publish" class="ws-nav-btn">
+            Publish &amp; SEO
+          </button>
+        </div>
+      </nav>
+
+      <!-- Right Utility & 3-Way API Selector Stack -->
+      <div class="top-bar-right">
+        <div class="top-bar-aux">
+          <span id="parallelRenderBadge" class="parallel-render-badge hidden" role="status" aria-live="polite">
+            <span class="status-dot dot-rendering"></span>
+            <span id="parallelRenderLabel">Rendering 2 clips simultaneously…</span>
+          </span>
+          <button
+            id="openShortcutsBtn"
+            type="button"
+            class="btn btn-ghost btn-xs btn-icon top-help-btn"
+            aria-label="Keyboard Shortcuts"
+            title="Keyboard Shortcuts (?)"
           >
-            <div class="storage-popover-head">
-              <span class="storage-popover-title">Storage &amp; Collections</span>
-              <span id="storageTotalMb" class="mono storage-total-mb">0.0 MB</span>
-            </div>
+            ?
+          </button>
+        </div>
 
-            <div class="storage-stats-grid">
-              <div class="storage-stat-row">
-                <span class="storage-stat-label">Raw cache</span>
-                <span id="storageRawMb" class="mono storage-stat-val">0.0 MB</span>
-              </div>
-              <div class="storage-stat-row">
-                <span class="storage-stat-label">Active RAM jobs</span>
-                <span id="storageRamCount" class="mono storage-stat-val">0</span>
-              </div>
-            </div>
+        <div class="api-stack-wrap">
+          <div id="apiModeGroup" class="api-mode-stack" role="radiogroup" aria-label="AI API Provider Mode">
+            <button
+              id="apiModeGroqBtn"
+              type="button"
+              data-api-mode="groq"
+              role="radio"
+              aria-checked="false"
+              class="api-mode-btn"
+              title="Run STT, LLM, Vision &amp; Hinglish strictly on Groq"
+            >
+              <span class="api-mode-label">Groq API</span>
+              <span id="groqApiStatusDot" class="status-dot api-dot dot-draft" title="Checking Groq key"></span>
+            </button>
+            <button
+              id="apiModeGeminiBtn"
+              type="button"
+              data-api-mode="gemini"
+              role="radio"
+              aria-checked="false"
+              class="api-mode-btn"
+              title="Run STT, LLM, Vision &amp; Hinglish strictly on Gemini"
+            >
+              <span class="api-mode-label">Gemini API</span>
+              <span id="geminiApiStatusDot" class="status-dot api-dot dot-draft" title="Checking Gemini key"></span>
+            </button>
+            <button
+              id="apiModeBothBtn"
+              type="button"
+              data-api-mode="both"
+              role="radio"
+              aria-checked="true"
+              class="api-mode-btn is-active"
+              title="Use Groq Whisper for timestamps + Gemini 3.5 Flash-Lite for scoring, coaching &amp; translation"
+            >
+              <span class="api-mode-label">Use Both</span>
+              <span id="bothApiStatusDot" class="status-dot api-dot dot-draft" title="Checking API keys"></span>
+            </button>
+          </div>
 
-            <div class="storage-section">
-              <div class="storage-section-head">
-                <span class="storage-section-label">Collection</span>
+          <div class="storage-popover-wrap">
+            <button
+              id="storagePopoverBtn"
+              type="button"
+              class="storage-utility-btn"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="storagePopover"
+              title="Clear cache, manage collections, or delete clips"
+            >
+              <span class="storage-trigger-label">Clear cache / Delete Clips</span>
+              <span id="storageBadgeMb" class="mono storage-badge-mb">0 MB</span>
+            </button>
+            <div
+              id="storagePopover"
+              class="storage-popover hidden"
+              role="dialog"
+              aria-label="Storage, Collections and Delete Clips"
+            >
+              <div class="storage-popover-head">
+                <span class="storage-popover-title">Storage &amp; Delete Clips</span>
+                <span id="storageTotalMb" class="mono storage-total-mb">0.0 MB</span>
               </div>
-              <div class="storage-collection-row">
-                <select id="storageCollectionSelect" class="studio-select storage-select" aria-label="Active collection">
-                  <option value="default">default</option>
-                </select>
-                <button
-                  id="storageDeleteCollectionBtn"
-                  type="button"
-                  class="btn btn-secondary btn-xs btn-danger-ghost"
-                  title="Delete selected collection"
-                >
-                  Del
+
+              <div class="storage-stats-grid">
+                <div class="storage-stat-row">
+                  <span class="storage-stat-label">Raw cache</span>
+                  <span id="storageRawMb" class="mono storage-stat-val">0.0 MB</span>
+                </div>
+                <div class="storage-stat-row">
+                  <span class="storage-stat-label">Source uploads</span>
+                  <span id="storageDownloadsJobsMb" class="mono storage-stat-val">0.0 MB</span>
+                </div>
+                <div class="storage-stat-row">
+                  <span class="storage-stat-label">B-roll cache</span>
+                  <span id="storageDownloadsBrollMb" class="mono storage-stat-val">0.0 MB</span>
+                </div>
+                <div class="storage-stat-row">
+                  <span class="storage-stat-label">Active RAM jobs</span>
+                  <span id="storageRamCount" class="mono storage-stat-val">0</span>
+                </div>
+              </div>
+
+              <div class="storage-section">
+                <div class="storage-section-head">
+                  <span class="storage-section-label">Collection</span>
+                </div>
+                <div class="storage-collection-row">
+                  <select id="storageCollectionSelect" class="studio-select storage-select" aria-label="Active collection">
+                    <option value="default">default</option>
+                  </select>
+                  <button
+                    id="storageDeleteCollectionBtn"
+                    type="button"
+                    class="btn btn-secondary btn-xs btn-danger-ghost"
+                    title="Delete selected collection"
+                  >
+                    Del
+                  </button>
+                </div>
+                <form id="storageCreateCollectionForm" class="storage-create-row" autocomplete="off">
+                  <input
+                    id="storageNewCollectionInput"
+                    type="text"
+                    placeholder="new-collection"
+                    class="studio-input storage-input"
+                    aria-label="New collection name"
+                  />
+                  <button id="storageCreateCollectionBtn" type="submit" class="btn btn-secondary btn-xs">
+                    Add
+                  </button>
+                </form>
+                <div id="storageCollectionsList" class="storage-collections-list studio-scroll"></div>
+              </div>
+
+              <div id="storageDeleteClipsSection" class="storage-section">
+                <div class="storage-section-head storage-section-head-row">
+                  <span class="storage-section-label">Delete Clips</span>
+                  <button
+                    id="storageDeleteSelectedClipsBtn"
+                    type="button"
+                    class="btn btn-secondary btn-xs btn-danger-ghost"
+                    disabled
+                  >
+                    Delete Selected
+                  </button>
+                </div>
+                <div id="storageClipsDeleteList" class="storage-clips-list studio-scroll">
+                  <p class="storage-clips-empty">No clips in active project.</p>
+                </div>
+              </div>
+
+              <div class="storage-actions">
+                <button id="storageClearRawBtn" type="button" class="btn btn-secondary btn-xs">
+                  Clear Raw &amp; Cache
+                </button>
+                <button id="storagePurgeAllBtn" type="button" class="btn btn-secondary btn-xs btn-danger-ghost">
+                  Purge All
                 </button>
               </div>
-              <form id="storageCreateCollectionForm" class="storage-create-row" autocomplete="off">
-                <input
-                  id="storageNewCollectionInput"
-                  type="text"
-                  placeholder="new-collection"
-                  class="studio-input storage-input"
-                  aria-label="New collection name"
-                />
-                <button id="storageCreateCollectionBtn" type="submit" class="btn btn-secondary btn-xs">
-                  Add
-                </button>
-              </form>
-              <div id="storageCollectionsList" class="storage-collections-list studio-scroll"></div>
-            </div>
-
-            <div class="storage-actions">
-              <button id="storageClearRawBtn" type="button" class="btn btn-secondary btn-xs">
-                Clear Raw &amp; Cache
-              </button>
-              <button id="storagePurgeAllBtn" type="button" class="btn btn-secondary btn-xs btn-danger-ghost">
-                Purge All
-              </button>
-            </div>
-            <div id="storageConfirmBox" class="storage-confirm-box hidden">
-              <p id="storageConfirmText" class="storage-confirm-text">
-                Delete all jobs, clips, and raw cache? Presets, music, and keys stay intact.
-              </p>
-              <div class="storage-confirm-actions">
-                <button id="storageConfirmCancelBtn" type="button" class="btn btn-secondary btn-xs">Cancel</button>
-                <button id="storageConfirmProceedBtn" type="button" class="btn btn-danger btn-xs">Confirm Purge</button>
+              <div id="storageConfirmBox" class="storage-confirm-box hidden">
+                <p id="storageConfirmText" class="storage-confirm-text">
+                  Delete all jobs, clips, source uploads, and raw cache? B-roll cache, presets, music, and keys stay intact.
+                </p>
+                <div class="storage-confirm-actions">
+                  <button id="storageConfirmCancelBtn" type="button" class="btn btn-secondary btn-xs">Cancel</button>
+                  <button id="storageConfirmProceedBtn" type="button" class="btn btn-danger btn-xs">Confirm Purge</button>
+                </div>
               </div>
             </div>
           </div>
         </div>
-        <button id="openBrandKitBtn" type="button" class="btn btn-ghost btn-sm">
-          Brand Kits
-        </button>
-        <button
-          id="openShortcutsBtn"
-          type="button"
-          class="btn btn-ghost btn-sm btn-icon"
-          aria-label="Keyboard Shortcuts"
-          title="Keyboard Shortcuts (?)"
-        >
-          ?
-        </button>
-        <button id="renderSelectedBtn" type="button" class="btn btn-primary btn-sm hidden" disabled>
-          <span>Render Selected (<span id="selectedCountBadge" class="mono">0</span>)</span>
-        </button>
       </div>
     </header>
 
-    <!-- Slim 36px Collapsible SSE Progress Strip (visible only during queued/running/failed) -->
+    <!-- Slim 34px Collapsible SSE Progress Strip (visible only during queued/running/failed) -->
     <div id="pipelineBanner" class="pipeline-strip hidden" role="status" aria-live="polite">
       <div class="pipeline-strip-inner">
         <div id="stageStepper" class="pipeline-steps" aria-label="Analysis Pipeline Progress">
@@ -177,7 +254,7 @@
           <span class="step-arrow" aria-hidden="true">&rarr;</span>
           <div data-step="groq_whisper" class="stage-step">
             <span class="step-dot"></span>
-            <span>Groq Whisper</span>
+            <span>Transcribe</span>
           </div>
           <span class="step-arrow" aria-hidden="true">&rarr;</span>
           <div data-step="virality_ai" class="stage-step">
@@ -206,241 +283,591 @@
 
     <!-- Main Viewport Content -->
     <main class="studio-main">
-      <!-- Centered Empty Hero State (when no project clips are loaded) -->
-      <section id="emptyStatePanel" class="empty-hero">
-        <div class="empty-hero-inner">
-          <div class="empty-hero-head">
-            <h1 class="empty-hero-title">Zelara Forge</h1>
-            <p class="empty-hero-sub">
-              Audio-first Groq Whisper transcription, story-arc virality ranking, and single-pass 9:16 FFmpeg rendering.
-            </p>
-          </div>
-          <div id="emptyHeroCardSlot">
-            <!-- Shared #analyzeCard lives here when workspace is empty -->
-            <div id="analyzeCard" class="intake-card">
-              <form id="analyzeForm" class="intake-form" novalidate>
-                <div
-                  id="intakeModeTabs"
-                  class="intake-mode-tabs"
-                  role="tablist"
-                  aria-label="Video Ingestion Mode"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    data-intake-mode="speech"
-                    aria-selected="true"
-                    class="intake-mode-tab is-active"
-                  >
-                    Speech Video
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    data-intake-mode="custom_audio"
-                    aria-selected="false"
-                    class="intake-mode-tab"
-                  >
-                    Voiceless / Custom Audio
-                  </button>
-                </div>
-
-                <div class="field-group">
-                  <label for="sourceUrlInput" class="field-label">YouTube URL</label>
-                  <input
-                    id="sourceUrlInput"
-                    name="source_url"
-                    type="url"
-                    autocomplete="off"
-                    placeholder="https://youtube.com/watch?v=..."
-                    class="studio-input"
-                  />
-                </div>
-
-                <div class="field-group">
-                  <span class="field-label">Or Local Video / Audio File</span>
-                  <div
-                    id="dropZone"
-                    role="button"
-                    tabindex="0"
-                    aria-label="Drop local video file or click to browse"
-                    class="dropzone"
-                  >
-                    <span id="dropZoneLabel" class="dropzone-label">
-                      Drop local video or click to browse
-                    </span>
-                    <button
-                      id="clearFileBtn"
-                      type="button"
-                      aria-label="Clear selected file"
-                      class="btn btn-secondary btn-xs hidden"
+      <!-- VIEW 1: CREATE -->
+      <section id="emptyStatePanel" class="view-page view-create studio-scroll" aria-label="Create Clips">
+        <div class="create-shell">
+          <div class="create-grid">
+            <!-- Left Column: Preserved Intake Window (Analyze button moved out to bottom pill) -->
+            <div class="create-left-col">
+              <div class="create-brand-heading">
+                <h1 class="create-title">Zelara Forge</h1>
+                <p class="create-sub">
+                  Pick a source, tune format and length, then forge ranked clips using Groq, Gemini, or both.
+                </p>
+              </div>
+              <div id="emptyHeroCardSlot">
+                <div id="analyzeCard" class="intake-card">
+                  <form id="analyzeForm" class="intake-form" novalidate>
+                    <div
+                      id="intakeModeTabs"
+                      class="intake-mode-tabs"
+                      role="tablist"
+                      aria-label="Video Ingestion Mode"
                     >
-                      Clear
-                    </button>
-                    <input
-                      id="fileInput"
-                      name="file"
-                      type="file"
-                      accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a"
-                      class="hidden"
-                    />
-                  </div>
-                </div>
-
-                <div id="intakeCustomAudioGroup" class="field-group hidden">
-                  <label for="analyzeAudioInput" class="field-label">
-                    Custom Audio Track <span class="field-label-muted">(voiceover / music &middot; optional for voiceless motion)</span>
-                  </label>
-                  <div class="intake-audio-row">
-                    <input
-                      id="analyzeAudioInput"
-                      name="audio_file"
-                      type="file"
-                      accept=".mp3,.wav,.m4a,.aac,.ogg,.flac"
-                      class="hidden"
-                    />
-                    <button id="analyzeAudioPickBtn" type="button" class="btn btn-secondary btn-xs">
-                      + Choose Audio
-                    </button>
-                    <span id="analyzeAudioLabel" class="intake-audio-label truncate">
-                      No custom audio selected
-                    </span>
-                    <button
-                      id="clearAnalyzeAudioBtn"
-                      type="button"
-                      class="btn btn-ghost btn-xs hidden"
-                      title="Clear selected audio track"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                </div>
-
-                <div class="field-group">
-                  <label for="customPromptInput" class="field-label">Custom Prompt (optional)</label>
-                  <input
-                    id="customPromptInput"
-                    name="custom_prompt"
-                    type="text"
-                    autocomplete="off"
-                    placeholder="e.g., find sharp debates about AI agents"
-                    class="studio-input"
-                  />
-                </div>
-
-                <details id="intakeAdvancedDetails" class="intake-details">
-                  <summary class="intake-details-summary">
-                    <span>Advanced</span>
-                    <span class="intake-details-hint">Clip count, timeframe, cookies, vocabulary &amp; vision</span>
-                  </summary>
-                  <div class="intake-details-body">
-                    <div class="field-group">
-                      <span class="field-label">Vision Mode</span>
-                      <div
-                        id="visionModeGroup"
-                        class="segmented-control segmented-xs"
-                        data-control-key="vision_curation_mode"
-                        role="radiogroup"
-                        aria-label="Vision Curation Mode"
+                      <button
+                        type="button"
+                        role="tab"
+                        data-intake-mode="speech"
+                        aria-selected="true"
+                        class="intake-mode-tab is-active"
                       >
-                        <button type="button" data-vision-mode="auto" data-choice="auto" class="seg-btn is-active" role="radio" aria-checked="true">Auto</button>
-                        <button type="button" data-vision-mode="offline_motion" data-choice="offline_motion" class="seg-btn" role="radio" aria-checked="false">Offline Motion</button>
-                        <button type="button" data-vision-mode="gemini_vision" data-choice="gemini_vision" class="seg-btn" role="radio" aria-checked="false">Gemini Vision</button>
-                      </div>
-                      <span class="conflict-pill hidden" data-conflict-for="vision_curation_mode"></span>
-                      <span id="visionModeHint" class="field-hint">
-                        Auto uses speech first, then offline motion unless Gemini Vision is selected. Free-tier API may log prompts.
-                      </span>
-                    </div>
-
-                    <div class="field-group">
-                      <span class="field-label">Clip Count</span>
-                      <div
-                        id="maxClipsGroup"
-                        class="segmented-control segmented-xs"
-                        role="radiogroup"
-                        aria-label="Target Clip Count"
+                        Speech Video
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        data-intake-mode="custom_audio"
+                        aria-selected="false"
+                        class="intake-mode-tab"
                       >
-                        <button type="button" data-max-clips="" class="seg-btn is-active" role="radio" aria-checked="true">Auto</button>
-                        <button type="button" data-max-clips="2" class="seg-btn" role="radio" aria-checked="false">2</button>
-                        <button type="button" data-max-clips="5" class="seg-btn" role="radio" aria-checked="false">5</button>
-                        <button type="button" data-max-clips="10" class="seg-btn" role="radio" aria-checked="false">10</button>
-                        <button type="button" data-max-clips="20" class="seg-btn" role="radio" aria-checked="false">20</button>
-                      </div>
-                    </div>
-
-                    <div class="form-two-col">
-                      <div class="field-group">
-                        <label for="analyzeStartInput" class="field-label">Start Time (optional)</label>
-                        <input
-                          id="analyzeStartInput"
-                          name="analyze_start_sec"
-                          type="text"
-                          autocomplete="off"
-                          placeholder="0:00 or sec"
-                          class="studio-input mono"
-                        />
-                      </div>
-                      <div class="field-group">
-                        <label for="analyzeEndInput" class="field-label">End Time (optional)</label>
-                        <input
-                          id="analyzeEndInput"
-                          name="analyze_end_sec"
-                          type="text"
-                          autocomplete="off"
-                          placeholder="e.g. 15:00 or sec"
-                          class="studio-input mono"
-                        />
-                      </div>
+                        Voiceless / Custom Audio
+                      </button>
                     </div>
 
                     <div class="field-group">
-                      <label for="customVocabularyInput" class="field-label">Custom Vocabulary (optional)</label>
+                      <label for="sourceUrlInput" class="field-label">YouTube URL</label>
                       <input
-                        id="customVocabularyInput"
-                        name="custom_vocabulary"
-                        type="text"
+                        id="sourceUrlInput"
+                        name="source_url"
+                        type="url"
                         autocomplete="off"
-                        placeholder="e.g., Zelara Forge, Groq, Whisper, FFmpeg"
+                        placeholder="https://youtube.com/watch?v=..."
                         class="studio-input"
                       />
                     </div>
 
                     <div class="field-group">
-                      <label for="cookiesFromBrowserSelect" class="field-label">YouTube Cookies From Browser</label>
-                      <select
-                        id="cookiesFromBrowserSelect"
-                        name="cookies_from_browser"
-                        class="studio-select"
+                      <span class="field-label">Or Local Video / Audio File</span>
+                      <div
+                        id="dropZone"
+                        role="button"
+                        tabindex="0"
+                        aria-label="Drop local video file or click to browse"
+                        class="dropzone"
                       >
-                        <option value="">None</option>
-                        <option value="chrome">Chrome</option>
-                        <option value="edge">Edge</option>
-                        <option value="firefox">Firefox</option>
-                        <option value="brave">Brave</option>
-                      </select>
+                        <span id="dropZoneLabel" class="dropzone-label">
+                          Drop local video or click to browse
+                        </span>
+                        <button
+                          id="clearFileBtn"
+                          type="button"
+                          aria-label="Clear selected file"
+                          class="btn btn-secondary btn-xs hidden"
+                        >
+                          Clear
+                        </button>
+                        <input
+                          id="fileInput"
+                          name="file"
+                          type="file"
+                          accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a"
+                          class="hidden"
+                        />
+                      </div>
                     </div>
-                  </div>
-                </details>
 
-                <div class="intake-actions">
-                  <button id="cancelIntakeBtn" type="button" class="btn btn-secondary btn-sm hidden">
-                    Cancel
-                  </button>
-                  <button id="analyzeBtn" type="submit" class="btn btn-primary btn-md">
-                    <span id="analyzeSpinner" class="btn-spinner hidden" aria-hidden="true"></span>
-                    <span id="analyzeBtnLabel">Analyze</span>
-                  </button>
+                    <div id="intakeCustomAudioGroup" class="field-group hidden">
+                      <label for="analyzeAudioInput" class="field-label">
+                        Custom Audio Track <span class="field-label-muted">(voiceover / music &middot; optional)</span>
+                      </label>
+                      <div class="intake-audio-row">
+                        <input
+                          id="analyzeAudioInput"
+                          name="audio_file"
+                          type="file"
+                          accept=".mp3,.wav,.m4a,.aac,.ogg,.flac"
+                          class="hidden"
+                        />
+                        <button id="analyzeAudioPickBtn" type="button" class="btn btn-secondary btn-xs">
+                          + Choose Audio
+                        </button>
+                        <span id="analyzeAudioLabel" class="intake-audio-label truncate">
+                          No custom audio selected
+                        </span>
+                        <button
+                          id="clearAnalyzeAudioBtn"
+                          type="button"
+                          class="btn btn-ghost btn-xs hidden"
+                          title="Clear selected audio track"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+
+                    <details id="intakeAdvancedDetails" class="intake-details">
+                      <summary class="intake-details-summary">
+                        <span>Advanced</span>
+                        <span class="intake-details-hint">Timeframe, cookies, vocabulary &amp; vision</span>
+                      </summary>
+                      <div class="intake-details-body">
+                        <div class="field-group">
+                          <span class="field-label">Vision Mode</span>
+                          <div
+                            id="visionModeGroup"
+                            class="segmented-control segmented-xs"
+                            data-control-key="vision_curation_mode"
+                            role="radiogroup"
+                            aria-label="Vision Curation Mode"
+                          >
+                            <button type="button" data-vision-mode="auto" data-choice="auto" class="seg-btn is-active" role="radio" aria-checked="true">Auto</button>
+                            <button type="button" data-vision-mode="offline_motion" data-choice="offline_motion" class="seg-btn" role="radio" aria-checked="false">Offline Motion</button>
+                            <button type="button" data-vision-mode="gemini_vision" data-choice="gemini_vision" class="seg-btn" role="radio" aria-checked="false">Gemini Vision</button>
+                          </div>
+                          <span class="conflict-pill hidden" data-conflict-for="vision_curation_mode"></span>
+                          <span id="visionModeHint" class="field-hint">
+                            Auto uses speech first, then offline motion unless Gemini Vision is selected. Free-tier API may log prompts.
+                          </span>
+                        </div>
+
+                        <div class="form-two-col">
+                          <div class="field-group">
+                            <label for="analyzeStartInput" class="field-label">Start Time (optional)</label>
+                            <input
+                              id="analyzeStartInput"
+                              name="analyze_start_sec"
+                              type="text"
+                              autocomplete="off"
+                              placeholder="0:00 or sec"
+                              class="studio-input mono"
+                            />
+                          </div>
+                          <div class="field-group">
+                            <label for="analyzeEndInput" class="field-label">End Time (optional)</label>
+                            <input
+                              id="analyzeEndInput"
+                              name="analyze_end_sec"
+                              type="text"
+                              autocomplete="off"
+                              placeholder="e.g. 15:00 or sec"
+                              class="studio-input mono"
+                            />
+                          </div>
+                        </div>
+
+                        <div class="field-group">
+                          <label for="customVocabularyInput" class="field-label">Custom Vocabulary (optional)</label>
+                          <input
+                            id="customVocabularyInput"
+                            name="custom_vocabulary"
+                            type="text"
+                            autocomplete="off"
+                            placeholder="e.g., Zelara Forge, Groq, Whisper, FFmpeg"
+                            class="studio-input"
+                          />
+                        </div>
+
+                        <div class="field-group">
+                          <label for="cookiesFromBrowserSelect" class="field-label">YouTube Cookies From Browser</label>
+                          <select
+                            id="cookiesFromBrowserSelect"
+                            name="cookies_from_browser"
+                            class="studio-select"
+                          >
+                            <option value="">None</option>
+                            <option value="chrome">Chrome</option>
+                            <option value="edge">Edge</option>
+                            <option value="firefox">Firefox</option>
+                            <option value="brave">Brave</option>
+                          </select>
+                        </div>
+                      </div>
+                    </details>
+                  </form>
                 </div>
-              </form>
+              </div>
+              <div id="createActiveJobBar" class="create-active-job-bar hidden">
+                <span class="create-active-job-text">
+                  Loaded: <strong id="createActiveJobTitle">Active Project</strong>
+                </span>
+                <button id="createReturnToJobBtn" type="button" class="btn btn-secondary btn-xs">
+                  Back to Clips
+                </button>
+              </div>
+            </div>
+
+            <!-- Right Column: Pure "Yeah baby" Preview Image + 2x3 Options Grid + Customized Prompt -->
+            <div id="createConfigCard" class="create-config-card">
+              <div class="create-preview-box">
+                <img
+                  src="/static/yeah-baby-preview.png"
+                  alt="Yeah baby"
+                  class="create-preview-img"
+                />
+              </div>
+
+              <div class="create-options-grid">
+                <div class="field-group">
+                  <label for="clipLengthSelect" class="field-label">Clip length</label>
+                  <select id="clipLengthSelect" name="clip_length_preset" form="analyzeForm" class="studio-select">
+                    <option value="all">All Options</option>
+                    <option value="short">&lt; 30s</option>
+                    <option value="30-60">30&ndash;60s</option>
+                    <option value="60-90">60&ndash;90s</option>
+                    <option value="90-180">90&ndash;180s</option>
+                  </select>
+                </div>
+
+                <div class="field-group">
+                  <span class="field-label">Clips</span>
+                  <div
+                    id="maxClipsGroup"
+                    class="segmented-control segmented-xs create-clips-group"
+                    role="radiogroup"
+                    aria-label="Target Clip Count"
+                  >
+                    <button type="button" data-max-clips="" class="seg-btn is-active" role="radio" aria-checked="true">Auto</button>
+                    <button type="button" data-max-clips="3" class="seg-btn" role="radio" aria-checked="false">3</button>
+                    <button type="button" data-max-clips="5" class="seg-btn" role="radio" aria-checked="false">5</button>
+                    <button type="button" data-max-clips="8" class="seg-btn" role="radio" aria-checked="false">8</button>
+                    <button type="button" data-max-clips="10" class="seg-btn" role="radio" aria-checked="false">10</button>
+                    <button type="button" data-max-clips="12" class="seg-btn" role="radio" aria-checked="false">12</button>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <span class="field-label">Format</span>
+                  <div
+                    id="createFormatGroup"
+                    class="segmented-control segmented-xs create-format-group"
+                    role="radiogroup"
+                    aria-label="Default Output Format"
+                  >
+                    <button type="button" data-create-format="16:9" class="seg-btn" role="radio" aria-checked="false">16:9</button>
+                    <button type="button" data-create-format="9:16" class="seg-btn is-active" role="radio" aria-checked="true">9:16</button>
+                    <button type="button" data-create-format="1:1" class="seg-btn" role="radio" aria-checked="false">1:1</button>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="createCaptionStyleSelect" class="field-label">Caption Style</label>
+                  <select id="createCaptionStyleSelect" name="default_preset" form="analyzeForm" class="studio-select">
+                    <option value="spotlight">Spotlight</option>
+                    <option value="pillbox">Pillbox</option>
+                    <option value="minimal">Minimal</option>
+                    <option value="neon">Neon</option>
+                    <option value="none">None (No caption to be added)</option>
+                  </select>
+                </div>
+
+                <div class="field-group">
+                  <label for="createLanguageSelect" class="field-label">Language</label>
+                  <select id="createLanguageSelect" name="language" form="analyzeForm" class="studio-select">
+                    <option value="">Auto</option>
+                    <option value="English">English</option>
+                    <option value="Hinglish">Hinglish</option>
+                    <option value="Hindi">Hindi</option>
+                    <option value="Spanish">Spanish</option>
+                    <option value="French">French</option>
+                    <option value="German">German</option>
+                    <option value="Portuguese">Portuguese</option>
+                    <option value="Japanese">Japanese</option>
+                    <option value="Korean">Korean</option>
+                    <option value="Arabic">Arabic</option>
+                  </select>
+                </div>
+
+                <div class="field-group">
+                  <label for="createGenreSelect" class="field-label">Genre</label>
+                  <select id="createGenreSelect" name="genre" form="analyzeForm" class="studio-select">
+                    <option value="">Auto</option>
+                    <option value="Podcast">Podcast</option>
+                    <option value="Comedy">Comedy</option>
+                    <option value="Education">Education</option>
+                    <option value="Gaming">Gaming</option>
+                    <option value="Tech">Tech</option>
+                    <option value="Fitness">Fitness</option>
+                    <option value="Finance">Finance</option>
+                    <option value="Storytelling">Storytelling</option>
+                    <option value="News">News</option>
+                    <option value="Music / Dance">Music / Dance</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group create-prompt-group">
+                <label for="customPromptInput" class="field-label">Customized Prompt</label>
+                <textarea
+                  id="customPromptInput"
+                  name="custom_prompt"
+                  form="analyzeForm"
+                  rows="2"
+                  placeholder="ex: everytime he moves"
+                  class="studio-input studio-textarea create-prompt-textarea"
+                ></textarea>
+              </div>
+            </div>
+          </div>
+
+          <!-- Full-Width Bottom Pill CTA -->
+          <div class="create-cta-row">
+            <button id="cancelIntakeBtn" type="button" class="btn btn-secondary btn-sm hidden">
+              Cancel
+            </button>
+            <button id="analyzeBtn" type="submit" form="analyzeForm" class="btn btn-primary create-cta-pill">
+              <span id="analyzeSpinner" class="btn-spinner hidden" aria-hidden="true"></span>
+              <span id="analyzeBtnLabel">Get Clips</span>
+              <span class="create-cta-dot" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: PIPELINE -->
+      <section id="viewPipeline" class="view-page view-pipeline studio-scroll hidden" aria-label="Pipeline and Jobs">
+        <div class="page-inner">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Pipeline</h1>
+              <p class="page-sub">Switch projects, inspect 4-step SSE progress, and monitor render workers.</p>
+            </div>
+            <div class="page-head-actions">
+              <div class="project-select-wrap">
+                <label for="jobSelect" class="sr-only">Select Project</label>
+                <select id="jobSelect" class="studio-select top-select" aria-label="Select Analysis Job">
+                  <option value="">No projects yet</option>
+                </select>
+              </div>
+              <button id="newVideoBtn" type="button" class="btn btn-primary btn-sm">
+                + New Video
+              </button>
+            </div>
+          </div>
+
+          <div id="pipelineDetailCard" class="pipeline-detail-card">
+            <div class="pipeline-detail-head">
+              <div>
+                <h2 id="pipelineJobTitle" class="section-title">No active job</h2>
+                <p id="pipelineJobMeta" class="section-sub mono">Select a project or start a new analysis in Create.</p>
+              </div>
+              <span id="pipelineJobApiBadge" class="count-pill mono">BOTH</span>
+            </div>
+
+            <div id="pipelineDetailSteps" class="pipeline-detail-steps">
+              <div data-detail-step="ingest" class="detail-step">
+                <span class="detail-step-num mono">01</span>
+                <span class="detail-step-label">Ingest</span>
+              </div>
+              <div data-detail-step="groq_whisper" class="detail-step">
+                <span class="detail-step-num mono">02</span>
+                <span class="detail-step-label">Transcribe</span>
+              </div>
+              <div data-detail-step="virality_ai" class="detail-step">
+                <span class="detail-step-num mono">03</span>
+                <span class="detail-step-label">Virality AI</span>
+              </div>
+              <div data-detail-step="ready" class="detail-step">
+                <span class="detail-step-num mono">04</span>
+                <span class="detail-step-label">Ready</span>
+              </div>
+            </div>
+
+            <div class="pipeline-detail-bar-wrap">
+              <div class="pipeline-detail-status-row">
+                <span id="pipelineDetailMessage" class="pipeline-detail-msg">Idle</span>
+                <span id="pipelineDetailPct" class="mono pipeline-detail-pct">0%</span>
+              </div>
+              <div class="pipeline-detail-track">
+                <div id="pipelineDetailFill" class="pipeline-detail-fill" style="width: 0%"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="editor-section pipeline-history-section">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Recent Projects</h2>
+                <p class="section-sub">Click any job to load it into Clips, Transcript, Editor, Export, and Publish.</p>
+              </div>
+              <span id="pipelineJobsCount" class="count-pill mono">0</span>
+            </div>
+            <div id="pipelineJobsList" class="pipeline-jobs-list">
+              <p class="empty-inline-msg">No projects yet. Head to Create to analyze your first video.</p>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Edge-to-Edge 3-Pane NLE Workspace -->
-      <div id="studioWorkspace" class="workspace-3pane hidden">
-        <!-- Pane 1: Left Rail (Ranked Clips List) -->
+      <!-- VIEW 3: TEMPLATES -->
+      <section id="viewTemplates" class="view-page view-templates studio-scroll hidden" aria-label="Templates and Brand Kits">
+        <div class="page-inner">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Templates &amp; Brand Kits</h1>
+              <p class="page-sub">Manage ASS caption presets, reframe layouts, aspect ratio, jump-cuts, and one-click recipes.</p>
+            </div>
+            <div class="page-head-actions">
+              <button id="openBrandKitBtn" type="button" class="btn btn-secondary btn-sm">
+                Brand Kit Studio
+              </button>
+              <button id="customizePresetLinkBtn" type="button" class="btn btn-primary btn-sm">
+                + New Kit
+              </button>
+            </div>
+          </div>
+
+          <div id="recipeBarSection" class="editor-section recipe-bar-section">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Quick Recipes</h2>
+                <p class="section-sub">One-click style presets hydrated from Studio schema</p>
+              </div>
+            </div>
+            <div id="recipeBar" class="recipe-bar" role="group" aria-label="Style Recipes">
+              <!-- Populated from GET /api/ui-schema -->
+            </div>
+          </div>
+
+          <div class="editor-section" id="captionStyleSection">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Caption Style &amp; Brand Kit</h2>
+                <p class="section-sub">Click a kit to apply it to the active clip (or choose defaults in Create)</p>
+              </div>
+              <div class="section-head-actions">
+                <span id="captionSwatchesConflictPill" class="conflict-pill hidden"></span>
+              </div>
+            </div>
+            <div id="brandKitGrid" class="brand-kit-grid templates-kit-grid" role="radiogroup" aria-label="Brand Kit Selection">
+              <!-- Brand Kit visual swatches injected dynamically -->
+            </div>
+          </div>
+
+          <!-- Reframe Layout & Aspect (9:16 | 1:1 | 4:5 | 16:9) -->
+          <div class="editor-section" id="reframeLayoutSection">
+            <div class="section-head section-head-wrap">
+              <div>
+                <h3 class="section-title">Reframe Layout</h3>
+                <p class="section-sub">Aspect ratio, active speaker crop, or split composition</p>
+              </div>
+              <div class="aspect-ratio-control">
+                <span class="aspect-label">Aspect Ratio</span>
+                <div
+                  id="aspectRatioGroup"
+                  class="segmented-control segmented-xs"
+                  role="radiogroup"
+                  aria-label="Output Aspect Ratio"
+                >
+                  <button type="button" data-aspect-ratio="9:16" class="seg-btn is-active" role="radio" aria-checked="true">9:16</button>
+                  <button type="button" data-aspect-ratio="1:1" class="seg-btn" role="radio" aria-checked="false">1:1</button>
+                  <button type="button" data-aspect-ratio="4:5" class="seg-btn" role="radio" aria-checked="false">4:5</button>
+                  <button type="button" data-aspect-ratio="16:9" class="seg-btn" role="radio" aria-checked="false">16:9</button>
+                </div>
+              </div>
+            </div>
+            <div id="layoutModeGroup" class="layout-grid" role="radiogroup" aria-label="Reframe Layout Mode">
+              <button type="button" data-layout="auto" class="layout-card" role="radio" aria-checked="true">
+                <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
+                  <rect x="7" y="14" width="22" height="28" rx="2" stroke="currentColor" stroke-width="1.2" stroke-dasharray="3 2" />
+                  <circle cx="18" cy="24" r="4.5" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <span class="layout-label">Auto</span>
+              </button>
+
+              <button type="button" data-layout="fit_blur_bg" class="layout-card" role="radio" aria-checked="false">
+                <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.45" />
+                  <rect x="5" y="19" width="26" height="22" rx="2" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M9 10h18M9 50h18" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 2" stroke-opacity="0.45" />
+                </svg>
+                <span class="layout-label">Fit &middot; Blur BG</span>
+              </button>
+
+              <button type="button" data-layout="single" class="layout-card" role="radio" aria-checked="false">
+                <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
+                  <circle cx="18" cy="22" r="5" stroke="currentColor" stroke-width="1.3" />
+                  <path d="M10 42c1.5-5.5 14.5-5.5 16 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
+                <span class="layout-label">Single</span>
+              </button>
+
+              <button type="button" data-layout="split" class="layout-card" role="radio" aria-checked="false">
+                <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
+                  <line x1="2" y1="30" x2="34" y2="30" stroke="currentColor" stroke-width="1.3" />
+                  <circle cx="18" cy="15" r="4" stroke="currentColor" stroke-width="1.2" />
+                  <circle cx="18" cy="45" r="4" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <span class="layout-label">2-Up Split</span>
+              </button>
+
+              <button type="button" data-layout="screenshare" class="layout-card" role="radio" aria-checked="false">
+                <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
+                  <rect x="6" y="10" width="24" height="20" rx="1.5" stroke="currentColor" stroke-width="1.2" />
+                  <rect x="19" y="34" width="11" height="14" rx="1.5" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <span class="layout-label">Screen + Cam</span>
+              </button>
+
+              <button type="button" data-layout="retention_split" class="layout-card" role="radio" aria-checked="false">
+                <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
+                  <line x1="2" y1="30" x2="34" y2="30" stroke="currentColor" stroke-width="1.3" />
+                  <circle cx="18" cy="14" r="4" stroke="currentColor" stroke-width="1.2" />
+                  <path d="M11 25c1.3-3.5 12.7-3.5 14 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                  <path d="M7 44c3-5 6-5 9 0s6 5 9 0 3-3 4-1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                  <path d="M9 50h18" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 2" stroke-linecap="round" />
+                </svg>
+                <span class="layout-label">Retention Split</span>
+              </button>
+            </div>
+
+            <div id="retentionBgPanel" class="retention-bg-panel hidden">
+              <div class="retention-bg-row">
+                <label for="retentionBgSelect" class="music-row-label">Background Clip</label>
+                <div class="retention-bg-controls">
+                  <select
+                    id="retentionBgSelect"
+                    class="studio-select"
+                    aria-label="Retention split looping background clip"
+                  >
+                    <option value="">None (choose from backgrounds/)</option>
+                  </select>
+                  <button id="uploadBackgroundBtn" type="button" class="btn btn-secondary btn-xs">
+                    + Upload Clip
+                  </button>
+                  <input
+                    id="backgroundFileInput"
+                    type="file"
+                    accept=".mp4,.mov,.mkv,.webm,.m4v"
+                    class="hidden"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Jump-Cuts & Burn Captions -->
+          <div class="editor-section" id="templateCoreSwitchesSection">
+            <div class="switch-grid switch-grid-core">
+              <label class="switch-row" data-control-key="jump_cuts_enabled">
+                <div>
+                  <span class="switch-title">Jump-Cuts</span>
+                  <span class="switch-sub">Remove dead-air silences</span>
+                  <span class="conflict-pill hidden" data-conflict-for="jump_cuts_enabled"></span>
+                </div>
+                <input id="toggleJumpCuts" type="checkbox" class="studio-switch" />
+              </label>
+
+              <label class="switch-row" data-control-key="captions_enabled">
+                <div>
+                  <span class="switch-title">Burn Captions</span>
+                  <span class="switch-sub">Burn ASS word-pop text</span>
+                  <span class="conflict-pill hidden" data-conflict-for="captions_enabled"></span>
+                </div>
+                <input id="toggleCaptions" type="checkbox" class="studio-switch" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- WORKSPACE SHELL (Clips | Transcript | Editor / Live Preview | Export / Render | Publish & SEO) -->
+      <div id="studioWorkspace" class="workspace-shell hidden" data-active-view="clips">
+        <!-- Pane 1: Left Rail (Ranked Clips List — shown in Clips view) -->
         <aside id="leftRail" class="left-rail" aria-label="Ranked Clips">
           <div class="rail-header">
             <div class="rail-title-group">
@@ -461,7 +888,7 @@
         <!-- Pane 2: Center Workspace -->
         <section id="centerWorkspace" class="center-workspace" aria-label="Clip Editor">
           <!-- Compact Clip Header -->
-          <div class="clip-header">
+          <div id="clipHeaderBar" class="clip-header">
             <div class="clip-header-top">
               <div class="clip-title-wrap">
                 <span id="inspectorRankBadge" class="rank-pill mono">#1</span>
@@ -472,6 +899,7 @@
                   placeholder="Untitled Short..."
                   aria-label="Clip title"
                 />
+                <span id="inspectorManualBadge" class="manual-badge hidden">Manual</span>
               </div>
               <div class="clip-header-status">
                 <span id="inspectorSaveState" class="save-state-text" aria-live="polite"></span>
@@ -499,54 +927,61 @@
             </div>
           </div>
 
-          <!-- Underline Sub-Tabs -->
-          <nav id="centerTabs" class="sub-tabs" role="tablist" aria-label="Clip Editor Sections">
-            <button
-              id="tabBtnTranscript"
-              type="button"
-              role="tab"
-              data-tab="transcript"
-              aria-selected="true"
-              aria-controls="tabPanelTranscript"
-              class="sub-tab is-active"
-            >
-              Transcript
-            </button>
-            <button
-              id="tabBtnStyle"
-              type="button"
-              role="tab"
-              data-tab="style"
-              aria-selected="false"
-              aria-controls="tabPanelStyle"
-              class="sub-tab"
-            >
-              Style &amp; Layout
-            </button>
-            <button
-              id="tabBtnPublish"
-              type="button"
-              role="tab"
-              data-tab="publish"
-              aria-selected="false"
-              aria-controls="tabPanelPublish"
-              class="sub-tab"
-            >
-              Publish &amp; SEO
-            </button>
+          <!-- Hidden legacy sub-tabs hook for keyboard/JS compatibility -->
+          <nav id="centerTabs" class="sub-tabs sr-only" role="tablist" aria-label="Clip Editor Sections">
+            <button id="tabBtnTranscript" type="button" role="tab" data-tab="transcript" aria-selected="true" aria-controls="tabPanelTranscript" class="sub-tab is-active">Transcript</button>
+            <button id="tabBtnStyle" type="button" role="tab" data-tab="style" aria-selected="false" aria-controls="tabPanelStyle" class="sub-tab">Style &amp; Layout</button>
+            <button id="tabBtnPublish" type="button" role="tab" data-tab="publish" aria-selected="false" aria-controls="tabPanelPublish" class="sub-tab">Publish &amp; SEO</button>
           </nav>
 
-          <!-- Scrollable Tab Body -->
-          <div class="tab-body studio-scroll">
-            <!-- Tab 1: Transcript -->
-            <div id="tabPanelTranscript" role="tabpanel" aria-labelledby="tabBtnTranscript" class="tab-panel">
+          <!-- Empty Clips State (shown inside workspace when job has 0 clips and view !== transcript) -->
+          <div id="noClipsWorkspaceState" class="empty-inline-panel hidden">
+            <h2 class="empty-inline-title">No clips in this project yet</h2>
+            <p class="empty-inline-sub">
+              Open the full transcript to drag-select or Shift+Click any passage and create manual clips, or start a new analysis.
+            </p>
+            <div class="empty-inline-actions">
+              <button id="emptyGoTranscriptBtn" type="button" class="btn btn-primary btn-sm">Open Transcript</button>
+              <button id="emptyGoCreateBtn" type="button" class="btn btn-secondary btn-sm">New Video</button>
+            </div>
+          </div>
+
+          <!-- Scrollable Workspace Body -->
+          <div id="workspaceTabBody" class="tab-body studio-scroll">
+            <!-- Clips Overview Panel (shown in Clips view) -->
+            <div id="clipsOverviewPanel" class="tab-panel hidden">
+              <div class="clips-overview-grid">
+                <div class="editor-section">
+                  <div class="section-head">
+                    <div>
+                      <h3 class="section-title">Clip Breakdown</h3>
+                      <p class="section-sub">Virality scoring rationale and excerpt</p>
+                    </div>
+                  </div>
+                  <div id="clipsMetricBars" class="clips-metric-bars"></div>
+                  <p id="clipsOverviewRationale" class="clips-overview-rationale"></p>
+                </div>
+
+                <div class="editor-section">
+                  <div class="section-head">
+                    <h3 class="section-title">Hook &amp; Transcript Excerpt</h3>
+                    <span id="clipsOverviewSpecs" class="mono muted-readout">9:16 &middot; spotlight</span>
+                  </div>
+                  <p id="clipsOverviewHook" class="clips-overview-hook"></p>
+                  <p id="clipsOverviewExcerpt" class="clips-overview-excerpt"></p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 1: Transcript (FULL WIDTH, works even with 0 clips!) -->
+            <div id="tabPanelTranscript" role="tabpanel" aria-labelledby="tabBtnTranscript" class="tab-panel hidden">
               <div class="transcript-toolbar">
                 <div class="transcript-legend">
                   <span class="legend-item"><span class="legend-amber">Amber</span> = playing</span>
                   <span class="meta-sep" aria-hidden="true">&middot;</span>
                   <span class="legend-item"><span class="legend-underline">Underline</span> = emphasized</span>
                   <span class="meta-sep" aria-hidden="true">&middot;</span>
-                  <span class="legend-item">Click word for actions &middot; Double-click to edit</span>
+                  <span class="legend-item">Drag or Shift+Click words to create a clip</span>
                 </div>
 
                 <div class="transcript-tools-right">
@@ -558,13 +993,16 @@
                       aria-label="Translate clip captions"
                     >
                       <option value="">Translate &#9662;</option>
-                      <option value="Hinglish">Hinglish</option>
                       <option value="English">English</option>
+                      <option value="Hinglish">Hinglish</option>
                       <option value="Hindi">Hindi</option>
                       <option value="Spanish">Spanish</option>
                       <option value="French">French</option>
                       <option value="German">German</option>
                       <option value="Portuguese">Portuguese</option>
+                      <option value="Japanese">Japanese</option>
+                      <option value="Korean">Korean</option>
+                      <option value="Arabic">Arabic</option>
                     </select>
                     <button
                       id="revertTranslationBtn"
@@ -582,6 +1020,33 @@
                 </div>
               </div>
 
+              <!-- Selection Action Bar for Manual Clip Creation -->
+              <div id="selectionClipBar" class="selection-clip-bar hidden" role="region" aria-label="Create clip from selected words">
+                <div class="selection-clip-info">
+                  <span id="selectionClipRange" class="mono selection-clip-range">00:00.0 &ndash; 00:00.0</span>
+                  <span id="selectionClipCount" class="mono muted-readout">0 words</span>
+                </div>
+                <input
+                  id="selectionClipTitleInput"
+                  type="text"
+                  placeholder="Optional clip title..."
+                  class="studio-input selection-title-input"
+                  aria-label="Manual clip title"
+                />
+                <div class="selection-clip-actions">
+                  <button id="createClipFromSelectionBtn" type="button" class="btn btn-primary btn-xs">
+                    + Create Clip
+                  </button>
+                  <button id="clearSelectionClipBtn" type="button" class="btn btn-ghost btn-xs">
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div id="transcriptZeroClipsNote" class="inline-notice hidden">
+                This project has 0 AI clips right now &mdash; drag-select or Shift+Click any passage below to create a manual clip.
+              </div>
+
               <div id="wordActionBar" class="word-action-bar hidden" role="toolbar" aria-label="Word actions">
                 <button type="button" data-word-action="start" class="word-action-btn">Set Start</button>
                 <button type="button" data-word-action="end" class="word-action-btn">Set End</button>
@@ -589,174 +1054,13 @@
                 <button type="button" data-word-action="edit" class="word-action-btn">Edit text</button>
               </div>
 
-              <div id="transcriptWords" class="transcript-prose">
+              <div id="transcriptWords" class="transcript-prose transcript-prose-wide">
                 <!-- Word prose rendered dynamically -->
               </div>
             </div>
 
-            <!-- Tab 2: Style & Layout -->
+            <!-- Tab 2: Style & Layout (shown side-by-side with #rightStage in Editor / Live Preview) -->
             <div id="tabPanelStyle" role="tabpanel" aria-labelledby="tabBtnStyle" class="tab-panel hidden">
-              <!-- Top Recipe Bar (hydrated from GET /api/ui-schema) -->
-              <div id="recipeBarSection" class="editor-section recipe-bar-section">
-                <div class="section-head">
-                  <div>
-                    <h3 class="section-title">Quick Recipes</h3>
-                    <p class="section-sub">One-click style presets hydrated from Studio schema</p>
-                  </div>
-                </div>
-                <div id="recipeBar" class="recipe-bar" role="group" aria-label="Style Recipes">
-                  <!-- Populated from GET /api/ui-schema -->
-                </div>
-              </div>
-
-              <!-- Always visible: Caption Style Swatches -->
-              <div class="editor-section" id="captionStyleSection">
-                <div class="section-head">
-                  <div>
-                    <h3 class="section-title">Caption Style &amp; Brand Kit</h3>
-                    <p class="section-sub">Visual ASS word-pop typography and color rules</p>
-                  </div>
-                  <div class="section-head-actions">
-                    <span id="captionSwatchesConflictPill" class="conflict-pill hidden"></span>
-                    <button id="customizePresetLinkBtn" type="button" class="btn btn-secondary btn-xs">
-                      + New Kit
-                    </button>
-                  </div>
-                </div>
-                <div id="brandKitGrid" class="brand-kit-grid" role="radiogroup" aria-label="Brand Kit Selection">
-                  <!-- Brand Kit visual swatches injected dynamically -->
-                </div>
-              </div>
-
-              <!-- Always visible: Reframe Layout & Aspect -->
-              <div class="editor-section">
-                <div class="section-head section-head-wrap">
-                  <div>
-                    <h3 class="section-title">Reframe Layout</h3>
-                    <p class="section-sub">Aspect ratio, active speaker crop, or split composition</p>
-                  </div>
-                  <div class="aspect-ratio-control">
-                    <span class="aspect-label">Aspect Ratio</span>
-                    <div
-                      id="aspectRatioGroup"
-                      class="segmented-control segmented-xs"
-                      role="radiogroup"
-                      aria-label="Output Aspect Ratio"
-                    >
-                      <button type="button" data-aspect-ratio="9:16" class="seg-btn is-active" role="radio" aria-checked="true">9:16</button>
-                      <button type="button" data-aspect-ratio="1:1" class="seg-btn" role="radio" aria-checked="false">1:1</button>
-                      <button type="button" data-aspect-ratio="4:5" class="seg-btn" role="radio" aria-checked="false">4:5</button>
-                    </div>
-                  </div>
-                </div>
-                <div id="layoutModeGroup" class="layout-grid" role="radiogroup" aria-label="Reframe Layout Mode">
-                  <button type="button" data-layout="auto" class="layout-card" role="radio" aria-checked="true">
-                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
-                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
-                      <rect x="7" y="14" width="22" height="28" rx="2" stroke="currentColor" stroke-width="1.2" stroke-dasharray="3 2" />
-                      <circle cx="18" cy="24" r="4.5" stroke="currentColor" stroke-width="1.2" />
-                    </svg>
-                    <span class="layout-label">Auto</span>
-                  </button>
-
-                  <button type="button" data-layout="fit_blur_bg" class="layout-card" role="radio" aria-checked="false">
-                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
-                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.45" />
-                      <rect x="5" y="19" width="26" height="22" rx="2" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.4" />
-                      <path d="M9 10h18M9 50h18" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 2" stroke-opacity="0.45" />
-                    </svg>
-                    <span class="layout-label">Fit &middot; Blur BG</span>
-                  </button>
-
-                  <button type="button" data-layout="single" class="layout-card" role="radio" aria-checked="false">
-                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
-                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
-                      <circle cx="18" cy="22" r="5" stroke="currentColor" stroke-width="1.3" />
-                      <path d="M10 42c1.5-5.5 14.5-5.5 16 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-                    </svg>
-                    <span class="layout-label">Single</span>
-                  </button>
-
-                  <button type="button" data-layout="split" class="layout-card" role="radio" aria-checked="false">
-                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
-                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
-                      <line x1="2" y1="30" x2="34" y2="30" stroke="currentColor" stroke-width="1.3" />
-                      <circle cx="18" cy="15" r="4" stroke="currentColor" stroke-width="1.2" />
-                      <circle cx="18" cy="45" r="4" stroke="currentColor" stroke-width="1.2" />
-                    </svg>
-                    <span class="layout-label">2-Up Split</span>
-                  </button>
-
-                  <button type="button" data-layout="screenshare" class="layout-card" role="radio" aria-checked="false">
-                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
-                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
-                      <rect x="6" y="10" width="24" height="20" rx="1.5" stroke="currentColor" stroke-width="1.2" />
-                      <rect x="19" y="34" width="11" height="14" rx="1.5" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.2" />
-                    </svg>
-                    <span class="layout-label">Screen + Cam</span>
-                  </button>
-
-                  <button type="button" data-layout="retention_split" class="layout-card" role="radio" aria-checked="false">
-                    <svg class="layout-svg" viewBox="0 0 36 60" fill="none" aria-hidden="true">
-                      <rect x="2" y="2" width="32" height="56" rx="3" stroke="currentColor" stroke-width="1.4" />
-                      <line x1="2" y1="30" x2="34" y2="30" stroke="currentColor" stroke-width="1.3" />
-                      <circle cx="18" cy="14" r="4" stroke="currentColor" stroke-width="1.2" />
-                      <path d="M11 25c1.3-3.5 12.7-3.5 14 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-                      <path d="M7 44c3-5 6-5 9 0s6 5 9 0 3-3 4-1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-                      <path d="M9 50h18" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 2" stroke-linecap="round" />
-                    </svg>
-                    <span class="layout-label">Retention Split</span>
-                  </button>
-                </div>
-
-                <div id="retentionBgPanel" class="retention-bg-panel hidden">
-                  <div class="retention-bg-row">
-                    <label for="retentionBgSelect" class="music-row-label">Background Clip</label>
-                    <div class="retention-bg-controls">
-                      <select
-                        id="retentionBgSelect"
-                        class="studio-select"
-                        aria-label="Retention split looping background clip"
-                      >
-                        <option value="">None (choose from backgrounds/)</option>
-                      </select>
-                      <button id="uploadBackgroundBtn" type="button" class="btn btn-secondary btn-xs">
-                        + Upload Clip
-                      </button>
-                      <input
-                        id="backgroundFileInput"
-                        type="file"
-                        accept=".mp4,.mov,.mkv,.webm,.m4v"
-                        class="hidden"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Always visible: Jump-Cuts, Captions, Hook Banner -->
-              <div class="editor-section">
-                <div class="switch-grid switch-grid-core">
-                  <label class="switch-row" data-control-key="jump_cuts_enabled">
-                    <div>
-                      <span class="switch-title">Jump-Cuts</span>
-                      <span class="switch-sub">Remove dead-air silences</span>
-                      <span class="conflict-pill hidden" data-conflict-for="jump_cuts_enabled"></span>
-                    </div>
-                    <input id="toggleJumpCuts" type="checkbox" class="studio-switch" />
-                  </label>
-
-                  <label class="switch-row" data-control-key="captions_enabled">
-                    <div>
-                      <span class="switch-title">Burn Captions</span>
-                      <span class="switch-sub">Burn ASS word-pop text</span>
-                      <span class="conflict-pill hidden" data-conflict-for="captions_enabled"></span>
-                    </div>
-                    <input id="toggleCaptions" type="checkbox" class="studio-switch" />
-                  </label>
-                </div>
-              </div>
-
               <div class="editor-section">
                 <label for="clipHookBannerInput" class="field-label">2.5s Hook Banner (Top Safe Zone)</label>
                 <input
@@ -1024,9 +1328,36 @@
               </div>
             </div>
 
-            <!-- Tab 3: Publish & SEO (3 labeled rows) -->
-            <div id="tabPanelPublish" role="tabpanel" aria-labelledby="tabBtnPublish" class="tab-panel hidden">
-              <!-- Row 1: Social Copy -->
+            <!-- Export / Render Panel (Full Width) -->
+            <div id="exportViewPanel" class="tab-panel hidden">
+              <div class="export-head-bar">
+                <div>
+                  <h2 class="section-title">Export / Render Queue</h2>
+                  <p class="section-sub">Batch render clips, download ZIP bundles, or export NLE timelines and subtitle sidecars.</p>
+                </div>
+                <div class="export-head-actions">
+                  <button id="exportSelectAllBtn" type="button" class="btn btn-secondary btn-xs">Select All</button>
+                  <button id="exportClearSelectBtn" type="button" class="btn btn-secondary btn-xs">None</button>
+                  <a
+                    id="downloadAllZipBtn"
+                    href="#"
+                    download
+                    aria-disabled="true"
+                    class="btn btn-secondary btn-sm hidden"
+                  >
+                    Download All (.ZIP)
+                  </a>
+                  <button id="renderSelectedBtn" type="button" class="btn btn-primary btn-sm" disabled>
+                    <span>Render Selected (<span id="selectedCountBadge" class="mono">0</span>)</span>
+                  </button>
+                </div>
+              </div>
+              <div id="exportClipsList" class="export-clips-list"></div>
+            </div>
+
+            <!-- Tab 3: Publish & SEO (FULL WIDTH, 4 labeled rows) -->
+            <div id="tabPanelPublish" role="tabpanel" aria-labelledby="tabBtnPublish" class="tab-panel publish-panel-wide hidden">
+              <!-- Row 01: Social Copy -->
               <div class="editor-section publish-row">
                 <div class="publish-row-rail">
                   <span class="publish-row-index mono">01</span>
@@ -1080,10 +1411,40 @@
                 </div>
               </div>
 
-              <!-- Row 2: Files & NLE -->
+              <!-- Row 02: Clip Improvements (Instant Quick Checks + On-Demand AI Coach) -->
               <div class="editor-section publish-row">
                 <div class="publish-row-rail">
                   <span class="publish-row-index mono">02</span>
+                  <h3 class="publish-row-label">Clip Improvements</h3>
+                  <p class="publish-row-sub">Instant checks &amp; AI suggestions</p>
+                </div>
+                <div class="publish-row-content">
+                  <div class="coach-section-head">
+                    <div class="coach-head-meta">
+                      <span class="field-label">Quick Checks (Instant &middot; Zero Cost)</span>
+                      <span id="quickChecksSummary" class="mono muted-readout">0 passed</span>
+                    </div>
+                    <button id="suggestImprovementsBtn" type="button" class="btn btn-primary btn-xs">
+                      Suggest Improvements
+                    </button>
+                  </div>
+
+                  <div id="clipQuickChecks" class="quick-checks-grid"></div>
+
+                  <div id="improvementReportWrap" class="improvement-report hidden">
+                    <div class="improvement-report-head">
+                      <p id="improvementAssessment" class="improvement-assessment"></p>
+                      <span id="improvementScoreLift" class="mono score-lift-pill">+0 pts</span>
+                    </div>
+                    <div id="improvementSuggestionsList" class="suggestions-list"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Row 03: Files & NLE -->
+              <div class="editor-section publish-row">
+                <div class="publish-row-rail">
+                  <span class="publish-row-index mono">03</span>
                   <h3 class="publish-row-label">Files &amp; NLE</h3>
                   <p class="publish-row-sub">.SRT, .ASS, .FCPXML &amp; cover JPG</p>
                 </div>
@@ -1141,10 +1502,10 @@
                 </div>
               </div>
 
-              <!-- Row 3: Upload (YouTube) -->
+              <!-- Row 04: Upload (YouTube) -->
               <div class="editor-section publish-row">
                 <div class="publish-row-rail">
-                  <span class="publish-row-index mono">03</span>
+                  <span class="publish-row-index mono">04</span>
                   <h3 class="publish-row-label">Upload (YouTube)</h3>
                   <p class="publish-row-sub">OAuth 2.0 Data API v3 schedule</p>
                 </div>
@@ -1183,7 +1544,7 @@
             </div>
           </div>
 
-          <!-- Anchored 84px Bottom Waveform Timeline Strip -->
+          <!-- Anchored 84px Bottom Waveform Timeline Strip (shown in Editor / Live Preview) -->
           <div id="miniTimelineStrip" class="mini-timeline-strip">
             <div class="timeline-meta-row">
               <div class="timeline-meta-left">
@@ -1227,8 +1588,8 @@
           </div>
         </section>
 
-        <!-- Pane 3: Right Darkroom Stage -->
-        <aside id="rightStage" class="right-stage" aria-label="9:16 Video Stage">
+        <!-- Pane 3: Right Darkroom Stage (docked side-by-side inside Editor / Live Preview) -->
+        <aside id="rightStage" class="right-stage" aria-label="Live Preview Stage">
           <!-- Stage Top Micro-Bar -->
           <div class="stage-topbar">
             <span id="stageRenderMeta" class="mono stage-spec">1080&times;1920 &middot; Draft</span>
@@ -1312,7 +1673,7 @@
                   </div>
 
                   <div class="sz-hook-zone">
-                    <span class="sz-tag">Hook Banner &middot; MarginV 220</span>
+                    <span class="sz-tag">Hook Banner</span>
                   </div>
 
                   <div class="sz-right-actions">
@@ -1340,7 +1701,7 @@
                   </div>
 
                   <div class="sz-margin-line">
-                    <span class="sz-tag">Caption Safe Floor &middot; MarginV 420</span>
+                    <span class="sz-tag">Caption Safe Floor</span>
                   </div>
 
                   <div class="sz-bottom-ui">
@@ -1439,7 +1800,7 @@
     </main>
   </div>
 
-  <!-- Intake Modal (+ New Video) -->
+  <!-- Intake Modal (legacy fallback slot preserved cleanly) -->
   <div
     id="intakeModal"
     class="modal-backdrop hidden"
@@ -1451,15 +1812,13 @@
       <div class="modal-header">
         <div>
           <h2 id="intakeModalTitle" class="modal-title">New Video Analysis</h2>
-          <p class="modal-sub">Extract 16kHz audio, transcribe with Groq Whisper, and score viral arcs</p>
+          <p class="modal-sub">Extract 16kHz audio, transcribe, and score viral arcs</p>
         </div>
         <button id="closeIntakeModalBtn" type="button" class="modal-close" aria-label="Close">
           &times;
         </button>
       </div>
-      <div id="intakeModalSlot" class="modal-body modal-scroll studio-scroll">
-        <!-- #analyzeCard moves here when workspace is populated -->
-      </div>
+      <div id="intakeModalSlot" class="modal-body modal-scroll studio-scroll"></div>
     </div>
   </div>
 

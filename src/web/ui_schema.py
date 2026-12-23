@@ -8,6 +8,43 @@ from typing import Any
 from src.ass_builder import DEFAULT_PRESETS_DIR, list_brand_presets
 from src.config import AppSettings
 
+API_MODES: tuple[str, ...] = ("groq", "gemini", "both")
+
+SUPPORTED_LANGUAGES: tuple[str, ...] = (
+    "English",
+    "Hinglish",
+    "Hindi",
+    "Spanish",
+    "French",
+    "German",
+    "Portuguese",
+    "Japanese",
+    "Korean",
+    "Arabic",
+)
+
+CLIP_LENGTH_PRESETS: tuple[dict[str, Any], ...] = (
+    {"value": "all", "label": "All Options", "min_duration_sec": None, "max_duration_sec": None},
+    {"value": "short", "label": "< 30s", "min_duration_sec": 5.0, "max_duration_sec": 30.0},
+    {"value": "30-60", "label": "30–60s", "min_duration_sec": 30.0, "max_duration_sec": 60.0},
+    {"value": "60-90", "label": "60–90s", "min_duration_sec": 60.0, "max_duration_sec": 90.0},
+    {"value": "90-180", "label": "90–180s", "min_duration_sec": 90.0, "max_duration_sec": 180.0},
+)
+
+GENRE_CHOICES: tuple[str, ...] = (
+    "Auto",
+    "Podcast",
+    "Comedy",
+    "Education",
+    "Gaming",
+    "Tech",
+    "Fitness",
+    "Finance",
+    "Storytelling",
+    "News",
+    "Music / Dance",
+)
+
 
 def build_ui_schema(
     settings: AppSettings,
@@ -33,6 +70,8 @@ def build_ui_schema(
         "has_groq_key": has_groq_key,
         "has_pixabay_key": has_pixabay_key,
         "has_gemini_key": has_gemini_key,
+        "groq_configured": has_groq_key,
+        "gemini_configured": has_gemini_key,
         "audio_mastering_mode": mastering_mode,
         "vision_model": vision_model,
         "max_parallel_jobs": max_parallel_jobs,
@@ -71,13 +110,14 @@ def build_ui_schema(
             "key": "aspect_ratio",
             "group": "essential",
             "label": "Aspect Ratio",
-            "hint": "Target vertical or square canvas",
+            "hint": "Target vertical, square or widescreen canvas",
             "default": "9:16",
             "type": "enum",
             "choices": [
                 {"value": "9:16", "label": "9:16"},
                 {"value": "1:1", "label": "1:1"},
                 {"value": "4:5", "label": "4:5"},
+                {"value": "16:9", "label": "16:9"},
             ],
             "conflicts": [],
         },
@@ -442,7 +482,17 @@ def build_ui_schema(
         "groups": groups,
         "options": options,
         "recipes": recipes,
+        "supported_languages": list(SUPPORTED_LANGUAGES),
+        "api_modes": list(API_MODES),
+        "clip_length_presets": [dict(preset) for preset in CLIP_LENGTH_PRESETS],
+        "genres": list(GENRE_CHOICES),
     }
 
 
-__all__ = ["build_ui_schema"]
+__all__ = [
+    "API_MODES",
+    "CLIP_LENGTH_PRESETS",
+    "GENRE_CHOICES",
+    "SUPPORTED_LANGUAGES",
+    "build_ui_schema",
+]

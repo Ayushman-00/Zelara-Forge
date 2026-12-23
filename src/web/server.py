@@ -50,24 +50,32 @@ from src.cover_extractor import CoverExtractionError
 from src.fcpxml_export import FCPXMLExportError
 from src.ffmpeg_utils import resolve_ffprobe_binary
 from src.llm import LLMConfigError, LLMProviderError
-from src.translator import SUPPORTED_LANGUAGES, TranslationError
+from src.translator import TranslationError
 from src.web.jobs import (
     ALLOWED_BACKGROUND_EXTENSIONS,
     ALLOWED_MUSIC_EXTENSIONS,
+    ApiMode,
     ClipNotFoundError,
     JobManager,
     JobNotFoundError,
     JobValidationError,
     NoRenderedClipsError,
+    RawPreviewTimeoutError,
+    RenderConflictError,
     normalize_analyze_window,
+    normalize_api_mode,
     normalize_collection_slug,
     normalize_cookies_from_browser,
     normalize_custom_audio_mode,
     normalize_custom_audio_volume,
     normalize_custom_vocabulary,
+    normalize_default_aspect_ratio,
+    normalize_default_preset,
     normalize_max_clips,
     normalize_multimodal_mode,
+    normalize_optional_label,
     normalize_vision_curation_mode,
+    resolve_clip_duration_bounds,
     sanitize_background_upload_filename,
     sanitize_brand_kit_name,
     sanitize_filename,
@@ -83,11 +91,19 @@ from src.web.storage import (
     clear_raw_storage,
     create_collection,
     delete_collection,
+    delete_directory_with_retry,
     get_storage_breakdown,
+    is_path_within,
     list_collections,
     purge_all_storage,
 )
-from src.web.ui_schema import build_ui_schema
+from src.web.ui_schema import (
+    API_MODES,
+    CLIP_LENGTH_PRESETS,
+    GENRE_CHOICES,
+    SUPPORTED_LANGUAGES,
+    build_ui_schema,
+)
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -136,7 +152,7 @@ class ClipPatchBody(BaseModel):
     layout_mode: Literal[
         "auto", "fit_blur_bg", "single", "split", "screenshare", "retention_split"
     ] | None = None
-    aspect_ratio: Literal["9:16", "1:1", "4:5"] | None = None
+    aspect_ratio: Literal["9:16", "1:1", "4:5", "16:9"] | None = None
     retention_background: str | None = None
     punch_zoom_enabled: bool | None = None
     profanity_bleep_enabled: bool | None = None
@@ -153,11 +169,34 @@ class ClipPatchBody(BaseModel):
     selected: bool | None = None
 
 
+class CreateManualClipBody(BaseModel):
+    """Request payload accepted by ``POST /api/jobs/{job_id}/clips``."""
+
+    start_word_idx: int
+    end_word_idx: int
+    title: str | None = None
+    aspect_ratio: Literal["9:16", "1:1", "4:5", "16:9"] | None = None
+    preset: str | None = None
+
+
 class TranslateClipBody(BaseModel):
     """Request payload accepted by ``POST /api/jobs/{job_id}/clips/{clip_id}/translate``."""
 
     target_language: str | None = None
     revert: bool = False
+    api_mode: ApiMode | None = None
+
+
+class HookVariantsBody(BaseModel):
+    """Optional payload accepted by ``POST /api/jobs/{job_id}/clips/{clip_id}/hook-variants``."""
+
+    api_mode: ApiMode | None = None
+
+
+class ClipSuggestionsBody(BaseModel):
+    """Optional payload accepted by ``POST /api/jobs/{job_id}/clips/{clip_id}/suggestions``."""
+
+    api_mode: ApiMode | None = None
 
 
 class CoverExtractBody(BaseModel):
@@ -434,6 +473,16 @@ def _remove_file_quietly(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+def _cleanup_failed_upload_dir(upload_dir: Path, downloads_dir: Path) -> None:
+    """Best-effort cleanup of ``downloads/<job_id>/`` when request parsing or validation fails."""
+    if not upload_dir.exists() or not is_path_within(upload_dir, downloads_dir, strict=True):
+        return
+    try:
+        delete_directory_with_retry(upload_dir, remove_root=True, max_retries=2, backoff_sec=0.05)
+    except OSError:
+        pass
+
+
 @dataclass(frozen=True)
 class _ParsedAnalyzeRequest:
     job_id: str
@@ -453,6 +502,14 @@ class _ParsedAnalyzeRequest:
     multimodal_mode: MultimodalMode | None = None
     vision_curation_mode: VisionCurationMode = "auto"
     collection: str = DEFAULT_COLLECTION
+    api_mode: ApiMode = "both"
+    clip_length_preset: str = "all"
+    min_duration_sec: float | None = None
+    max_duration_sec: float | None = None
+    language: str | None = None
+    genre: str | None = None
+    default_aspect_ratio: Literal["9:16", "1:1", "4:5", "16:9"] = "9:16"
+    default_preset: str = "spotlight"
 
 
 def _has_nonempty_upload(item: Any) -> bool:
@@ -466,10 +523,13 @@ def _has_nonempty_upload(item: Any) -> bool:
 async def _parse_analyze_request(
     request: Request,
     downloads_dir: Path,
+    *,
+    job_id: str | None = None,
 ) -> _ParsedAnalyzeRequest:
     """Parse JSON or multipart/form-data analyze request."""
     content_type = (request.headers.get("content-type") or "").lower()
-    job_id = f"job-{uuid4().hex[:12]}"
+    resolved_job_id = job_id if job_id else f"job-{uuid4().hex[:12]}"
+    job_id = resolved_job_id
 
     if "application/json" in content_type:
         try:
@@ -513,6 +573,26 @@ async def _parse_analyze_request(
                 payload.get("vision_curation_mode")
             )
             collection = normalize_collection_slug(payload.get("collection"))
+            api_mode = normalize_api_mode(payload.get("api_mode"))
+            clip_length_preset, min_duration_sec, max_duration_sec = resolve_clip_duration_bounds(
+                payload.get("clip_length_preset"),
+                payload.get("min_duration_sec"),
+                payload.get("max_duration_sec"),
+            )
+            language = normalize_optional_label(payload.get("language"), field_name="language")
+            genre = normalize_optional_label(payload.get("genre"), field_name="genre")
+            raw_default_aspect = (
+                payload.get("default_aspect_ratio")
+                if "default_aspect_ratio" in payload
+                else payload.get("aspect_ratio")
+            )
+            default_aspect_ratio = normalize_default_aspect_ratio(raw_default_aspect)
+            raw_default_preset = (
+                payload.get("default_preset")
+                if "default_preset" in payload
+                else payload.get("preset")
+            )
+            default_preset = normalize_default_preset(raw_default_preset)
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -540,6 +620,14 @@ async def _parse_analyze_request(
             multimodal_mode=multimodal_mode,
             vision_curation_mode=vision_curation_mode,
             collection=collection,
+            api_mode=api_mode,
+            clip_length_preset=clip_length_preset,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+            language=language,
+            genre=genre,
+            default_aspect_ratio=default_aspect_ratio,
+            default_preset=default_preset,
         )
 
     try:
@@ -579,6 +667,22 @@ async def _parse_analyze_request(
         multimodal_mode = normalize_multimodal_mode(form.get("multimodal_mode"))
         vision_curation_mode = normalize_vision_curation_mode(form.get("vision_curation_mode"))
         collection = normalize_collection_slug(form.get("collection"))
+        api_mode = normalize_api_mode(form.get("api_mode"))
+        clip_length_preset, min_duration_sec, max_duration_sec = resolve_clip_duration_bounds(
+            form.get("clip_length_preset"),
+            form.get("min_duration_sec"),
+            form.get("max_duration_sec"),
+        )
+        language = normalize_optional_label(form.get("language"), field_name="language")
+        genre = normalize_optional_label(form.get("genre"), field_name="genre")
+        raw_default_aspect = form.get("default_aspect_ratio")
+        if raw_default_aspect is None:
+            raw_default_aspect = form.get("aspect_ratio")
+        default_aspect_ratio = normalize_default_aspect_ratio(raw_default_aspect)
+        raw_default_preset = form.get("default_preset")
+        if raw_default_preset is None:
+            raw_default_preset = form.get("preset")
+        default_preset = normalize_default_preset(raw_default_preset)
     except JobValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -633,6 +737,14 @@ async def _parse_analyze_request(
             multimodal_mode=multimodal_mode,
             vision_curation_mode=vision_curation_mode,
             collection=collection,
+            api_mode=api_mode,
+            clip_length_preset=clip_length_preset,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+            language=language,
+            genre=genre,
+            default_aspect_ratio=default_aspect_ratio,
+            default_preset=default_preset,
         )
 
     return _ParsedAnalyzeRequest(
@@ -653,6 +765,14 @@ async def _parse_analyze_request(
         multimodal_mode=multimodal_mode,
         vision_curation_mode=vision_curation_mode,
         collection=collection,
+        api_mode=api_mode,
+        clip_length_preset=clip_length_preset,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+        language=language,
+        genre=genre,
+        default_aspect_ratio=default_aspect_ratio,
+        default_preset=default_preset,
     )
 
 
@@ -670,9 +790,26 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+
+        def _handle_loop_exception(
+            active_loop: asyncio.AbstractEventLoop,
+            context: dict[str, Any],
+        ) -> None:
+            exc = context.get("exception")
+            if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+                return
+            if prev_handler is not None:
+                prev_handler(active_loop, context)
+            else:
+                active_loop.default_exception_handler(context)
+
+        loop.set_exception_handler(_handle_loop_exception)
         try:
             yield
         finally:
+            loop.set_exception_handler(prev_handler)
             manager.shutdown()
 
     app = FastAPI(
@@ -708,6 +845,8 @@ def create_app(
 
     @app.get("/config")
     def config_summary() -> dict[str, Any]:
+        has_groq_key = bool(cfg.groq_api_key.strip())
+        has_gemini_key = bool(cfg.gemini_api_key.strip())
         return {
             "transcription_model": cfg.transcription.model,
             "llm_provider": cfg.llm.provider,
@@ -719,18 +858,30 @@ def create_app(
             "broll_enabled": cfg.broll.enabled,
             "captions_enabled": cfg.captions.enabled,
             "default_privacy_status": cfg.upload.privacy_status,
-            "has_groq_key": bool(cfg.groq_api_key.strip()),
+            "has_groq_key": has_groq_key,
             "has_pixabay_key": bool(cfg.pixabay_api_key.strip()),
-            "has_gemini_key": bool(cfg.gemini_api_key.strip()),
+            "has_gemini_key": has_gemini_key,
+            "groq_configured": has_groq_key,
+            "gemini_configured": has_gemini_key,
             "max_parallel_jobs": manager.max_parallel_jobs,
             "supported_languages": list(SUPPORTED_LANGUAGES),
+            "api_modes": list(API_MODES),
+            "clip_length_presets": [dict(preset) for preset in CLIP_LENGTH_PRESETS],
+            "genres": list(GENRE_CHOICES),
             "presets": list_brand_presets(resolved_presets_dir),
         }
 
     @app.post("/api/analyze", status_code=202)
     async def api_analyze(request: Request) -> JSONResponse:
-        parsed = await _parse_analyze_request(request, manager.downloads_dir)
+        pending_job_id = f"job-{uuid4().hex[:12]}"
+        manager.register_pending_upload(pending_job_id)
+        upload_dir = manager.downloads_dir / pending_job_id
         try:
+            parsed = await _parse_analyze_request(
+                request,
+                manager.downloads_dir,
+                job_id=pending_job_id,
+            )
             record = manager.create_analyze_job(
                 job_id=parsed.job_id,
                 source=parsed.source,
@@ -749,9 +900,23 @@ def create_app(
                 multimodal_mode=parsed.multimodal_mode,
                 vision_curation_mode=parsed.vision_curation_mode,
                 collection=parsed.collection,
+                api_mode=parsed.api_mode,
+                clip_length_preset=parsed.clip_length_preset,
+                min_duration_sec=parsed.min_duration_sec,
+                max_duration_sec=parsed.max_duration_sec,
+                language=parsed.language,
+                genre=parsed.genre,
+                default_aspect_ratio=parsed.default_aspect_ratio,
+                default_preset=parsed.default_preset,
             )
         except JobValidationError as exc:
+            _cleanup_failed_upload_dir(upload_dir, manager.downloads_dir)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except BaseException:
+            _cleanup_failed_upload_dir(upload_dir, manager.downloads_dir)
+            raise
+        finally:
+            manager.unregister_pending_upload(pending_job_id)
         return JSONResponse(
             status_code=202,
             content={
@@ -774,6 +939,23 @@ def create_app(
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return record.to_public_dict()
+
+    @app.delete("/api/jobs/{job_id}")
+    def api_delete_job(job_id: str) -> JSONResponse:
+        try:
+            payload = manager.delete_job(job_id)
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RenderConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except StorageLockedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "locked_files": exc.locked_files},
+            )
+        return JSONResponse(status_code=200, content=payload)
 
     @app.get("/api/jobs/{job_id}/events")
     async def api_job_events(job_id: str, request: Request) -> StreamingResponse:
@@ -819,6 +1001,57 @@ def create_app(
             },
         )
 
+    @app.post("/api/jobs/{job_id}/clips", status_code=201)
+    def api_create_manual_clip(
+        job_id: str,
+        body: CreateManualClipBody,
+    ) -> JSONResponse:
+        try:
+            existing_ids = {c.clip_id for c in manager.get_job(job_id).candidates}
+            _state, updated_job = manager.create_manual_clip(
+                job_id,
+                start_word_idx=body.start_word_idx,
+                end_word_idx=body.end_word_idx,
+                title=body.title,
+                aspect_ratio=body.aspect_ratio,
+                preset=body.preset,
+            )
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        new_clip = next(
+            (c for c in reversed(updated_job.candidates) if c.clip_id not in existing_ids),
+            updated_job.candidates[-1],
+        )
+        return JSONResponse(
+            status_code=201,
+            content={
+                "clip": updated_job.clip_to_dict(new_clip),
+                "job": updated_job.to_public_dict(),
+            },
+        )
+
+    @app.delete("/api/jobs/{job_id}/clips/{clip_id}")
+    def api_delete_clip(
+        job_id: str,
+        clip_id: str,
+    ) -> dict[str, Any]:
+        try:
+            deleted_clip_id, updated_job = manager.delete_clip(job_id, clip_id)
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RenderConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except JobValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "deleted_clip_id": deleted_clip_id,
+            "job": updated_job.to_public_dict(),
+        }
+
     @app.patch("/api/jobs/{job_id}/clips/{clip_id}")
     def api_patch_clip(
         job_id: str,
@@ -843,6 +1076,8 @@ def create_app(
             queued_ids, updated_job = manager.queue_render(job_id, clip_ids=clip_ids)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RenderConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -886,6 +1121,8 @@ def create_app(
     def api_stream_clip_raw_video(job_id: str, clip_id: str) -> FileResponse:
         try:
             video_path = manager.get_clip_raw_video_path(job_id, clip_id)
+        except (RawPreviewTimeoutError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (JobNotFoundError, ClipNotFoundError, FileNotFoundError, JobValidationError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return FileResponse(
@@ -954,13 +1191,14 @@ def create_app(
                 clip_id,
                 target_language=body.target_language,
                 revert=body.revert,
+                api_mode=body.api_mode,
             )
         except (JobNotFoundError, ClipNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (JobValidationError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except LLMConfigError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (LLMProviderError, TranslationError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -975,19 +1213,21 @@ def create_app(
     async def api_generate_hook_variants(
         job_id: str,
         clip_id: str,
+        body: HookVariantsBody | None = Body(default=None),
     ) -> dict[str, Any]:
         try:
             variants, clip_dict = await run_in_threadpool(
                 manager.generate_clip_hook_variants,
                 job_id,
                 clip_id,
+                api_mode=(body.api_mode if body is not None else None),
             )
         except (JobNotFoundError, ClipNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (JobValidationError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except LLMConfigError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (LLMProviderError, RuntimeError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -997,6 +1237,34 @@ def create_app(
             "variants": variants,
             "hook_variants": variants,
             "clip": clip_dict,
+        }
+
+    @app.post("/api/jobs/{job_id}/clips/{clip_id}/suggestions")
+    async def api_generate_clip_suggestions(
+        job_id: str,
+        clip_id: str,
+        body: ClipSuggestionsBody | None = Body(default=None),
+    ) -> dict[str, Any]:
+        try:
+            report_dict, _state, updated_job = await run_in_threadpool(
+                manager.generate_clip_improvements,
+                job_id,
+                clip_id,
+                api_mode=(body.api_mode if body is not None else None),
+            )
+        except (JobNotFoundError, ClipNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LLMConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (JobValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (LLMProviderError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        clip_obj = next(c for c in updated_job.candidates if c.clip_id == clip_id)
+        return {
+            "improvement_report": report_dict,
+            "clip": updated_job.clip_to_dict(clip_obj),
         }
 
     @app.get("/api/jobs/{job_id}/export-zip")

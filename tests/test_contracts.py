@@ -196,20 +196,32 @@ def test_v22_fields_defaults_and_legacy_backward_compat() -> None:
 
 
 def test_v22_aspect_ratio_retention_split_and_creator_fields_roundtrip(tmp_path: Path) -> None:
-    ratios: tuple[AspectRatio, ...] = ("9:16", "1:1", "4:5")
+    ratios: tuple[AspectRatio, ...] = ("9:16", "1:1", "4:5", "16:9")
     for ratio in ratios:
         c = ClipCandidate(clip_id=f"c-{ratio}", start=0.0, end=5.0, aspect_ratio=ratio)
         assert c.aspect_ratio == ratio
+        assert c.is_manual is False
+
+    manual_clip = ClipCandidate(
+        clip_id="manual-1",
+        start=1.0,
+        end=9.0,
+        aspect_ratio="16:9",
+        is_manual=True,
+    )
+    assert manual_clip.is_manual is True
+    assert ClipCandidate.model_validate_json(manual_clip.model_dump_json()) == manual_clip
+    assert set(contracts_mod.ApiMode.__args__) == {"groq", "gemini", "both"}
 
     with pytest.raises(ValidationError):
-        ClipCandidate(clip_id="bad-ar", start=0.0, end=5.0, aspect_ratio="16:9")  # type: ignore[arg-type]
+        ClipCandidate(clip_id="bad-ar", start=0.0, end=5.0, aspect_ratio="21:9")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         LayoutPlan(aspect_ratio="4:3")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         RenderRequest(
             job_id="j",
             clip=ClipCandidate(clip_id="c1", start=0.0, end=5.0),
-            aspect_ratio="16:9",  # type: ignore[arg-type]
+            aspect_ratio="3:2",  # type: ignore[arg-type]
         )
 
     orig_words = [WordToken(word="Hello", start=0.0, end=0.5)]

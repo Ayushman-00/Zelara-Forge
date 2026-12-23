@@ -1966,12 +1966,18 @@ def test_v22_clip_fields_aspect_retention_split_persistence_and_render_wiring(
         assert c1["cover_image_path"] is None
         assert c1["cover_url"] is None
 
-        # Reject invalid aspect ratio, missing/traversal retention backgrounds
+        # Reject invalid aspect ratio, accept 16:9, reject missing/traversal retention backgrounds
+        assert (
+            client.patch(
+                "/api/jobs/job-v22/clips/clip-01", json={"aspect_ratio": "21:9"}
+            ).status_code
+            in (400, 422)
+        )
         assert (
             client.patch(
                 "/api/jobs/job-v22/clips/clip-01", json={"aspect_ratio": "16:9"}
             ).status_code
-            in (400, 422)
+            == 200
         )
         for bad_bg in ("../evil.mp4", "bad\x00.mp4", "bad.exe", "sub/bg.mp4", "sub\\bg.mp4"):
             assert (
@@ -3436,6 +3442,8 @@ def _make_storage_settings(
     pixabay_api_key: str = "test-pixabay-key",
     gemini_api_key: str = "",
 ) -> AppSettings:
+    from src.config import BRollConfig
+
     paths = PathsConfig(
         downloads=tmp_path / "downloads",
         raw=tmp_path / "raw",
@@ -3454,6 +3462,7 @@ def _make_storage_settings(
         pixabay_api_key=pixabay_api_key,
         gemini_api_key=gemini_api_key,
         paths=paths,
+        broll=BRollConfig(cache_dir=tmp_path / "downloads" / "broll"),
     )
 
 
@@ -3637,6 +3646,346 @@ def test_storage_purge_all_never_touches_protected_library(tmp_path: Path) -> No
         assert pf.is_file(), f"Protected file was deleted: {pf}"
 
 
+def test_storage_downloads_breakdown_orphan_sweep_and_purge(tmp_path: Path) -> None:
+    """GET /api/storage separates downloads/<job> vs broll/; clear-raw sweeps orphans only."""
+    settings = _make_storage_settings(tmp_path)
+    downloads_dir = settings.resolve_path(settings.paths.downloads)
+    active_job_file = downloads_dir / "job-active1" / "src.mp4"
+    orphan_job_file = downloads_dir / "job-orphan1" / "stale.mp4"
+    custom_orphan_file = downloads_dir / "custom-cli-id" / "cli.mp4"
+    broll_file = downloads_dir / "broll" / "stock.mp4"
+    active_log = settings.resolve_path(settings.paths.logs) / "jobs" / "job-active1.json"
+    for f, n in (
+        (active_job_file, 1000),
+        (orphan_job_file, 2000),
+        (custom_orphan_file, 400),
+        (broll_file, 500),
+    ):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"d" * n)
+    active_log.parent.mkdir(parents=True, exist_ok=True)
+    active_log.write_text("{}", encoding="utf-8")
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        stats = client.get("/api/storage").json()
+        assert stats["downloads_jobs_bytes"] == 3400
+        assert stats["downloads_jobs_dir_count"] == 3
+        assert stats["downloads_broll_bytes"] == 500
+        assert stats["logs_bytes"] == 2
+        assert stats["total_bytes"] == 3902
+
+        # clear-raw sweeps orphaned job dirs (including non-"job-" CLI dirs), keeps active & broll/
+        cr = client.post("/api/storage/clear-raw")
+        assert cr.status_code == 200
+        cr_body = cr.json()
+        assert cr_body["orphan_job_dirs_deleted"] == 2
+        assert cr_body["orphan_jobs_freed_bytes"] == 2400
+        assert cr_body["orphan_sweep_skipped"] is False
+        assert not orphan_job_file.exists()
+        assert not orphan_job_file.parent.exists()
+        assert not custom_orphan_file.exists()
+        assert not custom_orphan_file.parent.exists()
+        assert active_job_file.is_file()
+        assert broll_file.is_file()
+
+        # purge-all wipes remaining downloads/<job> while preserving downloads/broll/
+        pa = client.post("/api/storage/purge-all")
+        assert pa.status_code == 200
+        pa_body = pa.json()
+        assert pa_body["downloads_jobs_deleted"] == 1
+        assert not active_job_file.exists()
+        assert not active_job_file.parent.exists()
+        assert broll_file.is_file()
+
+
+def test_storage_clear_raw_protects_pending_upload_ram_job_and_fails_safe(
+    tmp_path: Path,
+) -> None:
+    """clear-raw preserves pending uploads & RAM-only jobs and skips sweep if manager errors."""
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    downloads_dir = settings.resolve_path(settings.paths.downloads)
+    pending_file = downloads_dir / "job-uploading1" / "part.mp4"
+    ram_only_file = downloads_dir / "job-ramonly1" / "src.mp4"
+    orphan_file = downloads_dir / "job-orphan2" / "old.mp4"
+    for f in (pending_file, ram_only_file, orphan_file):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"u" * 128)
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        manager.register_pending_upload("job-uploading1")
+        rec = _sample_analyze_result(tmp_path, job_id="job-ramonly1")
+        manager._cache_put(
+            "job-ramonly1",
+            JobRecord(
+                job_id="job-ramonly1",
+                status="queued",
+                stage="ingest",
+                progress=5,
+                transcript=rec.transcript,
+                candidates=[],
+            ),
+        )
+
+        # Fail-safe: error querying job manager skips orphan sweep completely
+        with patch.object(
+            manager, "known_in_memory_job_ids", side_effect=RuntimeError("boom")
+        ):
+            skipped = client.post("/api/storage/clear-raw")
+        assert skipped.status_code == 200
+        assert skipped.json()["orphan_sweep_skipped"] is True
+        assert skipped.json()["orphan_job_dirs_deleted"] == 0
+        assert orphan_file.is_file()
+        assert pending_file.is_file()
+        assert ram_only_file.is_file()
+
+        # Normal run: sweeps only job-orphan2, preserves pending upload & RAM-only job
+        cr = client.post("/api/storage/clear-raw")
+        assert cr.status_code == 200
+        assert cr.json()["orphan_sweep_skipped"] is False
+        assert cr.json()["orphan_job_dirs_deleted"] == 1
+        assert not orphan_file.exists()
+        assert pending_file.is_file()
+        assert ram_only_file.is_file()
+
+        manager.unregister_pending_upload("job-uploading1")
+
+
+def test_analyze_failed_upload_cleans_up_download_dir(tmp_path: Path) -> None:
+    """Invalid POST /api/analyze multipart upload removes downloads/<job_id>/ on error."""
+    settings = _make_storage_settings(tmp_path)
+    downloads_dir = settings.resolve_path(settings.paths.downloads)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/analyze",
+            data={"collection": "../escape"},
+            files={"file": ("clip.mp4", b"fake-video-bytes", "video/mp4")},
+        )
+        assert resp.status_code == 400
+    assert not downloads_dir.exists() or list(downloads_dir.iterdir()) == []
+
+
+def test_analyze_valid_upload_cleans_dir_when_create_job_raises(tmp_path: Path) -> None:
+    """When create_analyze_job rejects a parsed upload, downloads/<job_id>/ is removed."""
+    from src.web.jobs import JobValidationError
+
+    settings = _make_storage_settings(tmp_path)
+    downloads_dir = settings.resolve_path(settings.paths.downloads)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        with patch.object(
+            manager, "create_analyze_job", side_effect=JobValidationError("rejected")
+        ):
+            resp = client.post(
+                "/api/analyze",
+                files={"file": ("clip.mp4", b"fake-video-bytes", "video/mp4")},
+            )
+        assert resp.status_code == 400
+        assert manager.known_in_memory_job_ids() == set()
+    assert not downloads_dir.exists() or list(downloads_dir.iterdir()) == []
+
+
+def test_storage_custom_broll_cache_dir_single_source_of_truth(tmp_path: Path) -> None:
+    """get_broll_dir & /api/storage track settings.broll.cache_dir and protect nested paths."""
+    from src.config import BRollConfig
+    from src.web.storage import get_broll_dir
+
+    base = _make_storage_settings(tmp_path)
+    nested_broll = base.resolve_path(base.paths.downloads) / "cache" / "broll"
+    settings = base.model_copy(
+        update={"broll": BRollConfig(cache_dir=nested_broll)}
+    )
+    broll_file = nested_broll / "stock.mp4"
+    broll_file.parent.mkdir(parents=True, exist_ok=True)
+    broll_file.write_bytes(b"b" * 777)
+
+    assert get_broll_dir(settings) == nested_broll.resolve()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        stats = client.get("/api/storage").json()
+        assert stats["downloads_broll_bytes"] == 777
+        assert stats["downloads_jobs_bytes"] == 0
+        assert stats["total_bytes"] == 777
+
+        assert client.post("/api/storage/clear-raw").status_code == 200
+        assert broll_file.is_file()
+        assert client.post("/api/storage/purge-all").status_code == 200
+        assert broll_file.is_file()
+
+
+def test_storage_win_extended_prefix_confinement() -> None:
+    """Path confinement helpers handle \\\\?\\ and \\\\?\\UNC\\ case-insensitively."""
+    from src.web.storage import (
+        StorageValidationError,
+        _strip_win_extended_prefix,
+        is_path_within,
+        resolve_confined_path,
+    )
+
+    assert str(_strip_win_extended_prefix(Path(r"\\?\C:\foo\bar"))) == r"C:\foo\bar"
+    assert str(_strip_win_extended_prefix(Path(r"\\?\unc\srv\share\a"))) == r"\\srv\share\a"
+    assert str(_strip_win_extended_prefix(Path(r"\\?\UNC\srv\share\a"))) == r"\\srv\share\a"
+
+    ext_root = Path(r"\\?\C:\media\collections")
+    plain_child = Path(r"C:\media\collections\default\clip.mp4")
+    sibling = Path(r"C:\media\collections-evil\clip.mp4")
+
+    import os
+
+    with patch.object(Path, "resolve", lambda self: Path(os.path.normpath(self))):
+        assert is_path_within(plain_child, ext_root, strict=True) is True
+        assert is_path_within(sibling, ext_root, strict=True) is False
+        resolved = resolve_confined_path(ext_root, "default", "clip.mp4")
+        assert str(resolved).startswith(r"\\?\C:\media\collections")
+        with pytest.raises(StorageValidationError):
+            resolve_confined_path(ext_root, "..", "collections-evil", "clip.mp4")
+
+
+def test_purge_all_locked_download_rolls_back_and_preserves_state(tmp_path: Path) -> None:
+    """Locked downloads/<job> on purge-all returns 409 before wiping raw/, collections/, or logs."""
+    from src.web import storage as storage_mod
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    raw_file = settings.resolve_path(settings.paths.raw) / "temp.mp4"
+    col_file = settings.resolve_path(settings.paths.output) / "collections" / "default" / "c.mp4"
+    dl_file = settings.resolve_path(settings.paths.downloads) / "job-locked1" / "src.mp4"
+    for f in (raw_file, col_file, dl_file):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"z" * 64)
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-locked1")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=rec.transcript,
+            candidates=[rec.candidates[0]],
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+        job_log = manager.jobs_dir / f"{jr.job_id}.json"
+
+        err = PermissionError(13, "The process cannot access the file")
+        err.winerror = 32  # type: ignore[attr-defined]
+        orig_replace = storage_mod.os.replace
+
+        def _lock_dl_dir(src: Any, dst: Any) -> None:
+            if Path(src).name == "job-locked1":
+                raise err
+            orig_replace(src, dst)
+
+        with (
+            patch.object(storage_mod.os, "replace", side_effect=_lock_dl_dir),
+            patch.object(storage_mod.time, "sleep"),
+        ):
+            resp = client.post("/api/storage/purge-all")
+
+        assert resp.status_code == 409
+        assert raw_file.is_file()
+        assert col_file.is_file()
+        assert dl_file.is_file()
+        assert job_log.is_file()
+        assert client.get("/api/jobs/job-locked1").status_code == 200
+
+
+def test_delete_job_removes_managed_artifacts_and_preserves_broll_and_external_source(
+    tmp_path: Path,
+) -> None:
+    """DELETE /api/jobs/{job_id} deletes downloads/<job>, renders, covers, thumbs, and log."""
+    from src.web.jobs import ClipUIState, JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    downloads_dir = settings.resolve_path(settings.paths.downloads)
+    dl_file = downloads_dir / "job-del1" / "upload.mp4"
+    broll_file = downloads_dir / "broll" / "shared.mp4"
+    external_src = tmp_path / "external_source.mp4"
+    render_file = (
+        settings.resolve_path(settings.paths.output)
+        / "collections"
+        / "default"
+        / "job-del1_clip-01.mp4"
+    )
+    cover_file = (
+        settings.resolve_path(settings.paths.logs)
+        / "jobs"
+        / "covers"
+        / "job-del1"
+        / "clip-01.jpg"
+    )
+    thumb_file = (
+        settings.resolve_path(settings.paths.raw)
+        / "thumb_cache"
+        / "job-del1_clip-01.jpg"
+    )
+    for f in (dl_file, broll_file, external_src, render_file, cover_file, thumb_file):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"a" * 200)
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.delete("/api/jobs/job-missing").status_code == 404
+        assert client.delete("/api/jobs/bad..id").status_code == 400
+
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-del1")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            source_path=str(external_src),
+            transcript=rec.transcript,
+            candidates=[rec.candidates[0]],
+            clip_states={
+                "clip-01": ClipUIState(
+                    render_status="rendered",
+                    render_progress=100,
+                    cover_image_path=str(cover_file),
+                    render_result=ClipRenderResultInfo(
+                        output_path=str(render_file),
+                        duration_sec=3.0,
+                        encoder_used="libx264",
+                        file_size_bytes=200,
+                    ),
+                )
+            },
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+
+        # Active job is protected with 409
+        manager.register_pending_upload("job-del1")
+        assert client.delete("/api/jobs/job-del1").status_code == 409
+        manager.unregister_pending_upload("job-del1")
+
+        resp = client.delete("/api/jobs/job-del1")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["deleted_job_id"] == "job-del1"
+        assert body["freed_bytes"] > 0
+
+        assert not dl_file.exists()
+        assert not dl_file.parent.exists()
+        assert not render_file.exists()
+        assert not cover_file.exists()
+        assert not thumb_file.exists()
+        assert not (manager.jobs_dir / "job-del1.json").exists()
+        assert broll_file.is_file()
+        assert external_src.is_file()
+        assert client.get("/api/jobs/job-del1").status_code == 404
+
+
 def test_collection_delete_cleans_dangling_render_paths(tmp_path: Path) -> None:
     """DELETE /api/collections/{slug} deletes folder and clears dangling render_result refs."""
     settings = _make_storage_settings(tmp_path)
@@ -3695,7 +4044,7 @@ def test_collection_delete_cleans_dangling_render_paths(tmp_path: Path) -> None:
 
 
 def test_storage_winerror32_returns_409_not_500(tmp_path: Path) -> None:
-    """Locked file (WinError 32) retries 3x with 150ms backoff and returns HTTP 409."""
+    """Locked file (WinError 32) retries 6x with 250ms backoff and returns HTTP 409."""
     from src.web import storage as storage_mod
 
     settings = _make_storage_settings(tmp_path)
@@ -3718,9 +4067,9 @@ def test_storage_winerror32_returns_409_not_500(tmp_path: Path) -> None:
         assert "locked_files" in body
         assert len(body["locked_files"]) == 1
         assert body["locked_files"][0]["name"] == "busy.mp4"
-        assert mock_unlink.call_count == 4  # initial + 3 retries
-        assert mock_sleep.call_count == 3
-        mock_sleep.assert_called_with(0.15)
+        assert mock_unlink.call_count == 7  # initial + 6 retries
+        assert mock_sleep.call_count == 6
+        mock_sleep.assert_called_with(0.25)
 
 
 def test_ui_schema_structure_capabilities_and_conflicts(tmp_path: Path) -> None:
@@ -4168,3 +4517,631 @@ def test_raw_video_range_thumbnail_and_waveform_peaks(tmp_path: Path) -> None:
         )
         assert patch_resp.status_code == 200
         assert patch_resp.json()["layout_mode"] == "fit_blur_bg"
+
+
+def test_raw_video_filter_order_single_flight_encoder_and_timeout_503(
+    tmp_path: Path,
+) -> None:
+    """raw-video puts fps=30 before scale, uses hw_encoder, single-flights, and 503s on timeout."""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    import src.hw_encoder as hw_encoder_mod
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    src_mp4 = tmp_path / "source_4k120.mp4"
+    src_mp4.write_bytes(b"fake-video-src")
+
+    def _seed_job(manager: JobManager, job_id: str, start: float, end: float) -> str:
+        rec = _sample_analyze_result(tmp_path, job_id=job_id)
+        cand = rec.candidates[0].model_copy(update={"start": start, "end": end})
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            source_path=str(src_mp4),
+            transcript=rec.transcript,
+            candidates=[cand],
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+        return cand.clip_id
+
+    captured_cmds: list[list[str]] = []
+    captured_timeouts: list[float] = []
+    transcode_started = threading.Event()
+    allow_finish = threading.Event()
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            self.cmd = cmd
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+            captured_cmds.append(cmd)
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            captured_timeouts.append(float(timeout or 0.0))
+            transcode_started.set()
+            allow_finish.wait(timeout=3.0)
+            Path(self.cmd[-1]).write_bytes(b"mp4-proxy-bytes")
+            return b"", b""
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self) -> int:
+            return self.returncode
+
+    nvenc_sel = hw_encoder_mod.EncoderSelection(
+        codec="h264_nvenc",
+        is_hardware=True,
+        output_args=["-c:v", "h264_nvenc"],
+    )
+    sw_sel = hw_encoder_mod.EncoderSelection(
+        codec="libx264",
+        is_hardware=False,
+        output_args=["-c:v", "libx264"],
+    )
+
+    app = create_app(settings)
+    with (
+        patch.object(hw_encoder_mod, "probe_h264_encoder", return_value=nvenc_sel),
+        patch.object(subprocess, "Popen", side_effect=_FakeProc),
+        TestClient(app) as client,
+    ):
+        manager: JobManager = app.state.job_manager
+        clip_id = _seed_job(manager, "job-raw-nvenc", 0.0, 40.0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(manager.get_clip_raw_video_path, "job-raw-nvenc", clip_id)
+            assert transcode_started.wait(timeout=2.0)
+            f2 = pool.submit(manager.get_clip_raw_video_path, "job-raw-nvenc", clip_id)
+            time.sleep(0.05)
+            allow_finish.set()
+            p1, p2 = f1.result(timeout=3.0), f2.result(timeout=3.0)
+
+        assert p1 == p2
+        assert len(captured_cmds) == 1
+        cmd = captured_cmds[0]
+        vf_idx = cmd.index("-vf")
+        assert cmd[vf_idx + 1] == "fps=30,scale=-2:'min(720,ih)'"
+        assert "-r" not in cmd
+        cv_idx = cmd.index("-c:v")
+        assert cmd[cv_idx + 1 : cv_idx + 4] == ["h264_nvenc", "-preset", "p1"]
+        mf_idx = cmd.index("-movflags")
+        assert cmd[mf_idx + 1] == "+faststart"
+        assert captured_timeouts[0] == 120.0
+
+    # Verify software fallback args and HTTP 503 on TimeoutExpired
+    captured_cmds.clear()
+    captured_timeouts.clear()
+    allow_finish.set()
+
+    class _TimeoutProc(_FakeProc):
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            captured_timeouts.append(float(timeout or 0.0))
+            raise subprocess.TimeoutExpired(self.cmd, timeout=timeout or 0.0)
+
+    app2 = create_app(settings)
+    with (
+        patch.object(hw_encoder_mod, "probe_h264_encoder", return_value=sw_sel),
+        patch.object(subprocess, "Popen", side_effect=_TimeoutProc),
+        TestClient(app2) as client,
+    ):
+        manager2: JobManager = app2.state.job_manager
+        clip_id2 = _seed_job(manager2, "job-raw-timeout", 1.0, 11.0)
+        resp = client.get(f"/api/jobs/job-raw-timeout/clips/{clip_id2}/raw-video")
+        assert resp.status_code == 503
+        assert len(captured_cmds) == 1
+        sw_cmd = captured_cmds[0]
+        sw_cv_idx = sw_cmd.index("-c:v")
+        assert sw_cmd[sw_cv_idx + 1 : sw_cv_idx + 6] == [
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "24",
+        ]
+        assert captured_timeouts[0] == 90.0
+
+
+def test_duplicate_inflight_render_rejected_and_stable_video_version(tmp_path: Path) -> None:
+    """Duplicate POST /render returns 409 while active and completed render emits stable version."""
+    import src.pipeline as pipeline_mod
+    from src.contracts import RenderResult
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    out_mp4 = tmp_path / "rendered_clip.mp4"
+    render_started = threading.Event()
+    allow_finish = threading.Event()
+
+    def _blocking_render(
+        analyze_result: Any,
+        clip_ids: list[str] | None = None,
+        **_kw: Any,
+    ) -> list[RenderResult]:
+        render_started.set()
+        allow_finish.wait(timeout=3.0)
+        out_mp4.write_bytes(b"mp4-stable-bytes")
+        return [
+            RenderResult(
+                job_id=analyze_result.job_id,
+                clip_id=(clip_ids or ["clip-01"])[0],
+                output_path=str(out_mp4),
+                duration_sec=10.0,
+                encoder_used="libx264",
+                file_size_bytes=out_mp4.stat().st_size,
+            )
+        ]
+
+    app = create_app(settings)
+    with (
+        patch.object(pipeline_mod, "render_selected", side_effect=_blocking_render),
+        TestClient(app) as client,
+    ):
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-dup-render")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=rec.transcript,
+            candidates=[rec.candidates[0]],
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+        clip_id = rec.candidates[0].clip_id
+
+        first = client.post(f"/api/jobs/{jr.job_id}/render", json={"clip_ids": [clip_id]})
+        assert first.status_code == 202
+        assert render_started.wait(timeout=2.0)
+
+        dup = client.post(f"/api/jobs/{jr.job_id}/render", json={"clip_ids": [clip_id]})
+        assert dup.status_code == 409
+
+        allow_finish.set()
+        deadline = time.monotonic() + 5.0
+        clip_json: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            clip_json = client.get(f"/api/jobs/{jr.job_id}").json()["clips"][0]
+            if clip_json["render_status"] == "rendered":
+                break
+            time.sleep(0.02)
+
+        assert clip_json["render_status"] == "rendered"
+        rr1 = clip_json["render_result"]
+        assert isinstance(rr1["rendered_at"], str) and rr1["rendered_at"]
+        assert isinstance(rr1["mtime_ms"], int) and rr1["mtime_ms"] > 0
+
+        rr2 = client.get(f"/api/jobs/{jr.job_id}").json()["clips"][0]["render_result"]
+        assert rr2["rendered_at"] == rr1["rendered_at"]
+        assert rr2["mtime_ms"] == rr1["mtime_ms"]
+
+
+def test_purge_all_locked_raw_preserves_jobs_log_and_memory_cache(tmp_path: Path) -> None:
+    """purge-all returning 409 on locked raw file leaves logs/jobs/ and RAM cache untouched."""
+    from src.web import storage as storage_mod
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    raw_file = settings.resolve_path(settings.paths.raw) / "busy.mp4"
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_file.write_bytes(b"busy")
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-keep-on-409")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=rec.transcript,
+            candidates=[rec.candidates[0]],
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+        job_log = manager.jobs_dir / f"{jr.job_id}.json"
+        assert job_log.is_file()
+
+        err = PermissionError(13, "The process cannot access the file")
+        err.winerror = 32  # type: ignore[attr-defined]
+        orig_unlink = Path.unlink
+
+        def _selective_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self.name == "busy.mp4":
+                raise err
+            orig_unlink(self, *args, **kwargs)
+
+        with (
+            patch.object(Path, "unlink", _selective_unlink),
+            patch.object(storage_mod.time, "sleep"),
+        ):
+            resp = client.post("/api/storage/purge-all")
+
+        assert resp.status_code == 409
+        assert job_log.is_file()
+        assert client.get(f"/api/jobs/{jr.job_id}").status_code == 200
+
+
+
+def test_config_and_ui_schema_expose_remodel_and_api_modes(tmp_path: Path) -> None:
+    """/config and /api/ui-schema expose 10 languages, 3 api_modes, key flags, and 16:9."""
+    from src.config import AppSettings
+
+    cfg = AppSettings(
+        _env_file=None,
+        groq_api_key="gsk-present",
+        gemini_api_key="",
+        paths=PathsConfig(
+            downloads=tmp_path / "dl",
+            raw=tmp_path / "raw",
+            output=tmp_path / "out",
+            library=tmp_path / "lib",
+            clips=tmp_path / "out" / "clips",
+            final=tmp_path / "out" / "final",
+            logs=tmp_path / "out" / "logs",
+            music=tmp_path / "music",
+            credentials=tmp_path / "creds",
+            fonts=tmp_path / "fonts",
+            backgrounds=tmp_path / "bg",
+        ),
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        conf = client.get("/config")
+        assert conf.status_code == 200
+        cdata = conf.json()
+        assert cdata["api_modes"] == ["groq", "gemini", "both"]
+        assert cdata["groq_configured"] is True
+        assert cdata["gemini_configured"] is False
+        assert cdata["has_groq_key"] is True
+        assert cdata["has_gemini_key"] is False
+        assert len(cdata["supported_languages"]) == 10
+        assert "Hinglish" in cdata["supported_languages"]
+        assert "Japanese" in cdata["supported_languages"]
+        assert "Korean" in cdata["supported_languages"]
+        assert "Arabic" in cdata["supported_languages"]
+
+        schema_resp = client.get("/api/ui-schema")
+        assert schema_resp.status_code == 200
+        sdata = schema_resp.json()
+        assert sdata["api_modes"] == ["groq", "gemini", "both"]
+        assert len(sdata["supported_languages"]) == 10
+        assert sdata["capabilities"]["groq_configured"] is True
+        assert sdata["capabilities"]["gemini_configured"] is False
+        aspect_choices: list[str] = []
+        for opt in sdata["options"]:
+            if opt["key"] == "aspect_ratio":
+                aspect_choices = [c["value"] for c in opt["choices"]]
+        assert "16:9" in aspect_choices
+        assert {"9:16", "1:1", "4:5", "16:9"}.issubset(set(aspect_choices))
+
+
+def test_analyze_forwards_api_mode_and_create_options(tmp_path: Path) -> None:
+    """POST /api/analyze forwards api_mode and Create options into pipeline.analyze."""
+    import src.pipeline as pipeline_mod
+
+    settings = _make_storage_settings(tmp_path)
+    captured: list[dict[str, Any]] = []
+    done = threading.Event()
+
+    def _fake_analyze(source: str, custom_prompt: str | None = None, **kwargs: Any) -> Any:
+        captured.append({"source": source, "custom_prompt": custom_prompt, **kwargs})
+        done.set()
+        return _sample_analyze_result(tmp_path, job_id=kwargs.get("job_id") or "job-create-opts")
+
+    app = create_app(settings)
+    with (
+        patch.object(pipeline_mod, "analyze", side_effect=_fake_analyze),
+        TestClient(app) as client,
+    ):
+        resp = client.post(
+            "/api/analyze",
+            json={
+                "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "custom_prompt": "everytime he moves",
+                "api_mode": "gemini",
+                "clip_length_preset": "30-60",
+                "language": "Hinglish",
+                "genre": "Comedy",
+                "default_aspect_ratio": "16:9",
+                "default_preset": "minimal",
+            },
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        assert resp.json()["job"]["api_mode"] == "gemini"
+        assert resp.json()["job"]["clip_length_preset"] == "30-60"
+        assert resp.json()["job"]["language"] == "Hinglish"
+        assert resp.json()["job"]["genre"] == "Comedy"
+        assert resp.json()["job"]["default_aspect_ratio"] == "16:9"
+        assert resp.json()["job"]["default_preset"] == "minimal"
+        assert done.wait(timeout=5.0)
+
+        deadline = time.monotonic() + 5.0
+        job_data: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            job_data = client.get(f"/api/jobs/{job_id}").json()
+            if job_data["status"] in {"ready", "failed"}:
+                break
+            time.sleep(0.02)
+        assert job_data["status"] == "ready"
+        assert job_data["clips"][0]["aspect_ratio"] == "16:9"
+        assert job_data["clips"][0]["preset"] == "minimal"
+
+    assert len(captured) == 1
+    assert captured[0]["api_mode"] == "gemini"
+    assert captured[0]["min_duration_sec"] == 30.0
+    assert captured[0]["max_duration_sec"] == 60.0
+    assert captured[0]["language"] == "Hinglish"
+    assert captured[0]["genre"] == "Comedy"
+
+
+def test_manual_clip_create_delete_and_active_render_conflict(tmp_path: Path) -> None:
+    """POST /clips creates manual clips (201/400) and DELETE /clips enforces 200/404/409."""
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-manual-crud")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=rec.transcript,
+            candidates=[rec.candidates[0]],
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+
+        # Create manual clip (201)
+        created = client.post(
+            f"/api/jobs/{jr.job_id}/clips",
+            json={
+                "start_word_idx": 0,
+                "end_word_idx": 2,
+                "title": "My Manual Cut",
+                "aspect_ratio": "16:9",
+                "preset": "spotlight",
+            },
+        )
+        assert created.status_code == 201
+        manual_clip = created.json()["clip"]
+        assert manual_clip["is_manual"] is True
+        assert manual_clip["title"] == "My Manual Cut"
+        assert manual_clip["aspect_ratio"] == "16:9"
+        manual_id = manual_clip["clip_id"]
+
+        # Invalid word range (400)
+        bad_range = client.post(
+            f"/api/jobs/{jr.job_id}/clips",
+            json={"start_word_idx": 5, "end_word_idx": 1},
+        )
+        assert bad_range.status_code == 400
+
+        # Active rendering/queued clip delete returns 409
+        cur_job = manager.get_job(jr.job_id)
+        cur_state = cur_job.clip_states[manual_id]
+        rendering_states = {
+            **cur_job.clip_states,
+            manual_id: cur_state.model_copy(update={"render_status": "rendering"}),
+        }
+        manager._cache_put(
+            jr.job_id,
+            cur_job.model_copy(update={"clip_states": rendering_states}),
+        )
+        manager._active_render_scopes[jr.job_id] = {f"clip:{manual_id}"}
+        conflict = client.delete(f"/api/jobs/{jr.job_id}/clips/{manual_id}")
+        assert conflict.status_code == 409
+
+        # Idle clip delete returns 200
+        manager._active_render_scopes.pop(jr.job_id, None)
+        idle_states = {
+            **cur_job.clip_states,
+            manual_id: cur_state.model_copy(update={"render_status": "draft"}),
+        }
+        manager._cache_put(
+            jr.job_id,
+            cur_job.model_copy(update={"clip_states": idle_states}),
+        )
+        deleted = client.delete(f"/api/jobs/{jr.job_id}/clips/{manual_id}")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted_clip_id"] == manual_id
+
+        # Missing clip delete returns 404
+        missing = client.delete(f"/api/jobs/{jr.job_id}/clips/{manual_id}")
+        assert missing.status_code == 404
+
+
+def test_clip_suggestions_translate_and_hook_variants_api_mode_forwarding(tmp_path: Path) -> None:
+    """POST /suggestions, /translate, and /hook-variants forward api_mode and handle errors."""
+    import src.clip_coach as clip_coach_mod
+    from src.clip_coach import ClipImprovementReport, ClipSuggestionItem
+    from src.llm.base import LLMConfigError
+    from src.translator import TranslationResult
+    from src.web.jobs import JobRecord
+
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings)
+    sample_report = ClipImprovementReport(
+        overall_assessment="Strong opening moment.",
+        estimated_score_lift=10,
+        suggestions=[
+            ClipSuggestionItem(
+                category="hook",
+                impact="high",
+                title="Tighten hook",
+                suggestion="Use sharper copy.",
+                quick_action="apply_hook_banner",
+                suggested_value="WATCH THIS SECOND",
+            ),
+            ClipSuggestionItem(
+                category="pacing",
+                impact="medium",
+                title="Enable punch zoom",
+                suggestion="Keep energy high.",
+                quick_action="enable_punch_zoom",
+            ),
+            ClipSuggestionItem(
+                category="seo",
+                impact="low",
+                title="Update tags",
+                suggestion="Add niche tags.",
+                quick_action="apply_hashtags",
+                suggested_value="#shorts #tips #video",
+            ),
+        ],
+    )
+
+    with TestClient(app) as client:
+        manager: JobManager = app.state.job_manager
+        rec = _sample_analyze_result(tmp_path, job_id="job-coach-api")
+        jr = JobRecord(
+            job_id=rec.job_id,
+            status="ready",
+            stage="ready",
+            progress=100,
+            transcript=rec.transcript,
+            candidates=[rec.candidates[0]],
+        )
+        manager._cache_put(jr.job_id, jr)
+        manager._persist_job(jr)
+        clip_id = rec.candidates[0].clip_id
+
+        # 1. /suggestions forwards api_mode and persists improvement_report
+        with patch.object(
+            clip_coach_mod, "generate_clip_improvements", return_value=sample_report
+        ) as mock_coach:
+            resp = client.post(
+                f"/api/jobs/{jr.job_id}/clips/{clip_id}/suggestions",
+                json={"api_mode": "groq"},
+            )
+        assert resp.status_code == 200
+        assert resp.json()["improvement_report"]["estimated_score_lift"] == 10
+        assert mock_coach.call_args.kwargs["api_mode"] == "groq"
+        persisted = client.get(f"/api/jobs/{jr.job_id}").json()["clips"][0]
+        assert persisted["improvement_report"]["estimated_score_lift"] == 10
+
+        # 2. /suggestions returns 503 on LLMConfigError
+        with patch.object(
+            clip_coach_mod,
+            "generate_clip_improvements",
+            side_effect=LLMConfigError("GEMINI_API_KEY missing"),
+        ):
+            err_resp = client.post(
+                f"/api/jobs/{jr.job_id}/clips/{clip_id}/suggestions",
+                json={"api_mode": "gemini"},
+            )
+        assert err_resp.status_code == 503
+
+        # 3. /translate forwards api_mode
+        import src.web.jobs as jobs_mod
+
+        fake_tr = TranslationResult(
+            target_language="Hinglish",
+            title="Translated",
+            hook_banner="YEH DEKHO",
+            words=rec.candidates[0].words,
+            transcript_text=rec.candidates[0].transcript_text,
+            phrases_translated=1,
+        )
+        with patch.object(jobs_mod, "translate_clip", return_value=fake_tr) as mock_tr:
+            tr_resp = client.post(
+                f"/api/jobs/{jr.job_id}/clips/{clip_id}/translate",
+                json={"target_language": "Hinglish", "api_mode": "gemini"},
+            )
+        assert tr_resp.status_code == 200
+        assert mock_tr.call_args.kwargs["api_mode"] == "gemini"
+
+        # 4. /hook-variants forwards api_mode
+        from src.hook_variants import HookVariantBatch, HookVariantItem
+
+        class _FakeHookProvider:
+            def generate_structured(self, **_kw: Any) -> Any:
+                return HookVariantBatch(
+                    variants=[
+                        HookVariantItem(
+                            style="Contrarian",
+                            hook_banner="STOP DOING THIS",
+                            title="Why Everyone Gets This Wrong",
+                        ),
+                        HookVariantItem(
+                            style="Curiosity Gap",
+                            hook_banner="NOBODY TELLS YOU",
+                            title="The Hidden Editing Trick",
+                        ),
+                        HookVariantItem(
+                            style="Outcome-First",
+                            hook_banner="DOUBLE YOUR RETENTION",
+                            title="How This Cut Doubled Views",
+                        ),
+                    ]
+                )
+
+        with patch("src.api_router.resolve_llm_provider", return_value=_FakeHookProvider()) as mr:
+            hv_resp = client.post(
+                f"/api/jobs/{jr.job_id}/clips/{clip_id}/hook-variants",
+                json={"api_mode": "groq"},
+            )
+        assert hv_resp.status_code == 200
+        assert mr.call_args.kwargs["api_mode"] == "groq"
+
+
+def test_static_assets_and_remodel_dom_ids_without_banned_tokens(tmp_path: Path) -> None:
+    """Verify logo.svg, yeah-baby-preview.png, new DOM IDs, pure preview img, no banned tokens."""
+    import re
+
+    static_root = Path(__file__).resolve().parent.parent / "src" / "web" / "static"
+    settings = _make_storage_settings(tmp_path)
+    app = create_app(settings, static_dir=static_root)
+
+    with TestClient(app) as client:
+        logo_resp = client.get("/static/logo.svg")
+        assert logo_resp.status_code == 200
+        assert "<svg" in logo_resp.text
+
+        img_resp = client.get("/static/yeah-baby-preview.png")
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"].startswith("image/png")
+        assert len(img_resp.content) > 1000
+
+    html = (static_root / "index.html").read_text(encoding="utf-8")
+    css = (static_root / "styles.css").read_text(encoding="utf-8")
+    js = (static_root / "app.js").read_text(encoding="utf-8")
+
+    for required_id in (
+        'id="apiModeGroqBtn"',
+        'id="apiModeGeminiBtn"',
+        'id="apiModeBothBtn"',
+        'id="createConfigCard"',
+        'id="selectionClipBar"',
+        'id="storagePopover"',
+        'id="storageDownloadsJobsMb"',
+        'id="storageDownloadsBrollMb"',
+        'id="analyzeBtn"',
+    ):
+        assert required_id in html, f"Missing {required_id} in index.html"
+
+    # Pure preview img inside create-preview-box (zero overlays)
+    box_start = html.index('class="create-preview-box"')
+    box_end = html.index("</div>", box_start)
+    box_snippet = html[box_start:box_end]
+    assert "/static/yeah-baby-preview.png" in box_snippet
+    assert "<img" in box_snippet
+    assert "<button" not in box_snippet and "<span" not in box_snippet and "<p" not in box_snippet
+
+    combined = f"{html}\n{css}\n{js}".lower()
+    for banned in ("backdrop-filter", "cdn.tailwindcss", "<video controls", "<audio controls"):
+        assert banned not in combined, f"Banned token {banned!r} found in static UI"
+    for banned_color in ("indigo", "violet", "purple", "fuchsia"):
+        assert not re.search(rf"\b{banned_color}\b", combined), f"Banned color {banned_color}"

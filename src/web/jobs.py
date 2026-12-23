@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -17,7 +18,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -81,19 +82,54 @@ from src.translator import (
 )
 from src.web.storage import (
     DEFAULT_COLLECTION,
+    MAX_UNLINK_RETRIES,
+    UNLINK_RETRY_BACKOFF_SEC,
+    StorageLockedError,
     StorageValidationError,
+    bytes_to_mb,
+    delete_directory_with_retry,
+    get_broll_dir,
     get_collection_dir,
+    is_path_within,
+    unlink_with_retry,
     validate_collection_slug,
 )
 
 logger = logging.getLogger(__name__)
 
+ApiMode = Literal["groq", "gemini", "both"]
+StudioAspectRatio = Literal["9:16", "1:1", "4:5", "16:9"]
+
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_BRAND_NAME_RE = re.compile(r"[^a-z0-9_-]+")
+_MANUAL_CLIP_ID_RE = re.compile(r"^manual-(\d+)$")
 _VALID_LAYOUT_MODES = frozenset(
     {"auto", "fit_blur_bg", "single", "split", "screenshare", "retention_split"}
 )
-_VALID_ASPECT_RATIOS = frozenset({"9:16", "1:1", "4:5"})
+_VALID_ASPECT_RATIOS = frozenset({"9:16", "1:1", "4:5", "16:9"})
+_CANDIDATE_ASPECT_RATIOS = frozenset(get_args(AspectRatio))
+_VALID_API_MODES = frozenset({"groq", "gemini", "both"})
+_CLIP_LENGTH_PRESET_ALIASES: dict[str, tuple[str, float | None, float | None]] = {
+    "all": ("all", None, None),
+    "auto": ("all", None, None),
+    "short": ("short", 5.0, 30.0),
+    "<30s": ("short", 5.0, 30.0),
+    "< 30s": ("short", 5.0, 30.0),
+    "0-30": ("short", 5.0, 30.0),
+    "0-30s": ("short", 5.0, 30.0),
+    "30-60": ("30-60", 30.0, 60.0),
+    "30-60s": ("30-60", 30.0, 60.0),
+    "30–60": ("30-60", 30.0, 60.0),
+    "30–60s": ("30-60", 30.0, 60.0),
+    "60-90": ("60-90", 60.0, 90.0),
+    "60-90s": ("60-90", 60.0, 90.0),
+    "60–90": ("60-90", 60.0, 90.0),
+    "60–90s": ("60-90", 60.0, 90.0),
+    "90-180": ("90-180", 90.0, 180.0),
+    "90-180s": ("90-180", 90.0, 180.0),
+    "90–180": ("90-180", 90.0, 180.0),
+    "90–180s": ("90-180", 90.0, 180.0),
+}
 _VALID_EXPORT_QUALITIES = frozenset({"1080p30", "1080p60", "4k30"})
 _VALID_RENDER_STATUSES = frozenset({"idle", "queued", "rendering", "rendered", "failed"})
 _VALID_UPLOAD_STATUSES = frozenset({"idle", "uploading", "uploaded", "failed"})
@@ -134,6 +170,23 @@ class JobValidationError(ValueError):
 
 class NoRenderedClipsError(JobValidationError):
     """Raised when batch export is requested for a job without selected rendered clips."""
+
+
+class RawPreviewTimeoutError(RuntimeError):
+    """Raised when transcoding an uncaptioned raw preview segment times out."""
+
+
+class RenderConflictError(RuntimeError):
+    """Raised when a render is requested for clip(s) already queued or rendering."""
+
+
+def _file_mtime_ms(path_str: str | None) -> int | None:
+    if not path_str:
+        return None
+    try:
+        return int(Path(path_str).stat().st_mtime_ns // 1_000_000)
+    except OSError:
+        return None
 
 
 def resolve_max_parallel_jobs(settings: AppSettings | None = None) -> int:
@@ -594,6 +647,119 @@ def normalize_collection_slug(raw: Any) -> str:
         raise JobValidationError(str(exc)) from exc
 
 
+def normalize_api_mode(raw: Any, *, default: ApiMode = "both") -> ApiMode:
+    """Validate and normalize ``api_mode`` (``'groq'``, ``'gemini'``, or ``'both'``)."""
+    if raw is not None and not isinstance(raw, str):
+        raise JobValidationError("api_mode must be 'groq', 'gemini', or 'both'.")
+    try:
+        from src.api_router import normalize_api_mode as router_normalize_api_mode
+    except ImportError:
+        router_normalize_api_mode = None
+    if router_normalize_api_mode is not None:
+        try:
+            return router_normalize_api_mode(raw, default=default)
+        except ValueError as exc:
+            raise JobValidationError(str(exc)) from exc
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned not in _VALID_API_MODES:
+        raise JobValidationError(
+            f"Unsupported api_mode {raw!r}; expected 'groq', 'gemini', or 'both'."
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def normalize_clip_length_preset(raw: Any) -> str:
+    """Validate and canonicalize ``clip_length_preset`` into a known preset token."""
+    if raw is None:
+        return "all"
+    if not isinstance(raw, str):
+        raise JobValidationError("clip_length_preset must be a string.")
+    cleaned = " ".join(raw.strip().lower().split())
+    if not cleaned:
+        return "all"
+    entry = _CLIP_LENGTH_PRESET_ALIASES.get(cleaned)
+    if entry is None:
+        raise JobValidationError(
+            f"Unsupported clip_length_preset {raw!r}; expected one of: "
+            "all, short (<30s), 30-60, 60-90, 90-180."
+        )
+    return entry[0]
+
+
+def resolve_clip_duration_bounds(
+    clip_length_preset: Any = None,
+    min_duration_sec: Any = None,
+    max_duration_sec: Any = None,
+) -> tuple[str, float | None, float | None]:
+    """Resolve canonical ``(preset, min_duration_sec, max_duration_sec)`` bounds."""
+    preset = normalize_clip_length_preset(clip_length_preset)
+    min_val = _normalize_optional_float_bound(
+        min_duration_sec, field_name="min_duration_sec", allow_zero=True
+    )
+    max_val = _normalize_optional_float_bound(
+        max_duration_sec, field_name="max_duration_sec", allow_zero=False
+    )
+    if min_val is None and max_val is None:
+        _, preset_min, preset_max = _CLIP_LENGTH_PRESET_ALIASES[preset]
+        min_val, max_val = preset_min, preset_max
+    if min_val is not None and max_val is not None and max_val <= min_val:
+        raise JobValidationError(
+            f"max_duration_sec ({max_val}) must be greater than min_duration_sec ({min_val})."
+        )
+    return preset, min_val, max_val
+
+
+def normalize_default_aspect_ratio(
+    raw: Any,
+    *,
+    default: StudioAspectRatio = "9:16",
+) -> StudioAspectRatio:
+    """Validate optional default aspect ratio for a job or manual clip."""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise JobValidationError("aspect_ratio must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    if cleaned not in _VALID_ASPECT_RATIOS:
+        valid_ratios = sorted(_VALID_ASPECT_RATIOS)
+        raise JobValidationError(
+            f"Invalid aspect_ratio {cleaned!r}; expected one of {valid_ratios}"
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def normalize_default_preset(raw: Any, *, default: str = "spotlight") -> str:
+    """Validate optional BrandKit preset name against path traversal."""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise JobValidationError("preset must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    if "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise JobValidationError("Invalid preset name.")
+    return cleaned
+
+
+def normalize_optional_label(raw: Any, *, field_name: str) -> str | None:
+    """Normalize optional metadata string (``None``, blank, or ``'auto'`` -> ``None``)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise JobValidationError(f"{field_name} must be a string or null.")
+    cleaned = " ".join(raw.split())
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return cleaned
+
+
 def _is_safe_disk_library_filename(raw: Any, allowed_extensions: frozenset[str]) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -621,6 +787,7 @@ class ClipRenderResultInfo(BaseModel):
     encoder_used: str = ""
     file_size_bytes: int = Field(default=0, ge=0)
     video_url: str = ""
+    rendered_at: str | None = None
     cover_image_path: str | None = None
     quality_warnings: list[str] = Field(default_factory=list)
     audio_duration_sec: float | None = Field(default=None, ge=0.0)
@@ -638,7 +805,7 @@ class ClipUIState(BaseModel):
     layout_mode: Literal[
         "auto", "fit_blur_bg", "single", "split", "screenshare", "retention_split"
     ] = "auto"
-    aspect_ratio: AspectRatio = "9:16"
+    aspect_ratio: StudioAspectRatio = "9:16"
     retention_background: str | None = None
     jump_cuts_enabled: bool = True
     broll_enabled: bool = True
@@ -661,6 +828,8 @@ class ClipUIState(BaseModel):
     custom_audio_volume: float = Field(default=1.0, ge=0.0, le=_MAX_CUSTOM_AUDIO_VOLUME)
     custom_audio_duration_sec: float | None = Field(default=None, ge=0.0)
     curation_mode: CurationMode = "speech"
+    is_manual: bool = False
+    improvement_report: dict[str, Any] | None = None
     needs_rerender: bool = False
     render_status: Literal["idle", "queued", "rendering", "rendered", "failed"] = "idle"
     render_progress: int = Field(default=0, ge=0, le=100)
@@ -808,6 +977,14 @@ class JobRecord(BaseModel):
     vision_curation_mode: VisionCurationMode = "auto"
     resolved_curation_mode: ResolvedCurationMode | None = None
     collection: str = DEFAULT_COLLECTION
+    api_mode: ApiMode = "both"
+    clip_length_preset: str = "all"
+    min_duration_sec: float | None = None
+    max_duration_sec: float | None = None
+    language: str | None = None
+    genre: str | None = None
+    default_aspect_ratio: StudioAspectRatio = "9:16"
+    default_preset: str = "spotlight"
     imported_audio_path: str | None = None
     imported_audio_duration_sec: float | None = Field(default=None, ge=0.0)
     created_at: str = Field(default_factory=_utc_now_iso)
@@ -980,6 +1157,8 @@ class JobRecord(BaseModel):
                 "encoder_used": state.render_result.encoder_used,
                 "file_size_bytes": state.render_result.file_size_bytes,
                 "video_url": video_url,
+                "rendered_at": state.render_result.rendered_at,
+                "mtime_ms": _file_mtime_ms(state.render_result.output_path),
                 "cover_image_path": state.render_result.cover_image_path,
                 "quality_warnings": list(state.render_result.quality_warnings),
                 "audio_duration_sec": state.render_result.audio_duration_sec,
@@ -1069,6 +1248,10 @@ class JobRecord(BaseModel):
             "resolved_curation_mode": clip.resolved_curation_mode or self.resolved_curation_mode,
             "signals_used": list(clip.signals_used),
             "signal_evidence": clip.signal_evidence,
+            "is_manual": bool(getattr(clip, "is_manual", False) or state.is_manual),
+            "improvement_report": (
+                dict(state.improvement_report) if state.improvement_report is not None else None
+            ),
             "quality_warnings": (
                 list(state.render_result.quality_warnings)
                 if state.render_result is not None
@@ -1111,6 +1294,14 @@ class JobRecord(BaseModel):
             "vision_curation_mode": self.vision_curation_mode,
             "resolved_curation_mode": self.resolved_curation_mode,
             "collection": self.collection,
+            "api_mode": self.api_mode,
+            "clip_length_preset": self.clip_length_preset,
+            "min_duration_sec": self.min_duration_sec,
+            "max_duration_sec": self.max_duration_sec,
+            "language": self.language,
+            "genre": self.genre,
+            "default_aspect_ratio": self.default_aspect_ratio,
+            "default_preset": self.default_preset,
             "imported_audio_path": self.imported_audio_path,
             "imported_audio_duration_sec": self.imported_audio_duration_sec,
             "active_parallel_renders": active_parallel_renders,
@@ -1153,6 +1344,14 @@ class JobRecord(BaseModel):
             "vision_curation_mode": self.vision_curation_mode,
             "resolved_curation_mode": self.resolved_curation_mode,
             "collection": self.collection,
+            "api_mode": self.api_mode,
+            "clip_length_preset": self.clip_length_preset,
+            "min_duration_sec": self.min_duration_sec,
+            "max_duration_sec": self.max_duration_sec,
+            "language": self.language,
+            "genre": self.genre,
+            "default_aspect_ratio": self.default_aspect_ratio,
+            "default_preset": self.default_preset,
             "imported_audio_path": self.imported_audio_path,
             "imported_audio_duration_sec": self.imported_audio_duration_sec,
             "clips_count": len(self.candidates),
@@ -1330,10 +1529,22 @@ class JobRecord(BaseModel):
             hook_line = str(raw_clip.get("hook_line") or hook_banner)
 
             raw_aspect = str(raw_clip.get("aspect_ratio") or "9:16").strip()
-            aspect_ratio: AspectRatio = (
+            aspect_ratio: StudioAspectRatio = (
                 raw_aspect  # type: ignore[assignment]
                 if raw_aspect in _VALID_ASPECT_RATIOS
                 else "9:16"
+            )
+            candidate_aspect_ratio: AspectRatio = (
+                aspect_ratio  # type: ignore[assignment]
+                if aspect_ratio in _CANDIDATE_ASPECT_RATIOS
+                else "9:16"
+            )
+            raw_is_manual = bool(raw_clip.get("is_manual", False))
+            raw_improvement_report = raw_clip.get("improvement_report")
+            improvement_report = (
+                dict(raw_improvement_report)
+                if isinstance(raw_improvement_report, dict)
+                else None
             )
             retention_background = _is_safe_disk_library_filename(
                 raw_clip.get("retention_background"), ALLOWED_BACKGROUND_EXTENSIONS
@@ -1373,6 +1584,7 @@ class JobRecord(BaseModel):
                 if file_size <= 0 and Path(out_path).is_file():
                     file_size = Path(out_path).stat().st_size
                 rr_cover = raw_rr.get("cover_image_path")
+                rr_rendered_at = raw_rr.get("rendered_at")
                 render_result = ClipRenderResultInfo(
                     output_path=out_path,
                     duration_sec=float(raw_rr.get("duration_sec") or 0.0),
@@ -1381,6 +1593,11 @@ class JobRecord(BaseModel):
                     video_url=(
                         str(raw_rr.get("video_url") or "")
                         or f"/api/jobs/{job_id}/clips/{clip_id}/video"
+                    ),
+                    rendered_at=(
+                        str(rr_rendered_at).strip() or None
+                        if rr_rendered_at is not None
+                        else None
                     ),
                     cover_image_path=str(rr_cover) if rr_cover else None,
                     quality_warnings=[
@@ -1395,6 +1612,10 @@ class JobRecord(BaseModel):
                 render_result.cover_image_path if render_result is not None else None
             )
             cover_image_path = str(raw_cover).strip() or None if raw_cover is not None else None
+
+            extra_candidate_kwargs: dict[str, Any] = {}
+            if "is_manual" in ClipCandidate.model_fields:
+                extra_candidate_kwargs["is_manual"] = raw_is_manual
 
             candidate = ClipCandidate(
                 clip_id=clip_id,
@@ -1416,7 +1637,7 @@ class JobRecord(BaseModel):
                 keep_intervals=keep_intervals,
                 transcript_text=c_text,
                 words=c_words,
-                aspect_ratio=aspect_ratio,
+                aspect_ratio=candidate_aspect_ratio,
                 retention_background=retention_background,
                 punch_zoom_enabled=punch_zoom_enabled,
                 profanity_bleep_enabled=profanity_bleep_enabled,
@@ -1450,6 +1671,7 @@ class JobRecord(BaseModel):
                     if raw_clip.get("signal_evidence") is not None
                     else None
                 ),
+                **extra_candidate_kwargs,
             )
             candidates.append(candidate)
 
@@ -1510,6 +1732,8 @@ class JobRecord(BaseModel):
                 custom_audio_volume=custom_audio_volume,
                 custom_audio_duration_sec=custom_audio_duration_sec,
                 curation_mode=clip_curation_mode,
+                is_manual=raw_is_manual,
+                improvement_report=improvement_report,
                 needs_rerender=needs_rerender,
                 render_status=render_status,  # type: ignore[arg-type]
                 render_progress=int(raw_clip.get("render_progress") or 0),
@@ -1580,6 +1804,34 @@ class JobRecord(BaseModel):
             collection = normalize_collection_slug(data.get("collection"))
         except JobValidationError:
             collection = DEFAULT_COLLECTION
+        try:
+            api_mode = normalize_api_mode(data.get("api_mode"))
+        except JobValidationError:
+            api_mode = "both"
+        try:
+            clip_length_preset, min_duration_sec, max_duration_sec = resolve_clip_duration_bounds(
+                data.get("clip_length_preset"),
+                data.get("min_duration_sec"),
+                data.get("max_duration_sec"),
+            )
+        except JobValidationError:
+            clip_length_preset, min_duration_sec, max_duration_sec = "all", None, None
+        try:
+            language = normalize_optional_label(data.get("language"), field_name="language")
+        except JobValidationError:
+            language = None
+        try:
+            genre = normalize_optional_label(data.get("genre"), field_name="genre")
+        except JobValidationError:
+            genre = None
+        try:
+            default_aspect_ratio = normalize_default_aspect_ratio(data.get("default_aspect_ratio"))
+        except JobValidationError:
+            default_aspect_ratio = "9:16"
+        try:
+            default_preset = normalize_default_preset(data.get("default_preset"))
+        except JobValidationError:
+            default_preset = "spotlight"
 
         return cls(
             job_id=job_id,
@@ -1606,6 +1858,14 @@ class JobRecord(BaseModel):
             vision_curation_mode=vision_curation_mode,
             resolved_curation_mode=resolved_curation_mode,
             collection=collection,
+            api_mode=api_mode,
+            clip_length_preset=clip_length_preset,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+            language=language,
+            genre=genre,
+            default_aspect_ratio=default_aspect_ratio,
+            default_preset=default_preset,
             imported_audio_path=imported_audio_path,
             imported_audio_duration_sec=imported_audio_duration_sec,
             created_at=str(data.get("created_at") or _utc_now_iso()),
@@ -1901,6 +2161,17 @@ def _parse_word_edits(updates: dict[str, Any]) -> list[tuple[int, str]]:
     return edits
 
 
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """Return True if ``fn`` accepts keyword argument ``name`` or ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def _is_clip_rendered(state: ClipUIState) -> bool:
     """Return True when a clip already has a completed render or stored MP4."""
     return state.render_status == "rendered" or state.render_result is not None
@@ -1927,6 +2198,9 @@ class JobManager:
         self._active_jobs: dict[str, str] = {}
         self._active_render_scopes: dict[str, set[str]] = {}
         self._active_futures: dict[str, set[Future[Any]]] = {}
+        self._pending_uploads: set[str] = set()
+        self._pending_deletes: set[str] = set()
+        self._raw_preview_locks: dict[str, threading.Lock] = {}
         self._subscribers: dict[
             str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]
         ] = {}
@@ -2152,9 +2426,25 @@ class JobManager:
                         cancelled += 1
         return cancelled
 
+    def register_pending_upload(self, job_id: str) -> None:
+        """Reserve ``job_id`` while request uploads stream into ``downloads/<job_id>/``."""
+        if not _is_safe_job_id(job_id):
+            raise JobValidationError(f"Invalid job_id: {job_id!r}")
+        with self._lock:
+            self._pending_uploads.add(job_id)
+
+    def unregister_pending_upload(self, job_id: str) -> None:
+        """Release a pending upload reservation after persistence or failure cleanup."""
+        with self._lock:
+            self._pending_uploads.discard(job_id)
+
+    def known_in_memory_job_ids(self) -> set[str]:
+        """Return all job IDs held in RAM, active execution, or pending upload without disk I/O."""
+        with self._lock:
+            return set(self._jobs) | set(self._active_jobs) | set(self._pending_uploads)
+
     def clean_dangling_render_paths(self, deleted_root: Path) -> int:
         """Clear ``render_result`` references pointing inside ``deleted_root``."""
-        root_resolved = deleted_root.resolve()
         cleaned = 0
 
         with self._lock:
@@ -2173,35 +2463,23 @@ class JobManager:
                 for cid, st in record.clip_states.items():
                     updates: dict[str, Any] = {}
                     rr = st.render_result
-                    if rr is not None and rr.output_path:
-                        try:
-                            out_resolved = Path(rr.output_path).resolve()
-                        except OSError:
-                            out_resolved = None
-                        if out_resolved is not None and (
-                            out_resolved == root_resolved
-                            or out_resolved.is_relative_to(root_resolved)
-                        ):
-                            updates.update(
-                                {
-                                    "render_status": "idle",
-                                    "render_progress": 0,
-                                    "render_error": None,
-                                    "render_result": None,
-                                    "needs_rerender": False,
-                                }
-                            )
-                            cleaned += 1
-                    if st.cover_image_path:
-                        try:
-                            cover_resolved = Path(st.cover_image_path).resolve()
-                        except OSError:
-                            cover_resolved = None
-                        if cover_resolved is not None and (
-                            cover_resolved == root_resolved
-                            or cover_resolved.is_relative_to(root_resolved)
-                        ):
-                            updates["cover_image_path"] = None
+                    if rr is not None and rr.output_path and is_path_within(
+                        Path(rr.output_path), deleted_root
+                    ):
+                        updates.update(
+                            {
+                                "render_status": "idle",
+                                "render_progress": 0,
+                                "render_error": None,
+                                "render_result": None,
+                                "needs_rerender": False,
+                            }
+                        )
+                        cleaned += 1
+                    if st.cover_image_path and is_path_within(
+                        Path(st.cover_image_path), deleted_root
+                    ):
+                        updates["cover_image_path"] = None
                     if updates:
                         new_states[cid] = st.model_copy(update=updates)
                         changed = True
@@ -2217,6 +2495,170 @@ class JobManager:
         """Clear all cached jobs from RAM (used after storage purge-all)."""
         with self._lock:
             self._jobs.clear()
+
+    def delete_job(
+        self,
+        job_id: str,
+        *,
+        max_retries: int = MAX_UNLINK_RETRIES,
+        backoff_sec: float = UNLINK_RETRY_BACKOFF_SEC,
+    ) -> dict[str, Any]:
+        """Delete a non-active job, its ``downloads/<job_id>/`` folder, renders, and log.
+
+        Never deletes ``settings.broll.cache_dir``, protected library paths, or external
+        ``source_path`` files outside ``downloads/<job_id>/``. Keeps the job log and RAM
+        cache intact if any managed file remains locked (raises ``StorageLockedError``).
+        """
+        if not _is_safe_job_id(job_id):
+            raise JobValidationError(f"Invalid job_id: {job_id!r}")
+
+        with self._lock:
+            if (
+                job_id in self._active_jobs
+                or job_id in self._pending_uploads
+                or job_id in self._pending_deletes
+                or bool(self._active_futures.get(job_id))
+                or bool(self._active_render_scopes.get(job_id))
+            ):
+                raise RenderConflictError(
+                    f"Cannot delete job {job_id!r} while it has active work or pending uploads."
+                )
+            job_log_path = self._job_file_path(job_id)
+            record = self._jobs.get(job_id) or self._load_job_from_disk(job_id)
+            if record is None and not job_log_path.is_file():
+                raise JobNotFoundError(f"Job not found: {job_id}")
+            self._pending_deletes.add(job_id)
+
+        try:
+            deleted_files = 0
+            freed_bytes = 0
+            locked_files: list[dict[str, str]] = []
+            broll_dir = get_broll_dir(self.settings)
+
+            job_download_dir = self.downloads_dir / job_id
+            if (
+                job_download_dir.exists()
+                and is_path_within(job_download_dir, self.downloads_dir, strict=True)
+                and not is_path_within(job_download_dir, broll_dir)
+                and not is_path_within(broll_dir, job_download_dir)
+            ):
+                d_files, f_bytes, locks = delete_directory_with_retry(
+                    job_download_dir,
+                    remove_root=True,
+                    max_retries=max_retries,
+                    backoff_sec=backoff_sec,
+                )
+                deleted_files += d_files
+                freed_bytes += f_bytes
+                locked_files.extend(locks)
+
+            covers_root = self.jobs_dir / "covers"
+            covers_dir = covers_root / job_id
+            if covers_dir.exists() and is_path_within(covers_dir, covers_root, strict=True):
+                d_files, f_bytes, locks = delete_directory_with_retry(
+                    covers_dir,
+                    remove_root=True,
+                    max_retries=max_retries,
+                    backoff_sec=backoff_sec,
+                )
+                deleted_files += d_files
+                freed_bytes += f_bytes
+                locked_files.extend(locks)
+
+            if record is not None:
+                safe_collection = validate_collection_slug(record.collection or DEFAULT_COLLECTION)
+                allowed_roots = (
+                    self.settings.resolve_path(self.settings.paths.output),
+                    get_collection_dir(self.settings, safe_collection),
+                    covers_dir,
+                )
+                seen_files: set[Path] = set()
+                artifact_paths: list[str | None] = []
+                for clip in record.candidates:
+                    artifact_paths.append(clip.cover_image_path)
+                for st in record.clip_states.values():
+                    artifact_paths.append(st.cover_image_path)
+                    if st.render_result is not None:
+                        artifact_paths.append(st.render_result.output_path)
+                        artifact_paths.append(st.render_result.cover_image_path)
+                for raw_path in artifact_paths:
+                    if not raw_path:
+                        continue
+                    try:
+                        target = Path(raw_path).resolve()
+                    except OSError:
+                        continue
+                    if target in seen_files or not target.is_file():
+                        continue
+                    if is_path_within(target, broll_dir):
+                        continue
+                    if not any(is_path_within(target, root) for root in allowed_roots):
+                        continue
+                    seen_files.add(target)
+                    try:
+                        freed_bytes += unlink_with_retry(
+                            target, max_retries=max_retries, backoff_sec=backoff_sec
+                        )
+                        deleted_files += 1
+                    except StorageLockedError as exc:
+                        locked_files.extend(exc.locked_files)
+                    except OSError as exc:
+                        locked_files.append(
+                            {"path": str(target), "name": target.name, "reason": str(exc)}
+                        )
+
+            thumb_dir = self.settings.resolve_path(self.settings.paths.raw) / "thumb_cache"
+            if thumb_dir.is_dir():
+                for thumb_path in thumb_dir.glob(f"{job_id}_*.jpg"):
+                    if not is_path_within(thumb_path, thumb_dir, strict=True):
+                        continue
+                    try:
+                        freed_bytes += unlink_with_retry(
+                            thumb_path, max_retries=max_retries, backoff_sec=backoff_sec
+                        )
+                        deleted_files += 1
+                    except StorageLockedError as exc:
+                        locked_files.extend(exc.locked_files)
+                    except OSError as exc:
+                        locked_files.append(
+                            {
+                                "path": str(thumb_path),
+                                "name": thumb_path.name,
+                                "reason": str(exc),
+                            }
+                        )
+
+            if locked_files:
+                raise StorageLockedError(
+                    f"Some files for job '{job_id}' are currently locked.",
+                    locked_files=locked_files,
+                )
+
+            freed_bytes += unlink_with_retry(
+                job_log_path, max_retries=max_retries, backoff_sec=backoff_sec
+            )
+            deleted_files += 1
+
+            with self._lock:
+                self._jobs.pop(job_id, None)
+                self._raw_preview_locks.pop(job_id, None)
+                subs = list(self._subscribers.pop(job_id, ()))
+            for loop, queue in subs:
+                try:
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+                except RuntimeError:
+                    pass
+
+            return {
+                "deleted_job_id": job_id,
+                "deleted_files": deleted_files,
+                "freed_bytes": freed_bytes,
+                "freed_mb": bytes_to_mb(freed_bytes),
+            }
+        finally:
+            with self._lock:
+                self._pending_deletes.discard(job_id)
 
     def get_job(self, job_id: str) -> JobRecord:
         """Return ``JobRecord`` from LRU RAM cache or lazy-load it from disk."""
@@ -2321,6 +2763,14 @@ class JobManager:
         multimodal_mode: MultimodalMode | None = None,
         vision_curation_mode: VisionCurationMode = "auto",
         collection: str = DEFAULT_COLLECTION,
+        api_mode: str | None = None,
+        clip_length_preset: str | None = None,
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
+        language: str | None = None,
+        genre: str | None = None,
+        default_aspect_ratio: str | None = None,
+        default_preset: str | None = None,
     ) -> JobRecord:
         """Create a persisted job record and enqueue background analysis."""
         resolved_id = _sanitize_id(job_id, "job") if job_id else f"job-{uuid4().hex[:12]}"
@@ -2337,6 +2787,18 @@ class JobManager:
         normalized_multimodal_mode = normalize_multimodal_mode(multimodal_mode)
         normalized_vision_mode = normalize_vision_curation_mode(vision_curation_mode)
         normalized_collection = normalize_collection_slug(collection)
+        normalized_api_mode = normalize_api_mode(api_mode)
+        normalized_clip_length_preset, normalized_min_dur, normalized_max_dur = (
+            resolve_clip_duration_bounds(
+                clip_length_preset,
+                min_duration_sec,
+                max_duration_sec,
+            )
+        )
+        normalized_language = normalize_optional_label(language, field_name="language")
+        normalized_genre = normalize_optional_label(genre, field_name="genre")
+        normalized_default_aspect = normalize_default_aspect_ratio(default_aspect_ratio)
+        normalized_default_preset = normalize_default_preset(default_preset)
 
         resolved_imported_audio: str | None = None
         if imported_audio_path is not None:
@@ -2378,6 +2840,14 @@ class JobManager:
             custom_vocabulary=normalized_vocab,
             vision_curation_mode=normalized_vision_mode,
             collection=normalized_collection,
+            api_mode=normalized_api_mode,
+            clip_length_preset=normalized_clip_length_preset,
+            min_duration_sec=normalized_min_dur,
+            max_duration_sec=normalized_max_dur,
+            language=normalized_language,
+            genre=normalized_genre,
+            default_aspect_ratio=normalized_default_aspect,
+            default_preset=normalized_default_preset,
             imported_audio_path=resolved_imported_audio,
             max_parallel_jobs=self.max_parallel_jobs,
             jump_cut_min_silence_sec=self.settings.highlight.jump_cut_min_silence_sec,
@@ -2477,6 +2947,16 @@ class JobManager:
                 analyze_kwargs["vision_curation_mode"] = vision_curation_mode
             if collection != DEFAULT_COLLECTION:
                 analyze_kwargs["collection"] = collection
+            for extra_key, extra_val in (
+                ("api_mode", running.api_mode),
+                ("min_duration_sec", running.min_duration_sec),
+                ("max_duration_sec", running.max_duration_sec),
+                ("language", running.language),
+                ("genre", running.genre),
+            ):
+                if _supports_kwarg(pipeline_mod.analyze, extra_key):
+                    if extra_key == "api_mode" or extra_val is not None:
+                        analyze_kwargs[extra_key] = extra_val
             result: AnalyzeResult = pipeline_mod.analyze(source, **analyze_kwargs)
             if self._closed:
                 return
@@ -2528,6 +3008,20 @@ class JobManager:
 
             with self._lock:
                 current = self.get_job(job_id)
+                effective_default_ratio = (
+                    current.default_aspect_ratio
+                    if current.default_aspect_ratio in _VALID_ASPECT_RATIOS
+                    else "9:16"
+                )
+                no_captions = (current.default_preset or "").strip().lower() == "none"
+                effective_default_preset = (
+                    default_ui.preset
+                    if no_captions
+                    else (current.default_preset or default_ui.preset)
+                )
+                effective_default_captions = (
+                    False if no_captions else default_ui.captions_enabled
+                )
                 clip_states: dict[str, ClipUIState] = {}
                 for idx, cand in enumerate(sorted_candidates):
                     existing_state = current.clip_states.get(cand.clip_id)
@@ -2544,10 +3038,17 @@ class JobManager:
                             if cand.custom_audio_path
                             else None
                         )
+                        resolved_clip_ratio = (
+                            effective_default_ratio
+                            if effective_default_ratio != "9:16" or cand.aspect_ratio == "9:16"
+                            else cand.aspect_ratio
+                        )
                         clip_states[cand.clip_id] = default_ui.model_copy(
                             update={
                                 "selected": idx < default_preselect,
-                                "aspect_ratio": cand.aspect_ratio,
+                                "preset": effective_default_preset,
+                                "captions_enabled": effective_default_captions,
+                                "aspect_ratio": resolved_clip_ratio,
                                 "retention_background": cand.retention_background,
                                 "punch_zoom_enabled": cand.punch_zoom_enabled,
                                 "profanity_bleep_enabled": cand.profanity_bleep_enabled,
@@ -3059,12 +3560,21 @@ class JobManager:
         self._publish(job_id, "clip_updated", event_payload)
         return clip_payload
 
+    def _is_clip_render_active_locked(self, job_id: str, clip_id: str) -> bool:
+        scopes = self._active_render_scopes.get(job_id)
+        if not scopes:
+            return False
+        exact = f"clip:{clip_id}"
+        prefix = f"clip:{clip_id}:"
+        return any(tok == exact or tok.startswith(prefix) for tok in scopes)
+
     def queue_render(
         self,
         job_id: str,
         clip_ids: Sequence[str] | None = None,
     ) -> tuple[list[str], JobRecord]:
         """Queue specific or selected clips on the parallel render worker pool."""
+        queued_tokens: dict[str, str] = {}
         with self._lock:
             record = self.get_job(job_id)
             if record.status in {"queued", "running"} and not record.candidates:
@@ -3090,8 +3600,32 @@ class JobManager:
             if not target_ids:
                 raise JobValidationError("No clips selected for rendering.")
 
-            new_states = dict(record.clip_states)
+            already_active: list[str] = []
+            runnable_ids: list[str] = []
             for cid in target_ids:
+                prev_state = record.clip_states.get(cid, ClipUIState())
+                if (
+                    prev_state.render_status in {"queued", "rendering"}
+                    and self._is_clip_render_active_locked(job_id, cid)
+                ):
+                    already_active.append(cid)
+                else:
+                    runnable_ids.append(cid)
+
+            if not runnable_ids:
+                raise RenderConflictError(
+                    f"Clip(s) already rendering: {', '.join(already_active)}"
+                )
+
+            safe_collection = validate_collection_slug(record.collection or DEFAULT_COLLECTION)
+            self._active_jobs[job_id] = safe_collection
+            scopes = self._active_render_scopes.setdefault(job_id, set())
+
+            new_states = dict(record.clip_states)
+            for cid in runnable_ids:
+                token = f"clip:{cid}:queued:{uuid4().hex}"
+                queued_tokens[cid] = token
+                scopes.add(token)
                 prev_state = new_states.get(cid, self._default_clip_ui_state(by_id[cid]))
                 new_states[cid] = prev_state.model_copy(
                     update={
@@ -3111,7 +3645,7 @@ class JobManager:
             self._persist_job(updated_record)
             active_parallel_renders, queued_renders, _ = updated_record.render_counts()
             queued_events = [
-                (cid, updated_record.clip_to_dict(by_id[cid])) for cid in target_ids
+                (cid, updated_record.clip_to_dict(by_id[cid])) for cid in runnable_ids
             ]
 
         for cid, clip_dict in queued_events:
@@ -3130,9 +3664,19 @@ class JobManager:
             self._publish(job_id, "clip_progress", event_payload)
             self._publish(job_id, "clip_render_progress", event_payload)
 
-        fut = self._render_batch_executor.submit(self._run_render_batch, job_id, target_ids)
+        try:
+            fut = self._render_batch_executor.submit(
+                self._run_render_batch,
+                job_id,
+                runnable_ids,
+                queued_tokens=queued_tokens,
+            )
+        except Exception:
+            for tok in queued_tokens.values():
+                self._unpin_active_scope(job_id, tok)
+            raise
         self._track_future(job_id, fut, collection=updated_record.collection)
-        return target_ids, updated_record
+        return runnable_ids, updated_record
 
     def _update_clip_render_state_with_counts(
         self,
@@ -3234,8 +3778,16 @@ class JobManager:
             backgrounds_dir=self.backgrounds_dir,
         )
 
-    def _render_single_clip(self, job_id: str, clip_id: str) -> bool:
+    def _render_single_clip(
+        self,
+        job_id: str,
+        clip_id: str,
+        *,
+        queued_token: str | None = None,
+    ) -> bool:
         if self._closed:
+            if queued_token is not None:
+                self._unpin_active_scope(job_id, queued_token)
             return False
         scope_token = f"clip:{clip_id}:{threading.get_ident()}:{time.monotonic_ns()}"
         pinned_active = False
@@ -3247,6 +3799,9 @@ class JobManager:
                 )
             self._pin_active_scope(job_id, safe_collection, scope_token)
             pinned_active = True
+            if queued_token is not None:
+                self._unpin_active_scope(job_id, queued_token)
+                queued_token = None
 
             rendering_clip, active_renders, queued_renders = (
                 self._update_clip_render_state_with_counts(
@@ -3339,6 +3894,7 @@ class JobManager:
                 encoder_used=res.encoder_used,
                 file_size_bytes=file_size,
                 video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video",
+                rendered_at=datetime.now(UTC).isoformat(),
                 cover_image_path=resolved_cover,
                 quality_warnings=list(res.quality_warnings),
                 audio_duration_sec=res.audio_duration_sec,
@@ -3405,20 +3961,53 @@ class JobManager:
         finally:
             if pinned_active:
                 self._unpin_active_scope(job_id, scope_token)
+            if queued_token is not None:
+                self._unpin_active_scope(job_id, queued_token)
 
-    def _run_render_batch(self, job_id: str, clip_ids: list[str]) -> None:
+    def _run_render_batch(
+        self,
+        job_id: str,
+        clip_ids: list[str],
+        *,
+        queued_tokens: dict[str, str] | None = None,
+    ) -> None:
+        token_map = dict(queued_tokens or {})
+
+        def _release_remaining_tokens() -> None:
+            for tok in list(token_map.values()):
+                self._unpin_active_scope(job_id, tok)
+            token_map.clear()
+
         if self._closed:
+            _release_remaining_tokens()
             return
         rendered_count = 0
         failed_count = 0
         try:
             batch_collection = self.get_job(job_id).collection
         except JobNotFoundError:
+            _release_remaining_tokens()
             return
 
         futures = []
         for cid in clip_ids:
-            fut = self._render_executor.submit(self._render_single_clip, job_id, cid)
+            tok = token_map.pop(cid, None)
+            try:
+                fut = self._render_executor.submit(
+                    self._render_single_clip,
+                    job_id,
+                    cid,
+                    queued_token=tok,
+                )
+            except Exception:
+                if tok is not None:
+                    self._unpin_active_scope(job_id, tok)
+                _release_remaining_tokens()
+                raise
+            if tok is not None:
+                fut.add_done_callback(
+                    lambda _f, _job=job_id, _tok=tok: self._unpin_active_scope(_job, _tok)
+                )
             self._track_future(job_id, fut, collection=batch_collection)
             futures.append(fut)
         for fut in as_completed(futures):
@@ -3505,8 +4094,13 @@ class JobManager:
         safe_collection = validate_collection_slug(
             synced_analyze.collection or DEFAULT_COLLECTION
         )
-        collection_out_dir = get_collection_dir(effective_settings, safe_collection)
-        collection_out_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            collections_root = (
+                effective_settings.resolve_path(effective_settings.paths.output) / "collections"
+            )
+            collections_root.mkdir(parents=True, exist_ok=True)
+            collection_out_dir = get_collection_dir(effective_settings, safe_collection)
+            collection_out_dir.mkdir(parents=True, exist_ok=True)
         render_kwargs: dict[str, Any] = {
             "clip_ids": [clip_id],
             "brand_kit": brand_kit,
@@ -3660,6 +4254,7 @@ class JobManager:
         *,
         target_language: str | None = None,
         revert: bool = False,
+        api_mode: str | None = None,
         provider: Any | None = None,
     ) -> dict[str, Any]:
         """Translate a clip's words/title/hook or revert back to the preserved original."""
@@ -3705,6 +4300,14 @@ class JobManager:
             record, clip, prev_state = self.get_clip_and_state(job_id, clip_id)
             clip_words, _ = self._resolve_clip_words_and_keeps(record, clip, prev_state)
             effective_settings = self._effective_job_settings(record)
+            if api_mode is not None:
+                effective_api_mode: ApiMode | None = normalize_api_mode(
+                    api_mode, default=record.api_mode
+                )
+            elif record.api_mode in ("groq", "gemini"):
+                effective_api_mode = record.api_mode
+            else:
+                effective_api_mode = None
 
         if clip.translated_language is not None:
             source_words = list(clip.original_words) if clip.original_words else clip_words
@@ -3713,12 +4316,17 @@ class JobManager:
             source_words = clip_words
             source_clip = clip
 
+        translate_kwargs: dict[str, Any] = {
+            "words": source_words,
+            "config": effective_settings,
+            "provider": provider,
+        }
+        if effective_api_mode is not None and _supports_kwarg(translate_clip, "api_mode"):
+            translate_kwargs["api_mode"] = effective_api_mode
         translation = translate_clip(
             source_clip,
             canonical_lang,
-            words=source_words,
-            config=effective_settings,
-            provider=provider,
+            **translate_kwargs,
         )
 
         with self._lock:
@@ -4152,6 +4760,12 @@ class JobManager:
         from src.ffmpeg_utils import resolve_ffmpeg_binary
         from src.ingest import compute_section_cache_key
 
+        def _nonempty_file(path: Path) -> bool:
+            try:
+                return path.is_file() and path.stat().st_size > 0
+            except FileNotFoundError:
+                return False
+
         record, clip, _ = self.get_clip_and_state(job_id, clip_id)
         source_key = (record.source_path or record.source_url or "").strip()
         if not source_key:
@@ -4165,9 +4779,9 @@ class JobManager:
             raise FileNotFoundError("Clip duration is too short for raw preview.")
 
         exact_key = compute_section_cache_key(source_key, clip_start, clip_end)
-        exact_path = cache_dir / f"{exact_key}.mp4"
-        if exact_path.is_file() and exact_path.stat().st_size > 0:
-            return exact_path
+        final_path = cache_dir / f"{exact_key}.mp4"
+        if _nonempty_file(final_path):
+            return final_path
 
         local_src = Path(record.source_path) if record.source_path else None
         if local_src is None or not local_src.is_file():
@@ -4175,20 +4789,31 @@ class JobManager:
 
         cache_dir.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            locks = getattr(self, "_raw_preview_locks", None)
-            if locks is None:
-                locks = {}
-                self._raw_preview_locks = locks
-            key_lock = locks.setdefault(exact_key, threading.Lock())
+            key_lock = self._raw_preview_locks.setdefault(exact_key, threading.Lock())
 
         with key_lock:
-            if exact_path.is_file() and exact_path.stat().st_size > 0:
-                return exact_path
+            if final_path.exists() and _nonempty_file(final_path):
+                return final_path
 
             fd, tmp_name = tempfile.mkstemp(prefix=f".{exact_key}.", suffix=".mp4", dir=cache_dir)
             os.close(fd)
             tmp_path = Path(tmp_name)
             ffmpeg_bin = resolve_ffmpeg_binary()
+            selection = hw_encoder_mod.probe_h264_encoder(
+                ffmpeg_bin=ffmpeg_bin,
+                render_config=self.settings.render,
+                settings=self.settings,
+                preset="ultrafast",
+                crf=24,
+            )
+            if selection.codec == "h264_nvenc":
+                video_enc_args = ["-c:v", "h264_nvenc", "-preset", "p1"]
+            elif selection.is_hardware:
+                video_enc_args = ["-c:v", selection.codec]
+            else:
+                video_enc_args = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24"]
+
+            timeout_sec = max(90, int(clip_dur * 3))
             cmd = [
                 ffmpeg_bin,
                 "-y",
@@ -4203,15 +4828,8 @@ class JobManager:
                 "-i",
                 str(local_src),
                 "-vf",
-                "scale=-2:'min(720,ih)'",
-                "-r",
-                "30",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "24",
+                "fps=30,scale=-2:'min(720,ih)'",
+                *video_enc_args,
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -4224,7 +4842,14 @@ class JobManager:
             ]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
-                _, stderr_bytes = proc.communicate(timeout=45)
+                _, stderr_bytes = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                proc.wait()
+                tmp_path.unlink(missing_ok=True)
+                raise RawPreviewTimeoutError(
+                    f"Raw preview transcode timed out after {timeout_sec}s."
+                ) from exc
             except BaseException:
                 proc.kill()
                 proc.wait()
@@ -4236,13 +4861,13 @@ class JobManager:
                 if proc.stderr is not None:
                     proc.stderr.close()
 
-            if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+            if proc.returncode != 0 or not _nonempty_file(tmp_path):
                 tmp_path.unlink(missing_ok=True)
                 err = stderr_bytes.decode("utf-8", errors="ignore").strip()
                 raise FileNotFoundError(f"Failed to extract raw preview segment: {err}")
 
-            os.replace(tmp_path, exact_path)
-            return exact_path
+            os.replace(tmp_path, final_path)
+            return final_path
 
     def get_clip_thumbnail_path(self, job_id: str, clip_id: str) -> Path:
         """Return a cached lightweight JPEG poster frame for a left-rail clip card."""
@@ -4352,6 +4977,7 @@ class JobManager:
         job_id: str,
         clip_id: str,
         *,
+        api_mode: str | None = None,
         provider: Any | None = None,
     ) -> tuple[list[dict[str, str]], dict[str, Any]]:
         """Generate and persist 3 A/B hook variants for ``(job_id, clip_id)``."""
@@ -4360,13 +4986,33 @@ class JobManager:
             clip_words, _ = self._resolve_clip_words_and_keeps(record, clip, prev_state)
             target_clip = clip if clip.words else clip.model_copy(update={"words": clip_words})
             effective_settings = self._effective_job_settings(record)
+            if api_mode is not None:
+                effective_api_mode: ApiMode | None = normalize_api_mode(
+                    api_mode, default=record.api_mode
+                )
+            elif record.api_mode in ("groq", "gemini"):
+                effective_api_mode = record.api_mode
+            else:
+                effective_api_mode = None
+
+        active_provider = provider
+        if active_provider is None and effective_api_mode is not None:
+            try:
+                from src.api_router import resolve_llm_provider
+            except ImportError:
+                resolve_llm_provider = None
+            if resolve_llm_provider is not None:
+                active_provider = resolve_llm_provider(
+                    effective_settings,
+                    api_mode=effective_api_mode,
+                )
 
         from src.hook_variants import generate_hook_variants
 
         raw_variants = generate_hook_variants(
             target_clip,
             settings=effective_settings,
-            provider=provider,
+            provider=active_provider,
         )
         variants = _normalize_hook_variants(raw_variants)
         if not variants:
@@ -4404,6 +5050,286 @@ class JobManager:
             {"job_id": job_id, "clip_id": clip_id, "clip": clip_dict},
         )
         return variants, clip_dict
+
+    def create_manual_clip(
+        self,
+        job_id: str,
+        *,
+        start_word_idx: int,
+        end_word_idx: int,
+        title: str | None = None,
+        aspect_ratio: str | None = None,
+        preset: str | None = None,
+    ) -> tuple[ClipUIState, JobRecord]:
+        """Create a manual clip from a transcript word range and persist it on the job."""
+        if isinstance(start_word_idx, bool) or isinstance(end_word_idx, bool):
+            raise JobValidationError("start_word_idx and end_word_idx must be integers.")
+        try:
+            start_idx = int(start_word_idx)
+            end_idx = int(end_word_idx)
+        except (TypeError, ValueError) as exc:
+            raise JobValidationError("start_word_idx and end_word_idx must be integers.") from exc
+
+        with self._lock:
+            record = self.get_job(job_id)
+            t_words = record.transcript.words
+            if not t_words:
+                raise JobValidationError(
+                    "Job transcript has no words to create a manual clip."
+                )
+            if start_idx < 0 or end_idx >= len(t_words) or end_idx < start_idx:
+                raise JobValidationError(
+                    f"Invalid word range [{start_idx}, {end_idx}] "
+                    f"for transcript of {len(t_words)} words."
+                )
+
+            resolved_ratio = normalize_default_aspect_ratio(
+                aspect_ratio, default=record.default_aspect_ratio
+            )
+            raw_preset = preset if preset is not None else record.default_preset
+            no_captions = (raw_preset or "").strip().lower() == "none"
+            resolved_preset = (
+                "spotlight"
+                if no_captions
+                else normalize_default_preset(raw_preset, default="spotlight")
+            )
+
+            existing_ids = {c.clip_id for c in record.candidates}
+            max_manual_num = 0
+            for cid in existing_ids:
+                match = _MANUAL_CLIP_ID_RE.match(cid)
+                if match:
+                    max_manual_num = max(max_manual_num, int(match.group(1)))
+            next_num = max_manual_num + 1
+            clip_id = f"manual-{next_num:03d}"
+            while clip_id in existing_ids:
+                next_num += 1
+                clip_id = f"manual-{next_num:03d}"
+
+            clip_words = list(t_words[start_idx : end_idx + 1])
+            transcript_text = " ".join(w.word for w in clip_words)
+            clip_start = float(clip_words[0].start)
+            clip_end = max(clip_start, float(clip_words[-1].end))
+
+            cleaned_title = " ".join(str(title or "").split())
+            if not cleaned_title:
+                snippet = " ".join(w.word for w in clip_words[:6]).strip()
+                cleaned_title = snippet or f"Manual Clip {next_num}"
+
+            candidate_ratio: AspectRatio = (
+                resolved_ratio  # type: ignore[assignment]
+                if resolved_ratio in _CANDIDATE_ASPECT_RATIOS
+                else "9:16"
+            )
+            extra_kwargs: dict[str, Any] = {}
+            if "is_manual" in ClipCandidate.model_fields:
+                extra_kwargs["is_manual"] = True
+
+            new_clip = ClipCandidate(
+                clip_id=clip_id,
+                start=clip_start,
+                end=clip_end,
+                start_word_idx=start_idx,
+                end_word_idx=end_idx,
+                title=cleaned_title,
+                transcript_text=transcript_text,
+                words=clip_words,
+                virality_score=0.0,
+                aspect_ratio=candidate_ratio,
+                curation_mode=record.curation_mode,
+                **extra_kwargs,
+            )
+            new_state = self._default_clip_ui_state(new_clip).model_copy(
+                update={
+                    "selected": True,
+                    "aspect_ratio": resolved_ratio,
+                    "preset": resolved_preset,
+                    "captions_enabled": (
+                        False if no_captions else bool(self.settings.captions.enabled)
+                    ),
+                    "is_manual": True,
+                }
+            )
+            candidates = [*record.candidates, new_clip]
+            new_states = dict(record.clip_states)
+            new_states[clip_id] = new_state
+
+            updated_analyze = record.to_analyze_result().model_copy(
+                update={"candidates": candidates}
+            )
+            updated_record = record.model_copy(
+                update={
+                    "candidates": updated_analyze.candidates,
+                    "clip_states": new_states,
+                    "max_parallel_jobs": self.max_parallel_jobs,
+                }
+            )
+            self._cache_put(job_id, updated_record)
+            self._persist_job(updated_record)
+            clip_dict = updated_record.clip_to_dict(new_clip)
+            job_dict = updated_record.to_public_dict()
+
+        self._publish(
+            job_id,
+            "clip_created",
+            {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "clip": clip_dict,
+                "job": job_dict,
+            },
+        )
+        return new_state, updated_record
+
+    def _safe_unlink_clip_artifact(
+        self,
+        raw_path: str | None,
+        allowed_roots: Sequence[Path],
+    ) -> None:
+        if not raw_path:
+            return
+        try:
+            target = Path(raw_path).resolve()
+        except OSError:
+            return
+        if not target.is_file():
+            return
+        for root in allowed_roots:
+            try:
+                if is_path_within(target, root):
+                    target.unlink(missing_ok=True)
+                    return
+            except OSError as exc:
+                logger.warning("Failed deleting clip artifact %s: %s", target, exc)
+                return
+
+    def delete_clip(self, job_id: str, clip_id: str) -> tuple[str, JobRecord]:
+        """Remove a clip and best-effort delete its managed artifacts."""
+        with self._lock:
+            record, clip, state = self.get_clip_and_state(job_id, clip_id)
+            if (
+                state.render_status in {"queued", "rendering"}
+                and self._is_clip_render_active_locked(job_id, clip_id)
+            ):
+                raise RenderConflictError(
+                    f"Cannot delete clip {clip_id!r} while it is {state.render_status}."
+                )
+
+            safe_job = _sanitize_id(job_id, "job")
+            safe_clip = _sanitize_id(clip_id, "clip")
+            safe_collection = validate_collection_slug(record.collection or DEFAULT_COLLECTION)
+            allowed_roots = (
+                self.downloads_dir / safe_job,
+                self.jobs_dir / "covers" / safe_job,
+                self.settings.resolve_path(self.settings.paths.output),
+                get_collection_dir(self.settings, safe_collection),
+            )
+            artifacts_to_remove: list[str | None] = [
+                state.cover_image_path,
+                clip.cover_image_path,
+                state.custom_audio_path,
+                clip.custom_audio_path,
+            ]
+            if state.render_result is not None:
+                artifacts_to_remove.append(state.render_result.output_path)
+                artifacts_to_remove.append(state.render_result.cover_image_path)
+
+            candidates = [c for c in record.candidates if c.clip_id != clip_id]
+            new_states = {cid: st for cid, st in record.clip_states.items() if cid != clip_id}
+            updated_analyze = record.to_analyze_result().model_copy(
+                update={"candidates": candidates}
+            )
+            updated_record = record.model_copy(
+                update={
+                    "candidates": updated_analyze.candidates,
+                    "clip_states": new_states,
+                    "max_parallel_jobs": self.max_parallel_jobs,
+                }
+            )
+            self._cache_put(job_id, updated_record)
+            self._persist_job(updated_record)
+            job_dict = updated_record.to_public_dict()
+
+        for artifact_path in artifacts_to_remove:
+            self._safe_unlink_clip_artifact(artifact_path, allowed_roots)
+        thumb_path = (
+            self.settings.resolve_path(self.settings.paths.raw)
+            / "thumb_cache"
+            / f"{safe_job}_{safe_clip}.jpg"
+        )
+        try:
+            thumb_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        self._publish(
+            job_id,
+            "clip_deleted",
+            {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "deleted_clip_id": clip_id,
+                "job": job_dict,
+            },
+        )
+        return clip_id, updated_record
+
+    def generate_clip_improvements(
+        self,
+        job_id: str,
+        clip_id: str,
+        *,
+        api_mode: str | None = None,
+        provider: Any | None = None,
+    ) -> tuple[dict[str, Any], ClipUIState, JobRecord]:
+        """Run AI Clip Coach on ``(job_id, clip_id)`` and persist its improvement report."""
+        with self._lock:
+            record, clip, prev_state = self.get_clip_and_state(job_id, clip_id)
+            clip_words, _ = self._resolve_clip_words_and_keeps(record, clip, prev_state)
+            target_clip = clip if clip.words else clip.model_copy(update={"words": clip_words})
+            effective_settings = self._effective_job_settings(record)
+            effective_api_mode = normalize_api_mode(api_mode, default=record.api_mode)
+
+        try:
+            from src.clip_coach import generate_clip_improvements as run_clip_coach
+        except ImportError as exc:
+            raise RuntimeError("Clip coach module (src.clip_coach) is not available.") from exc
+
+        report = run_clip_coach(
+            target_clip,
+            settings=effective_settings,
+            provider=provider,
+            api_mode=effective_api_mode,
+        )
+        report_dict = (
+            report.model_dump(mode="json")
+            if hasattr(report, "model_dump")
+            else dict(report)
+        )
+
+        with self._lock:
+            record, latest_clip, latest_state = self.get_clip_and_state(job_id, clip_id)
+            updated_state = latest_state.model_copy(
+                update={"improvement_report": report_dict}
+            )
+            new_states = dict(record.clip_states)
+            new_states[clip_id] = updated_state
+            updated_record = record.model_copy(
+                update={
+                    "clip_states": new_states,
+                    "max_parallel_jobs": self.max_parallel_jobs,
+                }
+            )
+            self._cache_put(job_id, updated_record)
+            self._persist_job(updated_record)
+            clip_dict = updated_record.clip_to_dict(latest_clip)
+
+        self._publish(
+            job_id,
+            "clip_updated",
+            {"job_id": job_id, "clip_id": clip_id, "clip": clip_dict},
+        )
+        return report_dict, updated_state, updated_record
 
     def build_export_zip(self, job_id: str) -> tuple[Path, str]:
         """Package selected rendered ``.mp4`` clips, ``.srt`` captions, and covers into a ZIP."""

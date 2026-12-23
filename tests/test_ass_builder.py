@@ -440,8 +440,9 @@ def test_multi_aspect_playres_safe_zones_and_non_overlap() -> None:
     assert resolve_aspect_dimensions("9:16") == (1080, 1920)
     assert resolve_aspect_dimensions("1:1") == (1080, 1080)
     assert resolve_aspect_dimensions("4:5") == (1080, 1350)
+    assert resolve_aspect_dimensions("16:9") == (1920, 1080)
     with pytest.raises(ValueError, match="aspect_ratio"):
-        resolve_aspect_dimensions("16:9")
+        resolve_aspect_dimensions("21:9")
 
     spotlight = load_brand_preset("spotlight")
     words = [
@@ -454,6 +455,7 @@ def test_multi_aspect_playres_safe_zones_and_non_overlap() -> None:
         "9:16": (1080, 1920, 420, 220),
         "1:1": (1080, 1080, 120, 80),
         "4:5": (1080, 1350, 180, 110),
+        "16:9": (1920, 1080, 90, 70),
     }
     for ratio, (exp_w, exp_h, exp_cap_mv, exp_hook_mv) in expected_specs.items():
         clip = ClipCandidate(
