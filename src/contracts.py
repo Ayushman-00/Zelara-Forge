@@ -103,7 +103,8 @@ class KeepInterval(_TimeInterval):
     """Non-silent interval to retain during jump-cut trimming (source-clip time)."""
 
 
-AspectRatio = Literal["9:16", "1:1", "4:5"]
+AspectRatio = Literal["9:16", "1:1", "4:5", "16:9"]
+ApiMode = Literal["groq", "gemini", "both"]
 ExportQuality = Literal["1080p30", "1080p60", "4k30"]
 CustomAudioMode = Literal["replace", "mix"]
 MultimodalMode = Literal["auto", "always", "off"]
@@ -184,6 +185,7 @@ class ClipCandidate(_TimeInterval):
     resolved_curation_mode: ResolvedCurationMode | None = None
     signals_used: tuple[str, ...] = ()
     signal_evidence: str | None = None
+    is_manual: bool = False
 
     @field_validator("signals_used", mode="before")
     @classmethod
@@ -454,6 +456,7 @@ class RenderResult(_FrozenContract):
 
 __all__ = [
     "AnalyzeResult",
+    "ApiMode",
     "AspectRatio",
     "BRollCue",
     "BrandKit",
