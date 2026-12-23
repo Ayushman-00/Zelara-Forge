@@ -1209,6 +1209,8 @@ def _resolve_frame_aspect(target_width: int, target_height: int) -> AspectRatio:
         return "1:1"
     if target_width * 5 == target_height * 4:
         return "4:5"
+    if target_width * 9 == target_height * 16:
+        return "16:9"
     return "9:16"
 
 
@@ -1380,7 +1382,8 @@ def _build_special_layout_rescaled(
         )
     bg = meta.background_region
     face = meta.face_region
-    pip_w = ensure_even(target_width * 0.30, minimum=2)
+    base_dim = min(target_width, target_height)
+    pip_w = ensure_even(base_dim * 0.30, minimum=2)
     pip_h = ensure_even(pip_w * 4.0 / 3.0, minimum=2)
     margin_x = max(16, int(round(target_width * 0.04)))
     safe_bottom_pad = max(90, int(round(target_height * 0.20)))

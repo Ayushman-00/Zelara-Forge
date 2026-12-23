@@ -1,9 +1,11 @@
 """ASS (Advanced SubStation Alpha) word-pop subtitle & hook banner generator.
 
-Builds multi-aspect (``9:16`` 1080x1920, ``1:1`` 1080x1080, ``4:5`` 1080x1350)
+Builds multi-aspect (``9:16`` 1080x1920, ``1:1`` 1080x1080, ``4:5`` 1080x1350,
+``16:9`` 1920x1080)
 Shorts subtitle scripts with:
-- Platform safe zones (``MarginV=420`` for 9:16, ``120`` for 1:1, ``180`` for 4:5
-  bottom-center ``WordPop`` captions; non-overlapping top-center ``HookBanner``).
+- Platform safe zones (``MarginV=420`` for 9:16, ``120`` for 1:1, ``180`` for 4:5,
+  ``90`` for 16:9 bottom-center ``WordPop`` captions; non-overlapping top-center
+  ``HookBanner``).
 - 2-4 word chunked per-word scale-pop animations (``\\t(0,80,...)``) without
   basic ``\\k`` karaoke tags, preserving emphasis highlights and closing
   micro-gaps ``< 0.12s`` between adjacent words in a chunk.
@@ -56,6 +58,7 @@ ASPECT_RATIO_SPECS: dict[AspectRatio, tuple[int, int, int, int]] = {
     "9:16": (1080, 1920, 420, 220),
     "1:1": (1080, 1080, 120, 80),
     "4:5": (1080, 1350, 180, 110),
+    "16:9": (1920, 1080, 90, 70),
 }
 
 FONT_DOWNLOAD_URLS: dict[str, str] = {
@@ -1002,6 +1005,8 @@ def resolve_ass_layout(
             eff_ratio = "1:1"
         elif (probe_w, probe_h) == (1080, 1350):
             eff_ratio = "4:5"
+        elif (probe_w, probe_h) == (1920, 1080):
+            eff_ratio = "16:9"
         else:
             eff_ratio = "9:16"
     else:

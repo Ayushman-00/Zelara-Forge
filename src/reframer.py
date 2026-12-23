@@ -63,11 +63,13 @@ ASPECT_RATIO_DIMENSIONS: dict[AspectRatio, tuple[int, int]] = {
     "9:16": (1080, 1920),
     "1:1": (1080, 1080),
     "4:5": (1080, 1350),
+    "16:9": (1920, 1080),
 }
 ASPECT_RATIO_FACTORS: dict[AspectRatio, tuple[int, int]] = {
     "9:16": (9, 16),
     "1:1": (1, 1),
     "4:5": (4, 5),
+    "16:9": (16, 9),
 }
 
 _HYSTERESIS_EPS_SEC = 1e-6
@@ -766,7 +768,8 @@ def build_screenshare_pip_metadata(
         dst_h=target_height,
     )
 
-    pip_dst_w = ensure_even(target_width * 0.30, minimum=2)
+    base_dim = min(target_width, target_height)
+    pip_dst_w = ensure_even(base_dim * 0.30, minimum=2)
     pip_dst_h = ensure_even(pip_dst_w * 4.0 / 3.0, minimum=2)
     margin_x = max(16, int(round(target_width * 0.04)))
     # Keep PiP safely above bottom caption zone (MarginV=420) when bottom-aligned.
@@ -1364,7 +1367,8 @@ def serialize_sendcmd(
     """Serialize ``LayoutPlan`` into an FFmpeg ``sendcmd`` script updating only ``x``.
 
     Keeps crop dimensions constant and clamps ``x`` to
-    ``[0, scaled_width - crop_width]`` across ``9:16``, ``1:1``, ``4:5``, and ``retention_split``.
+    ``[0, scaled_width - crop_width]`` across ``9:16``, ``1:1``, ``4:5``, ``16:9``,
+    and ``retention_split``.
     """
     scaled_width, crop_width = _resolve_plan_crop_bounds(layout_plan)
 

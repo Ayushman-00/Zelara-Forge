@@ -36,6 +36,7 @@ except ModuleNotFoundError:  # pragma: no cover - compatibility with mcp 1.x
 
 import src.uploader as uploader_mod
 from src.config import AppSettings, load_settings
+from src.contracts import AspectRatio
 from src.web.jobs import ClipUIState, JobManager
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ _FnT = TypeVar("_FnT", bound=Callable[..., Any])
 _VALID_PRIVACY_STATUSES = frozenset({"private", "public", "unlisted"})
 _MCP_INSTRUCTIONS = (
     "Zelara Forge turns long-form YouTube URLs or local videos into social "
-    "9:16, 1:1, or 4:5 clips. Typical workflow: call zelara_analyze (with optional "
+    "9:16, 1:1, 4:5, or 16:9 clips. Typical workflow: call zelara_analyze (with optional "
     "max_clips, analyze_start_sec/analyze_end_sec, custom_vocabulary, audio_path, "
     "and multimodal_mode) -> inspect word-indexed transcripts via zelara_get_job -> "
     "optionally attach or remove per-clip imported audio tracks via "
@@ -333,7 +334,7 @@ def create_mcp_server(
         start_word_idx: int | None = None,
         end_word_idx: int | None = None,
         preset: str | None = None,
-        aspect_ratio: str | None = None,
+        aspect_ratio: AspectRatio | None = None,
         layout_mode: str | None = None,
         retention_background: str | None = None,
         hook_banner: str | None = None,
@@ -353,6 +354,7 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Update frozen clip contracts and UI/render settings via ``JobManager``.
 
+        Supported ``aspect_ratio`` values: ``"9:16"``, ``"1:1"``, ``"4:5"``, ``"16:9"``.
         Pass an empty string ``""`` for ``music_file`` or ``retention_background``
         to clear those configured library files.
         """
